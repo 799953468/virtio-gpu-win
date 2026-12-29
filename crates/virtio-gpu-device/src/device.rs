@@ -1,5 +1,6 @@
 //! Core VirtIO-GPU 3D (VirGL / Venus / Blob) device engine.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -127,7 +128,10 @@ pub struct VirtioGpuDevice<B: VirtioHardwareBus> {
 impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
     /// Performs the complete OASIS VirtIO 1.2 PCI initialization, feature negotiation,
     /// virtqueue setup, and initial VirtIO-GPU display/EDID/capset discovery.
-    pub fn init(mut bus: B) -> Result<Self, DeviceError> {
+    ///
+    /// Returns a heap-allocated `Box<Self>` so callers in Windows Ring 0 never place the
+    /// device state on the 24 KiB kernel stack.
+    pub fn init(mut bus: B) -> Result<Box<Self>, DeviceError> {
         let caps = Self::discover_pci_capabilities(&bus)?;
         let common = caps
             .common_cfg
@@ -235,11 +239,13 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             return Err(DeviceError::FeatureNegotiationFailed);
         }
 
-        // 5. Setup controlq (0) and cursorq (1)
-        let (controlq, controlq_dma) =
+        // 5. Setup controlq (0) and cursorq (1), suppressing interrupts during synchronous init polling
+        let (mut controlq, controlq_dma) =
             Self::setup_virtqueue(&mut bus, common, VIRTIO_GPU_QUEUE_CONTROL)?;
-        let (cursorq, cursorq_dma) =
+        controlq.set_interrupts_enabled(false);
+        let (mut cursorq, cursorq_dma) =
             Self::setup_virtqueue(&mut bus, common, VIRTIO_GPU_QUEUE_CURSOR)?;
+        cursorq.set_interrupts_enabled(false);
 
         // 6. Set DRIVER_OK
         bus.bar_write_u8(
@@ -264,7 +270,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         let _ = notify;
         let sync_resp_dma = bus.alloc_dma(4096)?;
 
-        let mut dev = Self {
+        let mut dev = Box::new(Self {
             bus,
             caps,
             negotiated_features,
@@ -285,16 +291,21 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             shm_cursor: 0,
             in_flight: BTreeMap::new(),
             sync_resp_dma,
-        };
+        });
 
         // 8. Query display info, EDID, and 3D capsets (VirGL/VirGL2/Venus)
         dev.refresh_display_info()?;
         if dev.supports_edid() {
-            dev.refresh_edids()?;
+            let _ = dev.refresh_edids();
         }
         if dev.supports_virgl() && dev.config.num_capsets > 0 {
-            dev.discover_capsets()?;
+            let _ = dev.discover_capsets();
         }
+
+        // Clear any pending ISR raised during init and enable virtqueue interrupts for runtime operation.
+        let _ = dev.read_isr_status();
+        dev.controlq.set_interrupts_enabled(true);
+        dev.cursorq.set_interrupts_enabled(true);
 
         Ok(dev)
     }
@@ -711,7 +722,8 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         Ok(fence_id)
     }
 
-    /// Refreshes display scanout modes via `VIRTIO_GPU_CMD_GET_DISPLAY_INFO`.
+    /// Refreshes display scanout modes via `VIRTIO_GPU_CMD_GET_DISPLAY_INFO` without
+    /// allocating `VirtioGpuRespDisplayInfo` (408 B) on the kernel stack.
     pub fn refresh_display_info(&mut self) -> Result<(), DeviceError> {
         let cmd = VirtioGpuCtrlHdr::new(VirtioGpuCtrlType::CmdGetDisplayInfo);
         let resp = self.send_control_sync(
@@ -719,11 +731,17 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             None,
             size_of::<VirtioGpuRespDisplayInfo>(),
         )?;
-        let info = unsafe { core::ptr::read_unaligned(resp.as_ptr() as *const VirtioGpuRespDisplayInfo) };
-        let count = (self.config.num_scanouts as usize).min(VIRTIO_GPU_MAX_SCANOUTS);
+        if resp.len() < size_of::<VirtioGpuRespDisplayInfo>() {
+            return Err(DeviceError::InvalidParameter);
+        }
+        let count = (self.config.num_scanouts as usize).clamp(1, VIRTIO_GPU_MAX_SCANOUTS);
         self.scanouts.clear();
+        let pmodes_offset = size_of::<VirtioGpuCtrlHdr>();
         for i in 0..count {
-            let mode = info.pmodes[i];
+            let entry_off = pmodes_offset + i * size_of::<VirtioGpuDisplayOne>();
+            let mode = unsafe {
+                core::ptr::read_unaligned(resp.as_ptr().add(entry_off) as *const VirtioGpuDisplayOne)
+            };
             self.scanouts.push(ScanoutState {
                 scanout_id: i as u32,
                 enabled: mode.enabled != 0,
@@ -735,7 +753,8 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         Ok(())
     }
 
-    /// Fetches EDID blobs for every scanout via `VIRTIO_GPU_CMD_GET_EDID`.
+    /// Fetches EDID blobs for every scanout via `VIRTIO_GPU_CMD_GET_EDID` without
+    /// copying the 1,056-byte `VirtioGpuRespEdid` struct onto the kernel stack.
     pub fn refresh_edids(&mut self) -> Result<(), DeviceError> {
         let count = self.scanouts.len();
         for idx in 0..count {
@@ -749,9 +768,19 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
                 None,
                 size_of::<VirtioGpuRespEdid>(),
             ) {
-                let edid_resp = unsafe { core::ptr::read_unaligned(resp.as_ptr() as *const VirtioGpuRespEdid) };
-                let sz = (edid_resp.size as usize).min(edid_resp.edid.len());
-                self.scanouts[idx].edid = edid_resp.edid[..sz].to_vec();
+                let hdr_sz = size_of::<VirtioGpuCtrlHdr>();
+                if resp.len() >= hdr_sz + 8 {
+                    let raw_size = u32::from_le_bytes([
+                        resp[hdr_sz],
+                        resp[hdr_sz + 1],
+                        resp[hdr_sz + 2],
+                        resp[hdr_sz + 3],
+                    ]) as usize;
+                    let edid_start = hdr_sz + 8;
+                    let avail = resp.len().saturating_sub(edid_start).min(1024);
+                    let sz = raw_size.min(avail);
+                    self.scanouts[idx].edid = resp[edid_start..edid_start + sz].to_vec();
+                }
             }
         }
         Ok(())

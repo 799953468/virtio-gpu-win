@@ -63,6 +63,217 @@ pub struct DXGKARG_GETSCANLINE {
     pub ScanLine: UINT,
 }
 
+// VidPN DMM constants & status codes (verified against WDK 10.0.26100)
+pub const DXGK_VIDPN_INTERFACE_VERSION_V1: u32 = 1;
+pub const D3DKMDT_RMT_GRAPHICS: u32 = 1;
+pub const D3DDDIFMT_A8R8G8B8: u32 = 21;
+pub const D3DKMDT_VSS_OTHER: u32 = 255;
+pub const D3DKMDT_MP_PREFERRED: u32 = 1;
+pub const D3DKMDT_FREQUENCY_NOTSPECIFIED: u32 = 0xFFFF_FFFE;
+pub const D3DKMDT_DIMENSION_NOTSPECIFIED: u32 = 0xFFFF_FFFE;
+pub const STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN: NTSTATUS = 0xC01E_0323u32 as i32;
+pub const STATUS_GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY: NTSTATUS = 0xC01E_031Au32 as i32;
+pub const STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET: NTSTATUS = 0x401E_034Cu32 as i32;
+pub const STATUS_GRAPHICS_MODE_NOT_PINNED: NTSTATUS = 0x401E_0307u32 as i32;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DKMDT_2DREGION {
+    pub cx: UINT,
+    pub cy: UINT,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DDDI_RATIONAL {
+    pub Numerator: UINT,
+    pub Denominator: UINT,
+}
+
+/// `D3DKMDT_GRAPHICS_RENDERING_FORMAT` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DKMDT_GRAPHICS_RENDERING_FORMAT {
+    pub PrimSurfSize: D3DKMDT_2DREGION,
+    pub VisibleRegionSize: D3DKMDT_2DREGION,
+    pub Stride: DWORD,
+    pub PixelFormat: UINT,
+    pub ColorBasis: UINT,
+    pub PixelValueAccessMode: UINT,
+}
+
+/// `D3DKMDT_VIDPN_SOURCE_MODE` (40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DKMDT_VIDPN_SOURCE_MODE {
+    pub Id: UINT,
+    pub Type: UINT,
+    pub Format: D3DKMDT_GRAPHICS_RENDERING_FORMAT,
+}
+
+/// `D3DKMDT_VIDEO_SIGNAL_INFO` (56 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DKMDT_VIDEO_SIGNAL_INFO {
+    pub VideoStandard: UINT,
+    pub TotalSize: D3DKMDT_2DREGION,
+    pub ActiveSize: D3DKMDT_2DREGION,
+    pub VSyncFreq: D3DDDI_RATIONAL,
+    pub HSyncFreq: D3DDDI_RATIONAL,
+    pub PixelRate: SIZE_T,
+    pub AdditionalSignalInfo: UINT,
+}
+
+/// `D3DKMDT_VIDPN_TARGET_MODE` (72 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DKMDT_VIDPN_TARGET_MODE {
+    pub Id: UINT,
+    pub VideoSignalInfo: D3DKMDT_VIDEO_SIGNAL_INFO,
+    pub Preference: UINT,
+}
+
+/// `D3DKMDT_VIDPN_PRESENT_PATH` prefix (360 bytes total; first 8 bytes are SourceId/TargetId).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3DKMDT_VIDPN_PRESENT_PATH {
+    pub VidPnSourceId: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+    pub VidPnTargetId: D3DDDI_VIDEO_PRESENT_TARGET_ID,
+    pub Rest: [u8; 352],
+}
+
+/// `DXGKARG_ENUMVIDPNCOFUNCMODALITY` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DXGKARG_ENUMVIDPNCOFUNCMODALITY {
+    pub hConstrainingVidPn: HANDLE,
+    pub EnumPivotType: UINT,
+    pub EnumPivot: [UINT; 2],
+}
+
+/// `DXGK_VIDPNTOPOLOGY_INTERFACE` (96 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DXGK_VIDPNTOPOLOGY_INTERFACE {
+    pub pfnGetNumPaths: PVOID, // 0
+    pub pfnGetNumPathsFromSource: PVOID, // 8
+    pub pfnEnumPathTargetsFromSource: PVOID, // 16
+    pub pfnGetPathSourceFromTarget: PVOID, // 24
+    pub pfnAcquirePathInfo: PVOID, // 32
+    pub pfnAcquireFirstPathInfo: Option<
+        unsafe extern "system" fn(HANDLE, *mut *const D3DKMDT_VIDPN_PRESENT_PATH) -> NTSTATUS,
+    >, // 40
+    pub pfnAcquireNextPathInfo: Option<
+        unsafe extern "system" fn(
+            HANDLE,
+            *const D3DKMDT_VIDPN_PRESENT_PATH,
+            *mut *const D3DKMDT_VIDPN_PRESENT_PATH,
+        ) -> NTSTATUS,
+    >, // 48
+    pub pfnUpdatePathSupportInfo: PVOID, // 56
+    pub pfnReleasePathInfo: Option<
+        unsafe extern "system" fn(HANDLE, *const D3DKMDT_VIDPN_PRESENT_PATH) -> NTSTATUS,
+    >, // 64
+    pub pfnCreateNewPathInfo: PVOID, // 72
+    pub pfnAddPath: PVOID, // 80
+    pub pfnRemovePath: PVOID, // 88
+}
+
+/// `DXGK_VIDPNSOURCEMODESET_INTERFACE` (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DXGK_VIDPNSOURCEMODESET_INTERFACE {
+    pub pfnGetNumModes: PVOID, // 0
+    pub pfnAcquireFirstModeInfo: PVOID, // 8
+    pub pfnAcquireNextModeInfo: PVOID, // 16
+    pub pfnAcquirePinnedModeInfo: Option<
+        unsafe extern "system" fn(HANDLE, *mut *const D3DKMDT_VIDPN_SOURCE_MODE) -> NTSTATUS,
+    >, // 24
+    pub pfnReleaseModeInfo: Option<
+        unsafe extern "system" fn(HANDLE, *const D3DKMDT_VIDPN_SOURCE_MODE) -> NTSTATUS,
+    >, // 32
+    pub pfnCreateNewModeInfo: Option<
+        unsafe extern "system" fn(HANDLE, *mut *mut D3DKMDT_VIDPN_SOURCE_MODE) -> NTSTATUS,
+    >, // 40
+    pub pfnAddMode: Option<
+        unsafe extern "system" fn(HANDLE, *mut D3DKMDT_VIDPN_SOURCE_MODE) -> NTSTATUS,
+    >, // 48
+    pub pfnPinMode: Option<unsafe extern "system" fn(HANDLE, UINT) -> NTSTATUS>, // 56
+}
+
+/// `DXGK_VIDPNTARGETMODESET_INTERFACE` (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DXGK_VIDPNTARGETMODESET_INTERFACE {
+    pub pfnGetNumModes: PVOID, // 0
+    pub pfnAcquireFirstModeInfo: PVOID, // 8
+    pub pfnAcquireNextModeInfo: PVOID, // 16
+    pub pfnAcquirePinnedModeInfo: Option<
+        unsafe extern "system" fn(HANDLE, *mut *const D3DKMDT_VIDPN_TARGET_MODE) -> NTSTATUS,
+    >, // 24
+    pub pfnReleaseModeInfo: Option<
+        unsafe extern "system" fn(HANDLE, *const D3DKMDT_VIDPN_TARGET_MODE) -> NTSTATUS,
+    >, // 32
+    pub pfnCreateNewModeInfo: Option<
+        unsafe extern "system" fn(HANDLE, *mut *mut D3DKMDT_VIDPN_TARGET_MODE) -> NTSTATUS,
+    >, // 40
+    pub pfnAddMode: Option<
+        unsafe extern "system" fn(HANDLE, *mut D3DKMDT_VIDPN_TARGET_MODE) -> NTSTATUS,
+    >, // 48
+    pub pfnPinMode: Option<unsafe extern "system" fn(HANDLE, UINT) -> NTSTATUS>, // 56
+}
+
+/// `DXGK_VIDPN_INTERFACE` (88 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DXGK_VIDPN_INTERFACE {
+    pub Version: UINT, // 0 (+4 pad)
+    pub pfnGetTopology: Option<
+        unsafe extern "system" fn(HANDLE, *mut HANDLE, *mut *const DXGK_VIDPNTOPOLOGY_INTERFACE) -> NTSTATUS,
+    >, // 8
+    pub pfnAcquireSourceModeSet: Option<
+        unsafe extern "system" fn(
+            HANDLE,
+            D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+            *mut HANDLE,
+            *mut *const DXGK_VIDPNSOURCEMODESET_INTERFACE,
+        ) -> NTSTATUS,
+    >, // 16
+    pub pfnReleaseSourceModeSet: Option<unsafe extern "system" fn(HANDLE, HANDLE) -> NTSTATUS>, // 24
+    pub pfnCreateNewSourceModeSet: Option<
+        unsafe extern "system" fn(
+            HANDLE,
+            D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+            *mut HANDLE,
+            *mut *const DXGK_VIDPNSOURCEMODESET_INTERFACE,
+        ) -> NTSTATUS,
+    >, // 32
+    pub pfnAssignSourceModeSet: Option<
+        unsafe extern "system" fn(HANDLE, D3DDDI_VIDEO_PRESENT_SOURCE_ID, HANDLE) -> NTSTATUS,
+    >, // 40
+    pub pfnAssignMultisamplingMethodSet: PVOID, // 48
+    pub pfnAcquireTargetModeSet: Option<
+        unsafe extern "system" fn(
+            HANDLE,
+            D3DDDI_VIDEO_PRESENT_TARGET_ID,
+            *mut HANDLE,
+            *mut *const DXGK_VIDPNTARGETMODESET_INTERFACE,
+        ) -> NTSTATUS,
+    >, // 56
+    pub pfnReleaseTargetModeSet: Option<unsafe extern "system" fn(HANDLE, HANDLE) -> NTSTATUS>, // 64
+    pub pfnCreateNewTargetModeSet: Option<
+        unsafe extern "system" fn(
+            HANDLE,
+            D3DDDI_VIDEO_PRESENT_TARGET_ID,
+            *mut HANDLE,
+            *mut *const DXGK_VIDPNTARGETMODESET_INTERFACE,
+        ) -> NTSTATUS,
+    >, // 72
+    pub pfnAssignTargetModeSet: Option<
+        unsafe extern "system" fn(HANDLE, D3DDDI_VIDEO_PRESENT_TARGET_ID, HANDLE) -> NTSTATUS,
+    >, // 80
+}
+
 /// `DXGK_QUERYADAPTERINFOTYPE` enum values.
 pub mod query_adapter_info {
     pub const UMDRIVERPRIVATE: u32 = 0;
@@ -755,7 +966,9 @@ pub struct DXGKRNL_INTERFACE {
     pub DxgkCbEnumHandleChildren: PVOID,                                            // 120
     pub DxgkCbNotifyInterrupt: Option<unsafe extern "system" fn(HANDLE, *const DXGKARGCB_NOTIFY_INTERRUPT_DATA)>, // 128
     pub DxgkCbNotifyDpc: Option<unsafe extern "system" fn(HANDLE)>,                 // 136
-    pub DxgkCbQueryVidPnInterface: PVOID,                                           // 144
+    pub DxgkCbQueryVidPnInterface: Option<
+        unsafe extern "system" fn(HANDLE, UINT, *mut *const DXGK_VIDPN_INTERFACE) -> NTSTATUS,
+    >,                                                                              // 144
     pub DxgkCbQueryMonitorInterface: PVOID,                                         // 152
     pub DxgkCbGetCaptureAddress: PVOID,                                             // 160
     pub DxgkCbLogEtwEvent: PVOID,                                                   // 168
@@ -988,4 +1201,16 @@ const _: () = {
     assert!(size_of::<DXGKARGCB_NOTIFY_INTERRUPT_DATA>() == 80);
     assert!(offset_of!(DXGKARGCB_NOTIFY_INTERRUPT_DATA, u) == 8);
     assert!(size_of::<DXGK_NODEMETADATA>() == 74);
+
+    assert!(size_of::<DXGK_VIDPN_INTERFACE>() == 88);
+    assert!(offset_of!(DXGK_VIDPN_INTERFACE, pfnAssignTargetModeSet) == 80);
+    assert!(size_of::<DXGK_VIDPNTOPOLOGY_INTERFACE>() == 96);
+    assert!(offset_of!(DXGK_VIDPNTOPOLOGY_INTERFACE, pfnAcquireFirstPathInfo) == 40);
+    assert!(size_of::<D3DKMDT_VIDPN_PRESENT_PATH>() == 360);
+    assert!(size_of::<DXGK_VIDPNSOURCEMODESET_INTERFACE>() == 64);
+    assert!(size_of::<D3DKMDT_VIDPN_SOURCE_MODE>() == 40);
+    assert!(size_of::<DXGK_VIDPNTARGETMODESET_INTERFACE>() == 64);
+    assert!(size_of::<D3DKMDT_VIDPN_TARGET_MODE>() == 72);
+    assert!(size_of::<D3DKMDT_VIDEO_SIGNAL_INFO>() == 56);
+    assert!(size_of::<DXGKARG_ENUMVIDPNCOFUNCMODALITY>() == 24);
 };

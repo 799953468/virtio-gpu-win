@@ -140,6 +140,11 @@ fn test_full_e2e_d3d11_umd_to_kmd_to_qemu_virgl_triangle() {
 
 #[test]
 fn test_venus_blob_dma_transfer_and_wddm_submission_fence() {
+    assert!(
+        core::mem::size_of::<VirtioGpuDevice<QemuVirtioGpuBus>>() <= 1024,
+        "VirtioGpuDevice must remain compact for Ring 0 stack safety: {} bytes",
+        core::mem::size_of::<VirtioGpuDevice<QemuVirtioGpuBus>>()
+    );
     let bus = QemuVirtioGpuBus::new();
     let bus_obs = bus.clone();
     let mut gpu = VirtioGpuDevice::init(bus).expect("device init");

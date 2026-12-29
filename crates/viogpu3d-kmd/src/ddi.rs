@@ -2,7 +2,7 @@
 
 use alloc::boxed::Box;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use viogpu_abi::{
     ViogpuAllocationPrivateData, ViogpuContextPrivateData, ViogpuEscapeAdapterCaps,
@@ -23,7 +23,9 @@ pub struct ViogpuAdapter {
     pub dxgk_interface: DXGKRNL_INTERFACE,
     pub device_info: DXGK_DEVICE_INFO,
     pub start_info: DXGK_START_INFO,
-    pub gpu: Option<VirtioGpuDevice<KernelPciBus>>,
+    pub gpu: Option<Box<VirtioGpuDevice<KernelPciBus>>>,
+    /// Cached MMIO virtual address of VirtIO `ISR_CFG` for lock-free DIRQL interrupt handling.
+    pub isr_mmio_va: AtomicPtr<u8>,
     pub lock: KSPIN_LOCK,
     pub vsync_enabled: AtomicBool,
     pub last_submitted_fence: AtomicU32,
@@ -96,7 +98,7 @@ pub unsafe fn driver_entry(
 
     klog_info(b"[viogpu3d] DriverEntry: initializing Rust WDDM 1.3 VirtIO-GPU 3D driver\n\0");
 
-    let mut init = DRIVER_INITIALIZATION_DATA::default();
+    let mut init = Box::new(DRIVER_INITIALIZATION_DATA::default());
     init.Version = DXGKDDI_INTERFACE_VERSION_WDDM1_3;
 
     // Lifecycle & PnP
@@ -172,7 +174,7 @@ pub unsafe fn driver_entry(
     init.DxgkDdiQueryEngineStatus = Some(ddi_query_engine_status);
     init.DxgkDdiResetEngine = Some(ddi_reset_engine);
 
-    DxgkInitialize(driver_object, registry_path, &mut init)
+    DxgkInitialize(driver_object, registry_path, init.as_mut())
 }
 
 unsafe extern "system" fn ddi_add_device(
@@ -189,6 +191,7 @@ unsafe extern "system" fn ddi_add_device(
         device_info: DXGK_DEVICE_INFO::default(),
         start_info: DXGK_START_INFO::default(),
         gpu: None,
+        isr_mmio_va: AtomicPtr::new(core::ptr::null_mut()),
         lock: 0,
         vsync_enabled: AtomicBool::new(false),
         last_submitted_fence: AtomicU32::new(0),
@@ -219,7 +222,23 @@ unsafe extern "system" fn ddi_start_device(
 
     let adapter = &mut *(miniport_device_context as *mut ViogpuAdapter);
     adapter.start_info = *dxgk_start_info;
-    adapter.dxgk_interface = *dxgk_interface;
+
+    // Safely copy only `dxgk_interface->Size` bytes (264 bytes on WDDM 1.3) to avoid
+    // reading past the end of `dxgkrnl`'s allocation into an unmapped guard page.
+    core::ptr::write_bytes(
+        (&mut adapter.dxgk_interface as *mut DXGKRNL_INTERFACE) as *mut u8,
+        0,
+        size_of::<DXGKRNL_INTERFACE>(),
+    );
+    let iface_bytes = ((*dxgk_interface).Size as usize).min(size_of::<DXGKRNL_INTERFACE>());
+    if iface_bytes < 16 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    core::ptr::copy_nonoverlapping(
+        dxgk_interface as *const u8,
+        (&mut adapter.dxgk_interface as *mut DXGKRNL_INTERFACE) as *mut u8,
+        iface_bytes,
+    );
 
     if let Some(get_info) = adapter.dxgk_interface.DxgkCbGetDeviceInformation {
         let status = get_info(adapter.dxgk_interface.DeviceHandle, &mut adapter.device_info);
@@ -233,9 +252,15 @@ unsafe extern "system" fn ddi_start_device(
     match VirtioGpuDevice::init(pci_bus) {
         Ok(gpu) => {
             let scanouts = gpu.config.num_scanouts.clamp(1, 16);
+            let isr_va = gpu
+                .caps
+                .isr_cfg
+                .and_then(|r| gpu.bus.mapped_va(r.bar, r.offset))
+                .unwrap_or(core::ptr::null_mut());
             *number_of_video_present_sources = scanouts;
             *number_of_children = scanouts;
             adapter.gpu = Some(gpu);
+            adapter.isr_mmio_va.store(isr_va, Ordering::Release);
             klog_info(b"[viogpu3d] VirtIO-GPU 3D hardware initialized successfully\n\0");
             STATUS_SUCCESS
         }
@@ -249,6 +274,9 @@ unsafe extern "system" fn ddi_start_device(
 unsafe extern "system" fn ddi_stop_device(miniport_device_context: PVOID) -> NTSTATUS {
     if !miniport_device_context.is_null() {
         let adapter = &mut *(miniport_device_context as *mut ViogpuAdapter);
+        adapter
+            .isr_mmio_va
+            .store(core::ptr::null_mut(), Ordering::SeqCst);
         let _guard = SpinLockGuard::acquire(&mut adapter.lock);
         adapter.gpu = None;
     }
@@ -278,16 +306,13 @@ unsafe extern "system" fn ddi_interrupt_routine(
         return 0;
     }
     let adapter = &*(miniport_device_context as *const ViogpuAdapter);
-    let gpu = match adapter.gpu.as_ref() {
-        Some(g) => g,
-        None => return 0,
-    };
+    let isr_ptr = adapter.isr_mmio_va.load(Ordering::Acquire);
+    if isr_ptr.is_null() {
+        return 0;
+    }
 
-    let isr = match gpu.read_isr_status() {
-        Ok(v) => v,
-        Err(_) => return 0,
-    };
-
+    // Lock-free DIRQL read-to-clear of VirtIO PCI ISR status register.
+    let isr = core::ptr::read_volatile(isr_ptr);
     if (isr & (isr_status::QUEUE_INTERRUPT | isr_status::CONFIG_INTERRUPT)) != 0 {
         if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
             queue_dpc(adapter.dxgk_interface.DeviceHandle);
@@ -500,10 +525,14 @@ unsafe extern "system" fn ddi_query_adapter_info(
             {
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            let mut caps = DXGK_DRIVERCAPS_WDDM2_0::default();
+            // Write directly into caller buffer to avoid placing a 576-byte struct on the kernel stack.
+            let out_bytes = q.pOutputData as *mut u8;
+            core::ptr::write_bytes(out_bytes, 0, q.OutputDataSize as usize);
+
+            let caps = &mut *(q.pOutputData as *mut DXGK_DRIVERCAPS_WDDM2_0);
             caps.HighestAcceptableAddress = 0x0000_FFFF_FFFF_FFFFi64;
             caps.MaxAllocationListSlotId = 32;
-            caps.ApertureSegmentCommitLimit = 512 * 1024 * 1024;
+            caps.ApertureSegmentCommitLimit = 256 * 1024 * 1024;
             caps.MaxPointerWidth = 64;
             caps.MaxPointerHeight = 64;
             caps.PointerCaps = 0x3; // Color | MaskedColor
@@ -519,13 +548,7 @@ unsafe extern "system" fn ddi_query_adapter_info(
             ];
             caps.SupportNonVGA = 1;
             caps.SupportPerEngineTDR = 1;
-            caps.SupportSurpriseRemoval = 1;
-            let copy_len = (q.OutputDataSize as usize).min(size_of::<DXGK_DRIVERCAPS_WDDM2_0>());
-            core::ptr::copy_nonoverlapping(
-                (&caps as *const DXGK_DRIVERCAPS_WDDM2_0) as *const u8,
-                q.pOutputData as *mut u8,
-                copy_len,
-            );
+            caps.SupportSurpriseRemovalInHibernation = 1;
             STATUS_SUCCESS
         }
         query_adapter_info::NUMPOWERCOMPONENTS => {
@@ -542,36 +565,22 @@ unsafe extern "system" fn ddi_query_adapter_info(
                 return STATUS_BUFFER_TOO_SMALL;
             }
             let out = &mut *(q.pOutputData as *mut DXGK_QUERYSEGMENTOUT3);
-            let shm_size = adapter
-                .gpu
-                .as_ref()
-                .map_or(0, |g| g.shm_bar_size());
-            let seg_count = if shm_size > 0 { 2 } else { 1 };
-
             if out.pSegmentDescriptor.is_null() {
-                out.NbSegment = seg_count;
+                out.NbSegment = 1;
                 return STATUS_SUCCESS;
             }
 
-            // Segment 1: 512 MiB CPU-visible Aperture Segment for VirtIO DMA allocations & 3D staging
+            // Segment 1: 256 MiB cache-coherent Aperture segment backed by Windows system RAM MDLs.
+            // Note: CpuVisible MUST be 0 when CpuTranslatedAddress is 0 so dxgmms2 never maps PA 0.
             let seg0 = &mut *out.pSegmentDescriptor.add(0);
             *seg0 = DXGK_SEGMENTDESCRIPTOR3::default();
-            seg0.Flags = 0x1 | 0x4 | 0x10; // Aperture | CpuVisible | CacheCoherent
+            seg0.Flags = 0x1 | 0x10; // Aperture | CacheCoherent
             seg0.BaseAddress = 0x1000_0000;
-            seg0.Size = 512 * 1024 * 1024;
-            seg0.CommitLimit = 512 * 1024 * 1024;
+            seg0.CpuTranslatedAddress = 0;
+            seg0.Size = 256 * 1024 * 1024;
+            seg0.CommitLimit = 256 * 1024 * 1024;
 
-            // Segment 2 (when host exposes SHM BAR): Host-Visible VRAM for Venus/Blob zero-copy mappings
-            if seg_count == 2 {
-                let seg1 = &mut *out.pSegmentDescriptor.add(1);
-                *seg1 = DXGK_SEGMENTDESCRIPTOR3::default();
-                seg1.Flags = 0x4 | 0x0008_0000; // CpuVisible | LocalBudgetGroup
-                seg1.BaseAddress = 0x4000_0000;
-                seg1.Size = shm_size as usize;
-                seg1.CommitLimit = shm_size as usize;
-            }
-
-            out.NbSegment = seg_count;
+            out.NbSegment = 1;
             out.PagingBufferSegmentId = 1;
             out.PagingBufferSize = 64 * 1024;
             out.PagingBufferPrivateDataSize = 256;
@@ -833,7 +842,7 @@ unsafe extern "system" fn ddi_create_allocation(
         info.SupportedWriteSegmentSet = 0x1;
         info.EvictionSegmentSet = 0x1;
         info.PreferredSegment = 1;
-        info.Flags = 0x1 | 0x2; // CpuVisible
+        info.Flags = 0x1; // CpuVisible
 
         let alloc = Box::new(ViogpuAllocationHandle {
             host_res_id,
@@ -1179,14 +1188,254 @@ unsafe extern "system" fn ddi_recommend_functional_vidpn(
     _h_adapter: HANDLE,
     _args: PCVOID,
 ) -> NTSTATUS {
-    STATUS_SUCCESS
+    // Instruct DMM to build a default topology and query us via DxgkDdiEnumVidPnCofuncModality.
+    STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN
 }
 
 unsafe extern "system" fn ddi_enum_vidpn_cofunc_modality(
-    _h_adapter: HANDLE,
-    _args: PCVOID,
+    h_adapter: HANDLE,
+    args: PCVOID,
 ) -> NTSTATUS {
+    if h_adapter.is_null() || args.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let adapter = &*(h_adapter as *const ViogpuAdapter);
+    let enum_args = &*(args as *const DXGKARG_ENUMVIDPNCOFUNCMODALITY);
+    let query_vidpn = match adapter.dxgk_interface.DxgkCbQueryVidPnInterface {
+        Some(f) => f,
+        None => return STATUS_SUCCESS,
+    };
+
+    let mut vidpn_iface_ptr: *const DXGK_VIDPN_INTERFACE = core::ptr::null();
+    let status = query_vidpn(
+        enum_args.hConstrainingVidPn,
+        DXGK_VIDPN_INTERFACE_VERSION_V1,
+        &mut vidpn_iface_ptr,
+    );
+    if status != STATUS_SUCCESS || vidpn_iface_ptr.is_null() {
+        return status;
+    }
+    let vidpn_iface = &*vidpn_iface_ptr;
+
+    let get_topo = match vidpn_iface.pfnGetTopology {
+        Some(f) => f,
+        None => return STATUS_SUCCESS,
+    };
+    let mut h_topo: HANDLE = core::ptr::null_mut();
+    let mut topo_iface_ptr: *const DXGK_VIDPNTOPOLOGY_INTERFACE = core::ptr::null();
+    let status = get_topo(
+        enum_args.hConstrainingVidPn,
+        &mut h_topo,
+        &mut topo_iface_ptr,
+    );
+    if status != STATUS_SUCCESS || topo_iface_ptr.is_null() {
+        return status;
+    }
+    let topo_iface = &*topo_iface_ptr;
+
+    let (pref_w, pref_h) = adapter
+        .gpu
+        .as_ref()
+        .map_or((1280u32, 720u32), |g| g.active_scanout_resolution());
+    let candidate_modes: [(u32, u32); 3] = [(pref_w.max(640), pref_h.max(480)), (1280, 720), (1024, 768)];
+
+    let first_fn = match topo_iface.pfnAcquireFirstPathInfo {
+        Some(f) => f,
+        None => return STATUS_SUCCESS,
+    };
+    let next_fn = topo_iface.pfnAcquireNextPathInfo;
+    let release_path_fn = topo_iface.pfnReleasePathInfo;
+
+    let mut path_ptr: *const D3DKMDT_VIDPN_PRESENT_PATH = core::ptr::null();
+    let mut st = first_fn(h_topo, &mut path_ptr);
+    while st == STATUS_SUCCESS && !path_ptr.is_null() {
+        let src_id = (*path_ptr).VidPnSourceId;
+        let tgt_id = (*path_ptr).VidPnTargetId;
+
+        populate_source_mode_set(vidpn_iface, enum_args.hConstrainingVidPn, src_id, &candidate_modes);
+        populate_target_mode_set(vidpn_iface, enum_args.hConstrainingVidPn, tgt_id, &candidate_modes);
+
+        let mut next_path: *const D3DKMDT_VIDPN_PRESENT_PATH = core::ptr::null();
+        let next_st = match next_fn {
+            Some(f) => f(h_topo, path_ptr, &mut next_path),
+            None => STATUS_GRAPHICS_NO_MORE_ELEMENTS_IN_DATASET,
+        };
+        if let Some(rel) = release_path_fn {
+            let _ = rel(h_topo, path_ptr);
+        }
+        if next_st != STATUS_SUCCESS || next_path.is_null() {
+            break;
+        }
+        path_ptr = next_path;
+        st = next_st;
+    }
+
     STATUS_SUCCESS
+}
+
+unsafe fn populate_source_mode_set(
+    vidpn_iface: &DXGK_VIDPN_INTERFACE,
+    h_vidpn: HANDLE,
+    src_id: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+    modes: &[(u32, u32)],
+) {
+    let (Some(acq), Some(rel), Some(create_set), Some(assign_set)) = (
+        vidpn_iface.pfnAcquireSourceModeSet,
+        vidpn_iface.pfnReleaseSourceModeSet,
+        vidpn_iface.pfnCreateNewSourceModeSet,
+        vidpn_iface.pfnAssignSourceModeSet,
+    ) else {
+        return;
+    };
+
+    let mut cur_set: HANDLE = core::ptr::null_mut();
+    let mut cur_iface: *const DXGK_VIDPNSOURCEMODESET_INTERFACE = core::ptr::null();
+    if acq(h_vidpn, src_id, &mut cur_set, &mut cur_iface) == STATUS_SUCCESS && !cur_iface.is_null() {
+        let mut pinned: *const D3DKMDT_VIDPN_SOURCE_MODE = core::ptr::null();
+        let has_pinned = if let Some(acq_pin) = (*cur_iface).pfnAcquirePinnedModeInfo {
+            let st = acq_pin(cur_set, &mut pinned);
+            if st == STATUS_SUCCESS && !pinned.is_null() {
+                if let Some(rel_m) = (*cur_iface).pfnReleaseModeInfo {
+                    let _ = rel_m(cur_set, pinned);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let _ = rel(h_vidpn, cur_set);
+        if has_pinned {
+            return;
+        }
+    }
+
+    let mut new_set: HANDLE = core::ptr::null_mut();
+    let mut new_iface_ptr: *const DXGK_VIDPNSOURCEMODESET_INTERFACE = core::ptr::null();
+    if create_set(h_vidpn, src_id, &mut new_set, &mut new_iface_ptr) != STATUS_SUCCESS
+        || new_iface_ptr.is_null()
+    {
+        return;
+    }
+    let new_iface = &*new_iface_ptr;
+    let (Some(create_mode), Some(add_mode)) = (new_iface.pfnCreateNewModeInfo, new_iface.pfnAddMode)
+    else {
+        let _ = rel(h_vidpn, new_set);
+        return;
+    };
+
+    let mut added = 0u32;
+    for &(w, h) in modes {
+        let mut mode_ptr: *mut D3DKMDT_VIDPN_SOURCE_MODE = core::ptr::null_mut();
+        if create_mode(new_set, &mut mode_ptr) == STATUS_SUCCESS && !mode_ptr.is_null() {
+            let m = &mut *mode_ptr;
+            m.Type = D3DKMDT_RMT_GRAPHICS;
+            m.Format.PrimSurfSize = D3DKMDT_2DREGION { cx: w, cy: h };
+            m.Format.VisibleRegionSize = D3DKMDT_2DREGION { cx: w, cy: h };
+            m.Format.Stride = w.saturating_mul(4);
+            m.Format.PixelFormat = D3DDDIFMT_A8R8G8B8;
+            m.Format.ColorBasis = 2; // D3DKMDT_CB_SRGB
+            m.Format.PixelValueAccessMode = 1; // D3DKMDT_PVAM_DIRECT
+            if add_mode(new_set, mode_ptr) == STATUS_SUCCESS {
+                added += 1;
+            } else if let Some(rel_m) = new_iface.pfnReleaseModeInfo {
+                let _ = rel_m(new_set, mode_ptr);
+            }
+        }
+    }
+
+    if added > 0 {
+        let _ = assign_set(h_vidpn, src_id, new_set);
+    } else {
+        let _ = rel(h_vidpn, new_set);
+    }
+}
+
+unsafe fn populate_target_mode_set(
+    vidpn_iface: &DXGK_VIDPN_INTERFACE,
+    h_vidpn: HANDLE,
+    tgt_id: D3DDDI_VIDEO_PRESENT_TARGET_ID,
+    modes: &[(u32, u32)],
+) {
+    let (Some(acq), Some(rel), Some(create_set), Some(assign_set)) = (
+        vidpn_iface.pfnAcquireTargetModeSet,
+        vidpn_iface.pfnReleaseTargetModeSet,
+        vidpn_iface.pfnCreateNewTargetModeSet,
+        vidpn_iface.pfnAssignTargetModeSet,
+    ) else {
+        return;
+    };
+
+    let mut cur_set: HANDLE = core::ptr::null_mut();
+    let mut cur_iface: *const DXGK_VIDPNTARGETMODESET_INTERFACE = core::ptr::null();
+    if acq(h_vidpn, tgt_id, &mut cur_set, &mut cur_iface) == STATUS_SUCCESS && !cur_iface.is_null() {
+        let mut pinned: *const D3DKMDT_VIDPN_TARGET_MODE = core::ptr::null();
+        let has_pinned = if let Some(acq_pin) = (*cur_iface).pfnAcquirePinnedModeInfo {
+            let st = acq_pin(cur_set, &mut pinned);
+            if st == STATUS_SUCCESS && !pinned.is_null() {
+                if let Some(rel_m) = (*cur_iface).pfnReleaseModeInfo {
+                    let _ = rel_m(cur_set, pinned);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let _ = rel(h_vidpn, cur_set);
+        if has_pinned {
+            return;
+        }
+    }
+
+    let mut new_set: HANDLE = core::ptr::null_mut();
+    let mut new_iface_ptr: *const DXGK_VIDPNTARGETMODESET_INTERFACE = core::ptr::null();
+    if create_set(h_vidpn, tgt_id, &mut new_set, &mut new_iface_ptr) != STATUS_SUCCESS
+        || new_iface_ptr.is_null()
+    {
+        return;
+    }
+    let new_iface = &*new_iface_ptr;
+    let (Some(create_mode), Some(add_mode)) = (new_iface.pfnCreateNewModeInfo, new_iface.pfnAddMode)
+    else {
+        let _ = rel(h_vidpn, new_set);
+        return;
+    };
+
+    let mut added = 0u32;
+    for (idx, &(w, h)) in modes.iter().enumerate() {
+        let mut mode_ptr: *mut D3DKMDT_VIDPN_TARGET_MODE = core::ptr::null_mut();
+        if create_mode(new_set, &mut mode_ptr) == STATUS_SUCCESS && !mode_ptr.is_null() {
+            let m = &mut *mode_ptr;
+            m.VideoSignalInfo.VideoStandard = D3DKMDT_VSS_OTHER;
+            m.VideoSignalInfo.TotalSize = D3DKMDT_2DREGION { cx: w, cy: h };
+            m.VideoSignalInfo.ActiveSize = D3DKMDT_2DREGION { cx: w, cy: h };
+            m.VideoSignalInfo.VSyncFreq = D3DDDI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            };
+            m.VideoSignalInfo.HSyncFreq = D3DDDI_RATIONAL {
+                Numerator: h.saturating_mul(60),
+                Denominator: 1,
+            };
+            m.VideoSignalInfo.PixelRate = (w as usize) * (h as usize) * 60;
+            m.VideoSignalInfo.AdditionalSignalInfo = 1; // Progressive scanline ordering
+            m.Preference = if idx == 0 { D3DKMDT_MP_PREFERRED } else { 2 };
+            if add_mode(new_set, mode_ptr) == STATUS_SUCCESS {
+                added += 1;
+            } else if let Some(rel_m) = new_iface.pfnReleaseModeInfo {
+                let _ = rel_m(new_set, mode_ptr);
+            }
+        }
+    }
+
+    if added > 0 {
+        let _ = assign_set(h_vidpn, tgt_id, new_set);
+    } else {
+        let _ = rel(h_vidpn, new_set);
+    }
 }
 
 unsafe extern "system" fn ddi_commit_vidpn(_h_adapter: HANDLE, _args: PCVOID) -> NTSTATUS {
@@ -1204,7 +1453,7 @@ unsafe extern "system" fn ddi_recommend_monitor_modes(
     _h_adapter: HANDLE,
     _args: PCVOID,
 ) -> NTSTATUS {
-    STATUS_SUCCESS
+    STATUS_GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY
 }
 
 unsafe extern "system" fn ddi_query_vidpn_hw_capability(

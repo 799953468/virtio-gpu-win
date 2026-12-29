@@ -45,6 +45,16 @@ pub struct KernelPciBus {
 unsafe impl Send for KernelPciBus {}
 
 impl KernelPciBus {
+    /// Returns the mapped kernel virtual address of `(bar, offset)` if mapped (used for lock-free DIRQL ISR).
+    pub fn mapped_va(&self, bar: u8, offset: u64) -> Option<*mut u8> {
+        let idx = bar as usize;
+        if idx < self.bars.len() && self.bars[idx].mapped && offset < self.bars[idx].length {
+            Some(unsafe { self.bars[idx].virt_addr.add(offset as usize) })
+        } else {
+            None
+        }
+    }
+
     /// Initializes and matches all memory BARs from `DXGK_DEVICE_INFO.TranslatedResourceList`
     /// against the device's real PCI BAR0..BAR5 config registers (supporting 32-bit and 64-bit BARs).
     pub unsafe fn from_device_info(

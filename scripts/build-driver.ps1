@@ -57,6 +57,9 @@ try {
     if ($kmdImports -notmatch "ntoskrnl\.exe") {
         throw "viogpu3d.sys missing ntoskrnl.exe imports!"
     }
+    if ($kmdImports -match "__chkstk") {
+        throw "KERNEL STACK SAFETY FAIL: viogpu3d.sys imports __chkstk (a function allocates >= 4 KiB on the 24 KiB Windows kernel stack)!"
+    }
 
     $umdExports = cmd /c "call `"$VcVars`" >nul && dumpbin /exports `"$UmdDst`"" | Out-String
     foreach ($sym in @("OpenAdapter10_2", "OpenAdapter", "vk_icdNegotiateLoaderICDInterfaceVersion", "vk_icdGetInstanceProcAddr")) {

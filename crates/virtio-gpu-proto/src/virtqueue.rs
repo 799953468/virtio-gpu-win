@@ -1,5 +1,9 @@
 //! VirtIO 1.2 Split Virtqueue wire structures and lock-free ring state machine.
 
+#[cfg(any(feature = "alloc", test))]
+use alloc::boxed::Box;
+#[cfg(any(feature = "alloc", test))]
+use alloc::vec;
 use core::mem::size_of;
 use core::sync::atomic::{fence, Ordering};
 
@@ -118,9 +122,9 @@ pub const MAX_VIRTQUEUE_SIZE: usize = 512;
 
 /// Driver-side Split Virtqueue manager operating over a contiguous DMA buffer.
 ///
-/// Safety invariant: The caller must provide a valid DMA memory region of at least
-/// `SplitVirtqueueLayout::compute(queue_size).total_size` bytes that remains pinned
-/// for the lifetime of this `SplitVirtqueue`.
+/// Ring tracking arrays (`tokens`, `in_flight`) are heap-allocated when `alloc` is enabled
+/// so `size_of::<SplitVirtqueue>()` stays under 128 bytes and never overflows the 24 KiB
+/// Windows kernel thread stack.
 pub struct SplitVirtqueue {
     queue_size: u16,
     queue_index: u16,
@@ -133,9 +137,15 @@ pub struct SplitVirtqueue {
     avail_idx: u16,
     last_used_idx: u16,
     /// Per-head-descriptor opaque caller token (e.g., fence ID or request tag).
-    tokens: [u64; MAX_VIRTQUEUE_SIZE],
+    #[cfg(any(feature = "alloc", test))]
+    tokens: Box<[u64]>,
+    #[cfg(not(any(feature = "alloc", test)))]
+    tokens: [u64; 32],
     /// Tracks whether each descriptor index is currently head of an in-flight chain.
-    in_flight: [bool; MAX_VIRTQUEUE_SIZE],
+    #[cfg(any(feature = "alloc", test))]
+    in_flight: Box<[bool]>,
+    #[cfg(not(any(feature = "alloc", test)))]
+    in_flight: [bool; 32],
 }
 
 // Safety: `SplitVirtqueue` is synchronized externally by the driver's spinlock/mutex.
@@ -154,8 +164,13 @@ impl SplitVirtqueue {
         dma_va: *mut u8,
         dma_pa: u64,
     ) -> Result<Self, VirtqueueError> {
+        #[cfg(any(feature = "alloc", test))]
+        let max_q = MAX_VIRTQUEUE_SIZE;
+        #[cfg(not(any(feature = "alloc", test)))]
+        let max_q = 32usize;
+
         if queue_size == 0
-            || (queue_size as usize) > MAX_VIRTQUEUE_SIZE
+            || (queue_size as usize) > max_q
             || (queue_size & (queue_size - 1)) != 0
         {
             return Err(VirtqueueError::InvalidQueueSize);
@@ -195,9 +210,25 @@ impl SplitVirtqueue {
             num_free: queue_size,
             avail_idx: 0,
             last_used_idx: 0,
-            tokens: [0; MAX_VIRTQUEUE_SIZE],
-            in_flight: [false; MAX_VIRTQUEUE_SIZE],
+            #[cfg(any(feature = "alloc", test))]
+            tokens: vec![0u64; queue_size as usize].into_boxed_slice(),
+            #[cfg(not(any(feature = "alloc", test)))]
+            tokens: [0u64; 32],
+            #[cfg(any(feature = "alloc", test))]
+            in_flight: vec![false; queue_size as usize].into_boxed_slice(),
+            #[cfg(not(any(feature = "alloc", test)))]
+            in_flight: [false; 32],
         })
+    }
+
+    /// Enables or suppresses device interrupts for this virtqueue via `avail.flags`.
+    pub fn set_interrupts_enabled(&mut self, enabled: bool) {
+        unsafe {
+            let flags_ptr = self.dma_va.add(self.layout.avail_offset) as *mut u16;
+            let val = if enabled { 0 } else { avail_flags::NO_INTERRUPT };
+            core::ptr::write_volatile(flags_ptr, val);
+            fence(Ordering::SeqCst);
+        }
     }
 
     pub fn queue_index(&self) -> u16 {

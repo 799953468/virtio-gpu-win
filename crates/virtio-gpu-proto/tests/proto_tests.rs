@@ -184,3 +184,25 @@ fn test_ctx_create_and_dxgi_format_mapping() {
     assert_eq!(ring.buffer_offset, 4096);
     assert_eq!(ring.shmem_size, 4096 + 65536 + 4096);
 }
+
+#[test]
+fn test_split_virtqueue_compact_stack_size_and_irq_masking() {
+    // Regression guard against Windows Ring 0 24 KiB kernel stack overflow (BSOD 0x50 in __chkstk)
+    assert!(
+        core::mem::size_of::<SplitVirtqueue>() <= 128,
+        "SplitVirtqueue grew too large for Ring 0 stack safety: {} bytes",
+        core::mem::size_of::<SplitVirtqueue>()
+    );
+
+    let layout = SplitVirtqueueLayout::compute(16).unwrap();
+    let mut backing = vec![0u8; layout.total_size];
+    let mut vq = unsafe { SplitVirtqueue::init(0, 16, 0, backing.as_mut_ptr(), 0x1000_0000) }.unwrap();
+
+    vq.set_interrupts_enabled(false);
+    let flags_off = u16::from_le_bytes([backing[layout.avail_offset], backing[layout.avail_offset + 1]]);
+    assert_eq!(flags_off, virtio_gpu_proto::virtqueue::avail_flags::NO_INTERRUPT);
+
+    vq.set_interrupts_enabled(true);
+    let flags_on = u16::from_le_bytes([backing[layout.avail_offset], backing[layout.avail_offset + 1]]);
+    assert_eq!(flags_on, 0);
+}

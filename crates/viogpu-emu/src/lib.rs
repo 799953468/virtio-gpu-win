@@ -805,7 +805,7 @@ impl VirtioHardwareBus for QemuVirtioGpuBus {
 
 /// Bridges `viogpu3d-umd::EscapeTransport` directly into a `VirtioGpuDevice<QemuVirtioGpuBus>`.
 pub struct EmulatedKmdTransport {
-    pub device: VirtioGpuDevice<QemuVirtioGpuBus>,
+    pub device: Box<VirtioGpuDevice<QemuVirtioGpuBus>>,
 }
 
 // Safety: Used in single-threaded / test harness contexts.
