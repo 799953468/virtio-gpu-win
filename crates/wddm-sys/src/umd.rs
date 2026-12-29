@@ -8,17 +8,38 @@ use crate::nt::*;
 pub const D3D11_0_DDI_INTERFACE_VERSION: u32 = 0x000B_000A;
 pub const D3D11_0_DDI_BUILD_VERSION: u32 = 2;
 pub const D3D11_1_DDI_INTERFACE_VERSION: u32 = 0x000B_000F;
+pub const D3D11_1_DDI_BUILD_VERSION: u32 = 0;
+pub const D3DWDDM1_3_DDI_INTERFACE_VERSION: u32 = 0x000B_0010;
+pub const D3DWDDM1_3_DDI_BUILD_VERSION: u32 = 1;
 pub const D3DWDDM2_0_DDI_INTERFACE_VERSION: u32 = 0x000B_0020;
+pub const D3DWDDM2_0_DDI_BUILD_VERSION: u32 = 9;
 
-/// Combined 64-bit supported DDI version entry returned by `pfnGetSupportedVersions`
-/// (`((((UINT64)D3D11_0_DDI_INTERFACE_VERSION) << 32) | (((UINT64)D3D11_0_DDI_BUILD_VERSION) << 16))`).
+/// Combined 64-bit supported DDI version entries returned by `pfnGetSupportedVersions`.
 pub const D3D11_0_DDI_SUPPORTED: u64 = ((D3D11_0_DDI_INTERFACE_VERSION as u64) << 32)
     | ((D3D11_0_DDI_BUILD_VERSION as u64) << 16);
+pub const D3D11_1_DDI_SUPPORTED: u64 = ((D3D11_1_DDI_INTERFACE_VERSION as u64) << 32)
+    | ((D3D11_1_DDI_BUILD_VERSION as u64) << 16);
+pub const D3DWDDM1_3_DDI_SUPPORTED: u64 = ((D3DWDDM1_3_DDI_INTERFACE_VERSION as u64) << 32)
+    | ((D3DWDDM1_3_DDI_BUILD_VERSION as u64) << 16);
+pub const D3DWDDM2_0_DDI_SUPPORTED: u64 = ((D3DWDDM2_0_DDI_INTERFACE_VERSION as u64) << 32)
+    | ((D3DWDDM2_0_DDI_BUILD_VERSION as u64) << 16);
 
 // `D3D10_2DDICAPS_TYPE` values
 pub const D3D11DDICAPS_THREADING: u32 = 128;
 pub const D3D11DDICAPS_SHADER: u32 = 129;
 pub const D3D11DDICAPS_3DPIPELINESUPPORT: u32 = 130;
+pub const D3D11_1DDICAPS_D3D11_OPTIONS: u32 = 131;
+pub const D3D11_1DDICAPS_ARCHITECTURE_INFO: u32 = 132;
+pub const D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT: u32 = 134;
+pub const D3DWDDM1_3DDICAPS_D3D11_OPTIONS1: u32 = 136;
+pub const D3DWDDM1_3DDICAPS_MARKER: u32 = 137;
+pub const D3DWDDM2_0DDICAPS_D3D11_OPTIONS2: u32 = 143;
+pub const D3DWDDM2_0DDICAPS_MEMORY_ARCHITECTURE: u32 = 145;
+pub const D3DWDDM2_0DDICAPS_TEXTURE_LAYOUT: u32 = 149;
+pub const D3DWDDM2_0DDICAPS_SWIZZLE_PATTERN: u32 = 150;
+pub const D3DWDDM2_0DDICAPS_D3D11_OPTIONS3: u32 = 152;
+pub const D3DWDDM2_0DDICAPS_GPUVA_CAPS: u32 = 153;
+pub const D3DWDDM2_0DDICAPS_TEXTURE_LAYOUT1: u32 = 154;
 
 // `D3D11DDI_SHADER_CAPS` bits
 pub const D3D11DDICAPS_SHADER_DOUBLES: u32 = 0x1;
@@ -28,6 +49,17 @@ pub const D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_
 pub const D3D11DDI_3DPIPELINELEVEL_10_0_BIT: u32 = 1 << 0;
 pub const D3D11DDI_3DPIPELINELEVEL_10_1_BIT: u32 = 1 << 1;
 pub const D3D11DDI_3DPIPELINELEVEL_11_0_BIT: u32 = 1 << 2;
+pub const D3D11_1DDI_3DPIPELINELEVEL_11_1_BIT: u32 = 1 << 3;
+pub const D3D11_1DDI_3DPIPELINELEVEL_9_1_BIT: u32 = 1 << 4;
+pub const D3D11_1DDI_3DPIPELINELEVEL_9_2_BIT: u32 = 1 << 5;
+pub const D3D11_1DDI_3DPIPELINELEVEL_9_3_BIT: u32 = 1 << 6;
+
+// `D3D11DDI_HANDLETYPE` values (used by `ClearView` and `Discard`)
+pub const D3D10DDI_HT_RESOURCE: u32 = 0;
+pub const D3D10DDI_HT_SHADERRESOURCEVIEW: u32 = 1;
+pub const D3D10DDI_HT_RENDERTARGETVIEW: u32 = 2;
+pub const D3D10DDI_HT_DEPTHSTENCILVIEW: u32 = 3;
+pub const D3D11DDI_HT_UNORDEREDACCESSVIEW: u32 = 12;
 
 // `D3D10DDIRESOURCE_TYPE` values
 pub const D3D10DDIRESOURCE_BUFFER: u32 = 1;
@@ -580,6 +612,561 @@ pub struct D3DDDICB_DESTROYCONTEXT {
     pub hContext: HANDLE,
 }
 
+/// `D3D11_1DDI_D3D11_OPTIONS_DATA` (8 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D11_1DDI_D3D11_OPTIONS_DATA {
+    pub OutputMergerLogicOp: BOOL,
+    pub AssignDebugBinarySupport: BOOL,
+}
+
+/// `D3D11_1DDI_ARCHITECTURE_INFO_DATA` (4 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D11_1DDI_ARCHITECTURE_INFO_DATA {
+    pub TileBasedDeferredRenderer: BOOL,
+}
+
+/// `D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA` (8 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA {
+    pub PixelShaderMinPrecision: UINT,
+    pub AllOtherStagesMinPrecision: UINT,
+}
+
+/// `D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1` (4 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1 {
+    pub TiledResourcesSupportFlags: UINT,
+}
+
+/// `D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS` (8 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS {
+    pub UMA: BOOL,
+    pub CacheCoherent: BOOL,
+}
+
+/// `D3DWDDM2_0DDI_TEXTURE_LAYOUT_CAPS` (12 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DWDDM2_0DDI_TEXTURE_LAYOUT_CAPS {
+    pub DeviceDependentLayoutCount: UINT,
+    pub DeviceDependentSwizzleCount: UINT,
+    pub Supports64KStandardSwizzle: BOOL,
+}
+
+/// `D3DWDDM2_0DDI_D3D11_OPTIONS2_DATA` (4 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DWDDM2_0DDI_D3D11_OPTIONS2_DATA {
+    pub ConservativeRasterizationTier: UINT,
+}
+
+/// `D3DWDDM2_0DDI_D3D11_OPTIONS3_DATA` (4 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DWDDM2_0DDI_D3D11_OPTIONS3_DATA {
+    pub VPAndRTArrayIndexFromAnyShaderFeedingRasterizer: BOOL,
+}
+
+/// `D3DWDDM2_0DDI_GPUVA_CAPS_DATA` (4 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DWDDM2_0DDI_GPUVA_CAPS_DATA {
+    pub MaxGPUVirtualAddressBitsPerResource: UINT,
+}
+
+/// `D3D10_DDI_RENDER_TARGET_BLEND_DESC1` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10_DDI_RENDER_TARGET_BLEND_DESC1 {
+    pub BlendEnable: BOOL,
+    pub SrcBlend: UINT,
+    pub DestBlend: UINT,
+    pub BlendOp: UINT,
+    pub SrcBlendAlpha: UINT,
+    pub DestBlendAlpha: UINT,
+    pub BlendOpAlpha: UINT,
+    pub RenderTargetWriteMask: u8,
+}
+
+/// `D3D10_1_DDI_BLEND_DESC` (264 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10_1_DDI_BLEND_DESC {
+    pub AlphaToCoverageEnable: BOOL,
+    pub IndependentBlendEnable: BOOL,
+    pub RenderTarget: [D3D10_DDI_RENDER_TARGET_BLEND_DESC1; 8],
+}
+
+/// `D3D11_1_DDI_RENDER_TARGET_BLEND_DESC` (40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D11_1_DDI_RENDER_TARGET_BLEND_DESC {
+    pub BlendEnable: BOOL,
+    pub LogicOpEnable: BOOL,
+    pub SrcBlend: UINT,
+    pub DestBlend: UINT,
+    pub BlendOp: UINT,
+    pub SrcBlendAlpha: UINT,
+    pub DestBlendAlpha: UINT,
+    pub BlendOpAlpha: UINT,
+    pub LogicOp: UINT,
+    pub RenderTargetWriteMask: u8,
+}
+
+/// `D3D11_1_DDI_BLEND_DESC` (328 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D11_1_DDI_BLEND_DESC {
+    pub AlphaToCoverageEnable: BOOL,
+    pub IndependentBlendEnable: BOOL,
+    pub RenderTarget: [D3D11_1_DDI_RENDER_TARGET_BLEND_DESC; 8],
+}
+
+/// `D3D10_DDI_RASTERIZER_DESC` (40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10_DDI_RASTERIZER_DESC {
+    pub FillMode: UINT,
+    pub CullMode: UINT,
+    pub FrontCounterClockwise: BOOL,
+    pub DepthBias: i32,
+    pub DepthBiasClamp: f32,
+    pub SlopeScaledDepthBias: f32,
+    pub DepthClipEnable: BOOL,
+    pub ScissorEnable: BOOL,
+    pub MultisampleEnable: BOOL,
+    pub AntialiasedLineEnable: BOOL,
+}
+
+/// `D3D11_1_DDI_RASTERIZER_DESC` (44 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D11_1_DDI_RASTERIZER_DESC {
+    pub FillMode: UINT,
+    pub CullMode: UINT,
+    pub FrontCounterClockwise: BOOL,
+    pub DepthBias: i32,
+    pub DepthBiasClamp: f32,
+    pub SlopeScaledDepthBias: f32,
+    pub DepthClipEnable: BOOL,
+    pub ScissorEnable: BOOL,
+    pub MultisampleEnable: BOOL,
+    pub AntialiasedLineEnable: BOOL,
+    pub ForcedSampleCount: UINT,
+}
+
+/// `D3DWDDM2_0DDI_RASTERIZER_DESC` (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DWDDM2_0DDI_RASTERIZER_DESC {
+    pub FillMode: UINT,
+    pub CullMode: UINT,
+    pub FrontCounterClockwise: BOOL,
+    pub DepthBias: i32,
+    pub DepthBiasClamp: f32,
+    pub SlopeScaledDepthBias: f32,
+    pub DepthClipEnable: BOOL,
+    pub ScissorEnable: BOOL,
+    pub MultisampleEnable: BOOL,
+    pub AntialiasedLineEnable: BOOL,
+    pub ForcedSampleCount: UINT,
+    pub ConservativeRasterizationMode: UINT,
+}
+
+/// `D3D10_DDI_DEPTH_STENCILOP_DESC` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10_DDI_DEPTH_STENCILOP_DESC {
+    pub StencilFailOp: UINT,
+    pub StencilDepthFailOp: UINT,
+    pub StencilPassOp: UINT,
+    pub StencilFunc: UINT,
+}
+
+/// `D3D10_DDI_DEPTH_STENCIL_DESC` (60 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10_DDI_DEPTH_STENCIL_DESC {
+    pub DepthEnable: BOOL,
+    pub DepthWriteMask: UINT,
+    pub DepthFunc: UINT,
+    pub StencilEnable: BOOL,
+    pub FrontEnable: BOOL,
+    pub BackEnable: BOOL,
+    pub StencilReadMask: u8,
+    pub StencilWriteMask: u8,
+    pub FrontFace: D3D10_DDI_DEPTH_STENCILOP_DESC,
+    pub BackFace: D3D10_DDI_DEPTH_STENCILOP_DESC,
+}
+
+/// `D3D10_DDI_SAMPLER_DESC` (52 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10_DDI_SAMPLER_DESC {
+    pub Filter: UINT,
+    pub AddressU: UINT,
+    pub AddressV: UINT,
+    pub AddressW: UINT,
+    pub MipLODBias: f32,
+    pub MaxAnisotropy: UINT,
+    pub ComparisonFunc: UINT,
+    pub BorderColor: [f32; 4],
+    pub MinLOD: f32,
+    pub MaxLOD: f32,
+}
+
+/// `D3DWDDM2_0DDIARG_TEX2D_RENDERTARGETVIEW` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DWDDM2_0DDIARG_TEX2D_RENDERTARGETVIEW {
+    pub MipSlice: UINT,
+    pub FirstArraySlice: UINT,
+    pub ArraySize: UINT,
+    pub PlaneSlice: UINT,
+}
+
+/// `D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW {
+    pub hDrvResource: D3D10DDI_HRESOURCE,
+    pub Format: UINT,
+    pub ResourceDimension: UINT,
+    pub Tex2D: D3DWDDM2_0DDIARG_TEX2D_RENDERTARGETVIEW,
+}
+
+/// `D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW` (40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW {
+    pub hDrvResource: D3D10DDI_HRESOURCE,
+    pub Format: UINT,
+    pub ResourceDimension: UINT,
+    pub Data: [UINT; 5],
+}
+
+/// `D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW {
+    pub hDrvResource: D3D10DDI_HRESOURCE,
+    pub Format: UINT,
+    pub ResourceDimension: UINT,
+    pub Data: [UINT; 4],
+}
+
+/// `D3DWDDM2_0DDIARG_CREATEQUERY` (12 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DWDDM2_0DDIARG_CREATEQUERY {
+    pub Query: UINT,
+    pub MiscFlags: UINT,
+    pub ContextType: UINT,
+}
+
+/// `D3DWDDM2_0DDI_SUBRESOURCE_LAYOUT` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DWDDM2_0DDI_SUBRESOURCE_LAYOUT {
+    pub BaseOffset: u64,
+    pub RowByteOffset: u16,
+    pub ColumnOffset: u16,
+    pub DepthOffset: u16,
+    pub RowPitch: u64,
+    pub DepthPitch: u64,
+}
+
+/// `DXGI_DDI_ARG_BLT1` (80 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DXGI_DDI_ARG_BLT1 {
+    pub hDevice: DXGI_DDI_HDEVICE,
+    pub hDstResource: DXGI_DDI_HRESOURCE,
+    pub DstSubresource: UINT,
+    pub DstLeft: UINT,
+    pub DstTop: UINT,
+    pub DstRight: UINT,
+    pub DstBottom: UINT,
+    pub hSrcResource: DXGI_DDI_HRESOURCE,
+    pub SrcSubresource: UINT,
+    pub SrcLeft: UINT,
+    pub SrcTop: UINT,
+    pub SrcRight: UINT,
+    pub SrcBottom: UINT,
+    pub Flags: UINT,
+    pub Rotate: UINT,
+}
+
+/// `DXGI_DDI_ARG_OFFERRESOURCES` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DXGI_DDI_ARG_OFFERRESOURCES {
+    pub hDevice: DXGI_DDI_HDEVICE,
+    pub pResources: *const DXGI_DDI_HRESOURCE,
+    pub Resources: UINT,
+    pub Priority: UINT,
+}
+
+/// `DXGI_DDI_ARG_RECLAIMRESOURCES` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DXGI_DDI_ARG_RECLAIMRESOURCES {
+    pub hDevice: DXGI_DDI_HDEVICE,
+    pub pResources: *const DXGI_DDI_HRESOURCE,
+    pub pDiscarded: *mut BOOL,
+    pub Resources: UINT,
+}
+
+/// `DXGI_DDI_ARG_PRESENTSURFACE` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGI_DDI_ARG_PRESENTSURFACE {
+    pub hSurface: DXGI_DDI_HRESOURCE,
+    pub SubResourceIndex: UINT,
+}
+
+/// `DXGI_DDI_ARG_PRESENT1` (80 bytes on WDDM 2.0).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DXGI_DDI_ARG_PRESENT1 {
+    pub hDevice: DXGI_DDI_HDEVICE,
+    pub phSurfacesToPresent: *const DXGI_DDI_ARG_PRESENTSURFACE,
+    pub SurfacesToPresent: UINT,
+    pub hDstResource: DXGI_DDI_HRESOURCE,
+    pub DstSubResourceIndex: UINT,
+    pub pDXGIContext: PVOID,
+    pub Flags: UINT,
+    pub FlipInterval: UINT,
+    pub Reserved: UINT,
+    pub pDirtyRects: *const RECT,
+    pub DirtyRects: UINT,
+    pub BackBufferMultiplicity: UINT,
+}
+
+/// `DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT {
+    pub hDevice: DXGI_DDI_HDEVICE,
+    pub VidPnSourceId: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+    pub DesiredPresentDuration: UINT,
+    pub ClosestSmallerDuration: UINT,
+    pub ClosestLargerDuration: UINT,
+}
+
+/// `DXGI_DDI_ARG_TRIMRESIDENCYSET` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGI_DDI_ARG_TRIMRESIDENCYSET {
+    pub hDevice: DXGI_DDI_HDEVICE,
+    pub TrimFlags: UINT,
+    pub NumBytesToTrim: u64,
+}
+
+/// `DXGI_DDI_MULTIPLANE_OVERLAY_CAPS` (8 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGI_DDI_MULTIPLANE_OVERLAY_CAPS {
+    pub MaxPlanes: UINT,
+    pub NumCapabilityGroups: UINT,
+}
+
+/// `DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS {
+    pub hDevice: DXGI_DDI_HDEVICE,
+    pub VidPnSourceId: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+    pub MultiplaneOverlayCaps: DXGI_DDI_MULTIPLANE_OVERLAY_CAPS,
+}
+
+/// `DXGI_DDI_MULTIPLANE_OVERLAY_GROUP_CAPS` (20 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGI_DDI_MULTIPLANE_OVERLAY_GROUP_CAPS {
+    pub NumPlanes: UINT,
+    pub MaxStretchFactor: f32,
+    pub MaxShrinkFactor: f32,
+    pub OverlayCaps: UINT,
+    pub StereoCaps: UINT,
+}
+
+/// `DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS` (40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS {
+    pub hDevice: DXGI_DDI_HDEVICE,
+    pub VidPnSourceId: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+    pub GroupIndex: UINT,
+    pub MultiplaneOverlayGroupCaps: DXGI_DDI_MULTIPLANE_OVERLAY_GROUP_CAPS,
+}
+
+/// `DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYSUPPORT` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYSUPPORT {
+    pub hDevice: DXGI_DDI_HDEVICE,
+    pub VidPnSourceId: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+    pub NumPlaneInfo: UINT,
+    pub pPlaneInfo: PVOID,
+    pub Supported: BOOL,
+}
+
+/// `DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT {
+    pub hDevice: DXGI_DDI_HDEVICE,
+    pub VidPnSourceId: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+    pub Format: UINT,
+    pub ColorSpace: UINT,
+    pub Supported: BOOL,
+}
+
+/// `D3DDDICB_OFFERALLOCATIONS` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_OFFERALLOCATIONS {
+    pub pResources: *const HANDLE,
+    pub HandleList: *const D3DKMT_HANDLE,
+    pub NumAllocations: UINT,
+    pub Priority: UINT,
+}
+
+/// `D3DDDICB_RECLAIMALLOCATIONS` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_RECLAIMALLOCATIONS {
+    pub pResources: *const HANDLE,
+    pub HandleList: *const D3DKMT_HANDLE,
+    pub pDiscarded: *mut BOOL,
+    pub NumAllocations: UINT,
+}
+
+/// `D3DDDICB_RECLAIMALLOCATIONS2` (40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_RECLAIMALLOCATIONS2 {
+    pub PagingQueue: D3DKMT_HANDLE,
+    pub NumAllocations: UINT,
+    pub pResources: *const HANDLE,
+    pub HandleList: *const D3DKMT_HANDLE,
+    pub pDiscarded: *mut BOOL,
+    pub PagingFenceValue: u64,
+}
+
+/// `D3DDDI_MAKERESIDENT` (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDI_MAKERESIDENT {
+    pub hPagingQueue: D3DKMT_HANDLE,
+    pub NumAllocations: UINT,
+    pub AllocationList: *const D3DKMT_HANDLE,
+    pub PriorityList: *const UINT,
+    pub Flags: UINT,
+    pub PagingFenceValue: u64,
+    pub NumBytesToTrim: u64,
+}
+
+/// `D3DDDICB_EVICT` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_EVICT {
+    pub NumAllocations: UINT,
+    pub AllocationList: *const D3DKMT_HANDLE,
+    pub Flags: UINT,
+    pub NumBytesToTrim: u64,
+}
+
+/// `D3DDDICB_CREATEPAGINGQUEUE` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_CREATEPAGINGQUEUE {
+    pub Priority: UINT,
+    pub hPagingQueue: D3DKMT_HANDLE,
+    pub hSyncObject: D3DKMT_HANDLE,
+    pub FenceValueCPUVirtualAddress: PVOID,
+    pub PhysicalAdapterIndex: UINT,
+}
+
+/// `D3DDDI_DESTROYPAGINGQUEUE` (4 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DDDI_DESTROYPAGINGQUEUE {
+    pub hPagingQueue: D3DKMT_HANDLE,
+}
+
+/// `D3DDDICB_LOCK2` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_LOCK2 {
+    pub hAllocation: D3DKMT_HANDLE,
+    pub Flags: UINT,
+    pub pData: PVOID,
+}
+
+/// `D3DDDICB_UNLOCK2` (4 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DDDICB_UNLOCK2 {
+    pub hAllocation: D3DKMT_HANDLE,
+}
+
+/// `D3DDDI_MAPGPUVIRTUALADDRESS` (104 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DDDI_MAPGPUVIRTUALADDRESS {
+    pub hPagingQueue: D3DKMT_HANDLE,
+    pub BaseAddress: u64,
+    pub MinimumAddress: u64,
+    pub MaximumAddress: u64,
+    pub hAllocation: D3DKMT_HANDLE,
+    pub OffsetInPages: u64,
+    pub SizeInPages: u64,
+    pub Protection: u64,
+    pub DriverProtection: u64,
+    pub Reserved0: UINT,
+    pub Reserved1: u64,
+    pub VirtualAddress: u64,
+    pub PagingFenceValue: u64,
+}
+
+/// `D3DDDICB_FREEGPUVIRTUALADDRESS` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DDDICB_FREEGPUVIRTUALADDRESS {
+    pub BaseAddress: u64,
+    pub Size: u64,
+}
+
+/// `D3DDDICB_CREATECONTEXTVIRTUAL` (40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_CREATECONTEXTVIRTUAL {
+    pub NodeOrdinal: UINT,
+    pub EngineAffinity: UINT,
+    pub Flags: UINT,
+    pub pPrivateDriverData: PVOID,
+    pub PrivateDriverDataSize: UINT,
+    pub hContext: HANDLE,
+}
+
+/// `D3DDDICB_DEALLOCATE2` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_DEALLOCATE2 {
+    pub hResource: HANDLE,
+    pub NumAllocations: UINT,
+    pub HandleList: *const D3DKMT_HANDLE,
+    pub Flags: UINT,
+}
+
 /// `DXGI1_1_DDI_BASE_FUNCTIONS` (64 bytes, first 56 bytes match `DXGI_DDI_BASE_FUNCTIONS`).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -594,6 +1181,66 @@ pub struct DXGI1_1_DDI_BASE_FUNCTIONS {
     pub pfnBlt: Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_BLT) -> HRESULT>,
     pub pfnResolveSharedResource:
         Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_RESOLVESHAREDRESOURCE) -> HRESULT>,
+}
+
+/// `DXGI1_2_DDI_BASE_FUNCTIONS` (120 bytes = 15 pointers).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DXGI1_2_DDI_BASE_FUNCTIONS {
+    pub base: DXGI1_1_DDI_BASE_FUNCTIONS,                                                   // 0..64
+    pub pfnBlt1: Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_BLT1) -> HRESULT>,      // 64
+    pub pfnOfferResources:
+        Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_OFFERRESOURCES) -> HRESULT>,     // 72
+    pub pfnReclaimResources:
+        Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_RECLAIMRESOURCES) -> HRESULT>,   // 80
+    pub pfnGetMultiplaneOverlayCaps: Option<
+        unsafe extern "system" fn(*mut DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS) -> HRESULT,
+    >,                                                                                      // 88
+    pub pfnGetMultiplaneOverlayFilterRange: Option<unsafe extern "system" fn(PVOID) -> HRESULT>, // 96
+    pub pfnCheckMultiplaneOverlaySupport: Option<
+        unsafe extern "system" fn(*mut DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYSUPPORT) -> HRESULT,
+    >,                                                                                      // 104
+    pub pfnPresentMultiplaneOverlay: Option<unsafe extern "system" fn(PVOID) -> HRESULT>,   // 112
+}
+
+/// `DXGI1_3_DDI_BASE_FUNCTIONS` (144 bytes = 18 pointers).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DXGI1_3_DDI_BASE_FUNCTIONS {
+    pub base: DXGI1_1_DDI_BASE_FUNCTIONS,                                                   // 0..64
+    pub pfnBlt1: Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_BLT1) -> HRESULT>,      // 64
+    pub pfnOfferResources:
+        Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_OFFERRESOURCES) -> HRESULT>,     // 72
+    pub pfnReclaimResources:
+        Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_RECLAIMRESOURCES) -> HRESULT>,   // 80
+    pub pfnGetMultiplaneOverlayCaps: Option<
+        unsafe extern "system" fn(*mut DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS) -> HRESULT,
+    >,                                                                                      // 88
+    pub pfnGetMultiplaneOverlayGroupCaps: Option<
+        unsafe extern "system" fn(*mut DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS) -> HRESULT,
+    >,                                                                                      // 96
+    pub pfnReserved1: Option<unsafe extern "system" fn(PVOID) -> HRESULT>,                  // 104
+    pub pfnPresentMultiplaneOverlay: Option<unsafe extern "system" fn(PVOID) -> HRESULT>,   // 112
+    pub pfnReserved2: Option<unsafe extern "system" fn(PVOID) -> HRESULT>,                  // 120
+    pub pfnPresent1: Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_PRESENT1) -> HRESULT>, // 128
+    pub pfnCheckPresentDurationSupport: Option<
+        unsafe extern "system" fn(*mut DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT) -> HRESULT,
+    >,                                                                                      // 136
+}
+
+/// `DXGI1_4_DDI_BASE_FUNCTIONS` (168 bytes = 21 pointers).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DXGI1_4_DDI_BASE_FUNCTIONS {
+    pub base1_3: DXGI1_3_DDI_BASE_FUNCTIONS,                                                // 0..144
+    pub pfnTrimResidencySet:
+        Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_TRIMRESIDENCYSET) -> HRESULT>,   // 144
+    pub pfnCheckMultiplaneOverlayColorSpaceSupport: Option<
+        unsafe extern "system" fn(
+            *mut DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT,
+        ) -> HRESULT,
+    >,                                                                                      // 152
+    pub pfnPresentMultiplaneOverlay1: Option<unsafe extern "system" fn(PVOID) -> HRESULT>,  // 160
 }
 
 /// `D3DDDICB_QUERYADAPTERINFO` (16 bytes).
@@ -624,7 +1271,7 @@ pub struct D3DDDICB_ESCAPE {
     pub hContext: HANDLE,
 }
 
-/// `D3DDDI_DEVICECALLBACKS` (520 bytes, exposing the key kernel-thunk callback slots).
+/// `D3DDDI_DEVICECALLBACKS` (520 bytes, exposing WDDM 1.x + WDDM 2.0 kernel-thunk callback slots).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct D3DDDI_DEVICECALLBACKS {
@@ -648,7 +1295,57 @@ pub struct D3DDDI_DEVICECALLBACKS {
         Option<unsafe extern "system" fn(HANDLE, *mut D3DDDICB_CREATECONTEXT) -> HRESULT>, // 112
     pub pfnDestroyContextCb:
         Option<unsafe extern "system" fn(HANDLE, *const D3DDDICB_DESTROYCONTEXT) -> HRESULT>, // 120
-    pub ReservedRest: [PVOID; 49],                                              // 128..520
+    pub pfnCreateSynchronizationObjectCb: PVOID,                                // 128
+    pub pfnDestroySynchronizationObjectCb: PVOID,                               // 136
+    pub pfnWaitForSynchronizationObjectCb: PVOID,                               // 144
+    pub pfnSignalSynchronizationObjectCb: PVOID,                                // 152
+    pub pfnSetAsyncCallbacksCb: PVOID,                                          // 160
+    pub pfnSetDisplayPrivateDriverFormatCb: PVOID,                              // 168
+    // Win8 callbacks
+    pub pfnOfferAllocationsCb:
+        Option<unsafe extern "system" fn(HANDLE, *const D3DDDICB_OFFERALLOCATIONS) -> HRESULT>, // 176
+    pub pfnReclaimAllocationsCb:
+        Option<unsafe extern "system" fn(HANDLE, *const D3DDDICB_RECLAIMALLOCATIONS) -> HRESULT>, // 184
+    pub pfnCreateSynchronizationObject2Cb: PVOID,                               // 192
+    pub pfnWaitForSynchronizationObject2Cb: PVOID,                              // 200
+    pub pfnSignalSynchronizationObject2Cb: PVOID,                               // 208
+    pub pfnPresentMultiPlaneOverlayCb: PVOID,                                   // 216
+    // WDDM 1.3 callback
+    pub pfnLogUMDMarkerCb: PVOID,                                               // 224
+    // WDDM 2.0 callbacks
+    pub pfnMakeResidentCb:
+        Option<unsafe extern "system" fn(HANDLE, *mut D3DDDI_MAKERESIDENT) -> HRESULT>, // 232
+    pub pfnEvictCb:
+        Option<unsafe extern "system" fn(HANDLE, *mut D3DDDICB_EVICT) -> HRESULT>, // 240
+    pub pfnWaitForSynchronizationObjectFromCpuCb: PVOID,                        // 248
+    pub pfnSignalSynchronizationObjectFromCpuCb: PVOID,                         // 256
+    pub pfnWaitForSynchronizationObjectFromGpuCb: PVOID,                        // 264
+    pub pfnSignalSynchronizationObjectFromGpuCb: PVOID,                         // 272
+    pub pfnCreatePagingQueueCb:
+        Option<unsafe extern "system" fn(HANDLE, *mut D3DDDICB_CREATEPAGINGQUEUE) -> HRESULT>, // 280
+    pub pfnDestroyPagingQueueCb:
+        Option<unsafe extern "system" fn(HANDLE, *const D3DDDI_DESTROYPAGINGQUEUE) -> HRESULT>, // 288
+    pub pfnLock2Cb:
+        Option<unsafe extern "system" fn(HANDLE, *mut D3DDDICB_LOCK2) -> HRESULT>, // 296
+    pub pfnUnlock2Cb:
+        Option<unsafe extern "system" fn(HANDLE, *const D3DDDICB_UNLOCK2) -> HRESULT>, // 304
+    pub pfnInvalidateCacheCb: PVOID,                                            // 312
+    pub pfnReserveGpuVirtualAddressCb: PVOID,                                   // 320
+    pub pfnMapGpuVirtualAddressCb:
+        Option<unsafe extern "system" fn(HANDLE, *mut D3DDDI_MAPGPUVIRTUALADDRESS) -> HRESULT>, // 328
+    pub pfnFreeGpuVirtualAddressCb:
+        Option<unsafe extern "system" fn(HANDLE, *const D3DDDICB_FREEGPUVIRTUALADDRESS) -> HRESULT>, // 336
+    pub pfnUpdateGpuVirtualAddressCb: PVOID,                                    // 344
+    pub pfnCreateContextVirtualCb:
+        Option<unsafe extern "system" fn(HANDLE, *mut D3DDDICB_CREATECONTEXTVIRTUAL) -> HRESULT>, // 352
+    pub pfnSubmitCommandCb: PVOID,                                              // 360
+    pub pfnDeallocate2Cb:
+        Option<unsafe extern "system" fn(HANDLE, *const D3DDDICB_DEALLOCATE2) -> HRESULT>, // 368
+    pub pfnSignalSynchronizationObjectFromGpu2Cb: PVOID,                        // 376
+    pub pfnReclaimAllocations2Cb:
+        Option<unsafe extern "system" fn(HANDLE, *mut D3DDDICB_RECLAIMALLOCATIONS2) -> HRESULT>, // 384
+    pub pfnGetResourcePresentPrivateDriverDataCb: PVOID,                        // 392
+    pub ReservedRest: [PVOID; 15],                                              // 400..520
 }
 
 /// `D3D10_2DDIARG_GETCAPS` (32 bytes).
@@ -895,6 +1592,63 @@ impl Default for D3D11DDI_DEVICEFUNCS {
     }
 }
 
+/// `D3D11_1DDI_DEVICEFUNCS` (155 function pointers = 1240 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D11_1DDI_DEVICEFUNCS {
+    pub base: D3D11DDI_DEVICEFUNCS,                      // 0..1200
+    pub pfnDiscard: PVOID,                               // 150 (1200)
+    pub pfnAssignDebugBinary: PVOID,                     // 151 (1208)
+    pub pfnDynamicConstantBufferMapNoOverwrite: PVOID,   // 152 (1216)
+    pub pfnCheckDirectFlipSupport: PVOID,                // 153 (1224)
+    pub pfnClearView: PVOID,                             // 154 (1232)
+}
+
+impl Default for D3D11_1DDI_DEVICEFUNCS {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+/// `D3DWDDM1_3DDI_DEVICEFUNCS` (164 function pointers = 1312 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3DWDDM1_3DDI_DEVICEFUNCS {
+    pub base: D3D11_1DDI_DEVICEFUNCS,                    // 0..1240
+    pub pfnUpdateTileMappings: PVOID,                    // 155 (1240)
+    pub pfnCopyTileMappings: PVOID,                      // 156 (1248)
+    pub pfnCopyTiles: PVOID,                             // 157 (1256)
+    pub pfnUpdateTiles: PVOID,                           // 158 (1264)
+    pub pfnTiledResourceBarrier: PVOID,                  // 159 (1272)
+    pub pfnGetMipPacking: PVOID,                         // 160 (1280)
+    pub pfnResizeTilePool: PVOID,                        // 161 (1288)
+    pub pfnSetMarker: PVOID,                             // 162 (1296)
+    pub pfnSetMarkerMode: PVOID,                         // 163 (1304)
+}
+
+impl Default for D3DWDDM1_3DDI_DEVICEFUNCS {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+/// `D3DWDDM2_0DDI_DEVICEFUNCS` (168 function pointers = 1344 bytes for WDDM 2.0 build 9).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3DWDDM2_0DDI_DEVICEFUNCS {
+    pub base: D3DWDDM1_3DDI_DEVICEFUNCS,                 // 0..1312
+    pub pfnSetHardwareProtection: PVOID,                 // 164 (1312)
+    pub pfnGetResourceLayout: PVOID,                     // 165 (1320)
+    pub pfnRetrieveShaderComment: PVOID,                 // 166 (1328)
+    pub pfnSetHardwareProtectionState: PVOID,            // 167 (1336)
+}
+
+impl Default for D3DWDDM2_0DDI_DEVICEFUNCS {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
+
 /// D3DKMT user-mode kernel thunk structures (used by Vulkan ICD & `viogpu-ctl.exe` via `gdi32.dll`).
 pub type D3DKMT_HANDLE = u32;
 
@@ -1043,4 +1797,88 @@ const _: () = {
     assert!(offset_of!(DXGIDDICB_PRESENT, BroadcastContextCount) == 24);
     assert!(offset_of!(DXGIDDICB_PRESENT, BroadcastContext) == 32);
     assert!(size_of::<DXGI_DDI_BASE_CALLBACKS>() == 40);
+
+    // D3D11.1 / WDDM 1.3 / WDDM 2.0 / DXGI 1.2-1.4 ABI layout assertions
+    assert!(size_of::<D3D11_1DDI_DEVICEFUNCS>() == 1240);
+    assert!(offset_of!(D3D11_1DDI_DEVICEFUNCS, pfnDiscard) == 1200);
+    assert!(offset_of!(D3D11_1DDI_DEVICEFUNCS, pfnCheckDirectFlipSupport) == 1224);
+    assert!(offset_of!(D3D11_1DDI_DEVICEFUNCS, pfnClearView) == 1232);
+    assert!(size_of::<D3DWDDM1_3DDI_DEVICEFUNCS>() == 1312);
+    assert!(offset_of!(D3DWDDM1_3DDI_DEVICEFUNCS, pfnSetMarker) == 1296);
+    assert!(offset_of!(D3DWDDM1_3DDI_DEVICEFUNCS, pfnSetMarkerMode) == 1304);
+    assert!(size_of::<D3DWDDM2_0DDI_DEVICEFUNCS>() == 1344);
+    assert!(offset_of!(D3DWDDM2_0DDI_DEVICEFUNCS, pfnSetHardwareProtection) == 1312);
+    assert!(offset_of!(D3DWDDM2_0DDI_DEVICEFUNCS, pfnGetResourceLayout) == 1320);
+    assert!(offset_of!(D3DWDDM2_0DDI_DEVICEFUNCS, pfnSetHardwareProtectionState) == 1336);
+
+    assert!(size_of::<D3D11_1DDI_D3D11_OPTIONS_DATA>() == 8);
+    assert!(size_of::<D3D11_1DDI_ARCHITECTURE_INFO_DATA>() == 4);
+    assert!(size_of::<D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA>() == 8);
+    assert!(size_of::<D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1>() == 4);
+    assert!(size_of::<D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS>() == 8);
+    assert!(size_of::<D3DWDDM2_0DDI_TEXTURE_LAYOUT_CAPS>() == 12);
+    assert!(size_of::<D3DWDDM2_0DDI_D3D11_OPTIONS2_DATA>() == 4);
+    assert!(size_of::<D3DWDDM2_0DDI_D3D11_OPTIONS3_DATA>() == 4);
+    assert!(size_of::<D3DWDDM2_0DDI_GPUVA_CAPS_DATA>() == 4);
+
+    assert!(size_of::<D3D10_1_DDI_BLEND_DESC>() == 264);
+    assert!(size_of::<D3D11_1_DDI_BLEND_DESC>() == 328);
+    assert!(size_of::<D3D10_DDI_RASTERIZER_DESC>() == 40);
+    assert!(size_of::<D3D11_1_DDI_RASTERIZER_DESC>() == 44);
+    assert!(size_of::<D3DWDDM2_0DDI_RASTERIZER_DESC>() == 48);
+    assert!(size_of::<D3D10_DDI_DEPTH_STENCIL_DESC>() == 60);
+    assert!(size_of::<D3D10_DDI_SAMPLER_DESC>() == 52);
+    assert!(size_of::<D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW>() == 32);
+    assert!(size_of::<D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW>() == 40);
+    assert!(size_of::<D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW>() == 32);
+    assert!(size_of::<D3DWDDM2_0DDIARG_CREATEQUERY>() == 12);
+    assert!(size_of::<D3DWDDM2_0DDI_SUBRESOURCE_LAYOUT>() == 32);
+
+    assert!(size_of::<DXGI1_2_DDI_BASE_FUNCTIONS>() == 120);
+    assert!(size_of::<DXGI1_3_DDI_BASE_FUNCTIONS>() == 144);
+    assert!(offset_of!(DXGI1_3_DDI_BASE_FUNCTIONS, pfnPresent1) == 128);
+    assert!(size_of::<DXGI1_4_DDI_BASE_FUNCTIONS>() == 168);
+    assert!(offset_of!(DXGI1_4_DDI_BASE_FUNCTIONS, pfnTrimResidencySet) == 144);
+    assert!(offset_of!(DXGI1_4_DDI_BASE_FUNCTIONS, pfnPresentMultiplaneOverlay1) == 160);
+    assert!(size_of::<DXGI_DDI_ARG_BLT1>() == 80);
+    assert!(size_of::<DXGI_DDI_ARG_OFFERRESOURCES>() == 24);
+    assert!(size_of::<DXGI_DDI_ARG_RECLAIMRESOURCES>() == 32);
+    assert!(size_of::<DXGI_DDI_ARG_PRESENTSURFACE>() == 16);
+    assert!(size_of::<DXGI_DDI_ARG_PRESENT1>() == 80);
+    assert!(offset_of!(DXGI_DDI_ARG_PRESENT1, pDXGIContext) == 40);
+    assert!(offset_of!(DXGI_DDI_ARG_PRESENT1, BackBufferMultiplicity) == 76);
+    assert!(size_of::<DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT>() == 24);
+    assert!(size_of::<DXGI_DDI_ARG_TRIMRESIDENCYSET>() == 24);
+    assert!(size_of::<DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS>() == 24);
+    assert!(size_of::<DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS>() == 40);
+    assert!(size_of::<DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYSUPPORT>() == 32);
+    assert!(size_of::<DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT>() == 24);
+
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnOfferAllocationsCb) == 176);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnReclaimAllocationsCb) == 184);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnMakeResidentCb) == 232);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnEvictCb) == 240);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnCreatePagingQueueCb) == 280);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnDestroyPagingQueueCb) == 288);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnLock2Cb) == 296);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnUnlock2Cb) == 304);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnMapGpuVirtualAddressCb) == 328);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnFreeGpuVirtualAddressCb) == 336);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnCreateContextVirtualCb) == 352);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnDeallocate2Cb) == 368);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnReclaimAllocations2Cb) == 384);
+
+    assert!(size_of::<D3DDDICB_OFFERALLOCATIONS>() == 24);
+    assert!(size_of::<D3DDDICB_RECLAIMALLOCATIONS>() == 32);
+    assert!(size_of::<D3DDDICB_RECLAIMALLOCATIONS2>() == 40);
+    assert!(size_of::<D3DDDI_MAKERESIDENT>() == 48);
+    assert!(size_of::<D3DDDICB_EVICT>() == 32);
+    assert!(size_of::<D3DDDICB_CREATEPAGINGQUEUE>() == 32);
+    assert!(size_of::<D3DDDI_DESTROYPAGINGQUEUE>() == 4);
+    assert!(size_of::<D3DDDICB_LOCK2>() == 16);
+    assert!(size_of::<D3DDDICB_UNLOCK2>() == 4);
+    assert!(size_of::<D3DDDI_MAPGPUVIRTUALADDRESS>() == 104);
+    assert!(size_of::<D3DDDICB_FREEGPUVIRTUALADDRESS>() == 16);
+    assert!(size_of::<D3DDDICB_CREATECONTEXTVIRTUAL>() == 40);
+    assert!(size_of::<D3DDDICB_DEALLOCATE2>() == 32);
 };

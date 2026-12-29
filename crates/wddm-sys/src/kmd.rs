@@ -30,7 +30,13 @@ pub struct DXGKARG_ISSUPPORTEDVIDPN {
     pub IsVidPnSupported: BOOLEAN,
 }
 
-/// `D3DKMDT_SHAREDPRIMARYSURFACEDATA` / `SHADOWSURFACEDATA` / `STAGINGSURFACEDATA` prefix (24 bytes).
+/// `D3DKMDT_STANDARDALLOCATION_TYPE` values.
+pub const D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE: u32 = 1;
+pub const D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE: u32 = 2;
+pub const D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE: u32 = 3;
+pub const D3DKMDT_STANDARDALLOCATION_GDISURFACE: u32 = 4;
+
+/// `D3DKMDT_SHAREDPRIMARYSURFACEDATA` (24 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct D3DKMDT_SHAREDPRIMARYSURFACEDATA {
@@ -42,12 +48,43 @@ pub struct D3DKMDT_SHAREDPRIMARYSURFACEDATA {
     pub VidPnSourceId: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
 }
 
+/// `D3DKMDT_SHADOWSURFACEDATA` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DKMDT_SHADOWSURFACEDATA {
+    pub Width: UINT,
+    pub Height: UINT,
+    pub Format: UINT,
+    pub Pitch: UINT,
+}
+
+/// `D3DKMDT_STAGINGSURFACEDATA` (12 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DKMDT_STAGINGSURFACEDATA {
+    pub Width: UINT,
+    pub Height: UINT,
+    pub Pitch: UINT,
+}
+
+/// `D3DKMDT_GDISURFACEDATA` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DKMDT_GDISURFACEDATA {
+    pub Width: UINT,
+    pub Height: UINT,
+    pub Format: UINT,
+    pub Type: UINT,
+    pub Flags: UINT,
+    pub Pitch: UINT,
+}
+
 /// `DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA` (48 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA {
     pub StandardAllocationType: UINT,
-    pub pCreateSharedPrimarySurfaceData: *const D3DKMDT_SHAREDPRIMARYSURFACEDATA,
+    pub pCreateStandardAllocationData: PVOID,
     pub pAllocationPrivateDriverData: PVOID,
     pub AllocationPrivateDriverDataSize: UINT,
     pub pResourcePrivateDriverData: PVOID,
@@ -335,6 +372,7 @@ pub mod paging_op {
     pub const UPDATE_CONTEXT_ALLOCATION: u32 = 13;
     pub const COPY_PAGE_TABLE_ENTRIES: u32 = 14;
     pub const NOTIFY_RESIDENCY: u32 = 15;
+    pub const SIGNAL_MONITORED_FENCE: u32 = 16;
 }
 
 /// `DXGK_START_INFO` (28 bytes).
@@ -1383,4 +1421,8 @@ const _: () = {
     assert!(size_of::<D3DKMDT_VIDPN_TARGET_MODE>() == 72);
     assert!(size_of::<D3DKMDT_VIDEO_SIGNAL_INFO>() == 56);
     assert!(size_of::<DXGKARG_ENUMVIDPNCOFUNCMODALITY>() == 24);
+    assert!(size_of::<D3DKMDT_SHAREDPRIMARYSURFACEDATA>() == 24);
+    assert!(size_of::<D3DKMDT_SHADOWSURFACEDATA>() == 16);
+    assert!(size_of::<D3DKMDT_STAGINGSURFACEDATA>() == 12);
+    assert!(size_of::<D3DKMDT_GDISURFACEDATA>() == 24);
 };

@@ -4,14 +4,15 @@ use std::collections::BTreeMap;
 use std::mem::size_of;
 
 use virtio_gpu_proto::format::{
-    DxgiFormat, PipeBindFlags, PipeClearFlags, PipeFormat, PipePrimType, PipeShaderType,
-    PipeTextureTarget,
+    DxgiFormat, PipeBindFlags, PipeBlendFactor, PipeBlendFunc, PipeClearFlags, PipeCompareFunc,
+    PipeCullFace, PipeFormat, PipePolygonMode, PipePrimType, PipeShaderType, PipeStencilOp,
+    PipeTexFilter, PipeTexMipFilter, PipeTexWrap, PipeTextureTarget,
 };
 use virtio_gpu_proto::gpu::{capset, VirtioGpuBox, VirtioGpuRect};
 use virtio_gpu_proto::virgl::{
     VirglBlendState, VirglDrawVbo, VirglDsaState, VirglEncoder, VirglObjectType,
-    VirglRasterizerState, VirglSamplerState, VirglScissor, VirglVertexBuffer, VirglVertexElement,
-    VirglViewport,
+    VirglRasterizerState, VirglRtBlendState, VirglSamplerState, VirglScissor, VirglStencilFace,
+    VirglVertexBuffer, VirglVertexElement, VirglViewport, VIRGL_MAX_COLOR_BUFS,
 };
 use wddm_sys::nt::{
     BOOL, DXGI_ERROR_UNSUPPORTED, E_INVALIDARG, HANDLE, HRESULT, PVOID, RECT, SIZE_T, S_OK, UINT,
@@ -41,6 +42,10 @@ pub struct UmdResource {
     pub km_alloc_handle: D3DKMT_HANDLE,
     pub km_resource_handle: D3DKMT_HANDLE,
     pub kmd_owns_host_res: bool,
+    pub gpu_va: u64,
+    pub gpu_va_size: u64,
+    pub is_resident: bool,
+    pub hw_protected: bool,
     pub is_primary: bool,
     pub dimension: u32,
     pub target: PipeTextureTarget,
@@ -66,19 +71,29 @@ impl UmdResource {
     }
 }
 
-/// D3D11 Device context translating D3D11 commands into VirGL command streams.
+/// D3D11 / WDDM 2.0 Device context translating D3D11.0/11.1+/DXGI 1.4 commands into VirGL 3D.
 pub struct UmdDevice {
     pub transport: Box<dyn EscapeTransport>,
+    pub interface_version: u32,
+    pub build_version: u32,
     pub h_rt_device: HANDLE,
     pub kt_callbacks: *const D3DDDI_DEVICECALLBACKS,
     pub dxgi_callbacks: *const DXGI_DDI_BASE_CALLBACKS,
     pub h_kmt_context: HANDLE,
+    pub h_paging_queue: D3DKMT_HANDLE,
+    pub h_paging_sync_object: D3DKMT_HANDLE,
+    pub paging_fence_va: *const u64,
     pub ctx_id: u32,
     pub sub_ctx_id: u32,
     pub encoder: VirglEncoder,
     pub next_obj_handle: u32,
     pub current_topology: PipePrimType,
     pub current_index_size: u32,
+    pub active_rtv_handles: Vec<u32>,
+    pub active_dsv_handle: u32,
+    pub active_scissors: Vec<VirglScissor>,
+    pub marker_mode: u32,
+    pub hw_protection_enabled: bool,
     pub shaders: BTreeMap<u32, PipeShaderType>,
     pub surfaces: BTreeMap<u32, u32>, // surface_handle -> host_res_id
     pub resources: Vec<u32>,
@@ -94,16 +109,26 @@ impl UmdDevice {
         encoder.set_sub_ctx(1);
         Ok(Self {
             transport,
+            interface_version: D3D11_0_DDI_INTERFACE_VERSION,
+            build_version: D3D11_0_DDI_BUILD_VERSION,
             h_rt_device: core::ptr::null_mut(),
             kt_callbacks: core::ptr::null(),
             dxgi_callbacks: core::ptr::null(),
             h_kmt_context: core::ptr::null_mut(),
+            h_paging_queue: 0,
+            h_paging_sync_object: 0,
+            paging_fence_va: core::ptr::null(),
             ctx_id,
             sub_ctx_id: 1,
             encoder,
             next_obj_handle: 1,
             current_topology: PipePrimType::Triangles,
             current_index_size: 4,
+            active_rtv_handles: Vec::new(),
+            active_dsv_handle: 0,
+            active_scissors: Vec::new(),
+            marker_mode: 0,
+            hw_protection_enabled: false,
             shaders: BTreeMap::new(),
             surfaces: BTreeMap::new(),
             resources: Vec::new(),
@@ -252,6 +277,9 @@ impl UmdDevice {
     }
 
     pub fn set_render_targets(&mut self, rtv_handles: &[u32], dsv_handle: u32) {
+        self.active_rtv_handles.clear();
+        self.active_rtv_handles.extend_from_slice(rtv_handles);
+        self.active_dsv_handle = dsv_handle;
         self.encoder.set_framebuffer_state(dsv_handle, rtv_handles);
     }
 
@@ -362,19 +390,29 @@ impl UmdDevice {
 impl Drop for UmdDevice {
     fn drop(&mut self) {
         let _ = self.flush();
-        if !self.h_kmt_context.is_null()
-            && !self.kt_callbacks.is_null()
-            && !self.h_rt_device.is_null()
-        {
+        if !self.kt_callbacks.is_null() && !self.h_rt_device.is_null() {
             unsafe {
-                if let Some(destroy_ctx) = (*self.kt_callbacks).pfnDestroyContextCb {
-                    let req = D3DDDICB_DESTROYCONTEXT {
-                        hContext: self.h_kmt_context,
-                    };
-                    let _ = destroy_ctx(self.h_rt_device, &req);
+                if !self.h_kmt_context.is_null() {
+                    if let Some(destroy_ctx) = (*self.kt_callbacks).pfnDestroyContextCb {
+                        let req = D3DDDICB_DESTROYCONTEXT {
+                            hContext: self.h_kmt_context,
+                        };
+                        let _ = destroy_ctx(self.h_rt_device, &req);
+                    }
+                    self.h_kmt_context = core::ptr::null_mut();
+                }
+                if self.h_paging_queue != 0 {
+                    if let Some(destroy_pq) = (*self.kt_callbacks).pfnDestroyPagingQueueCb {
+                        let req = D3DDDI_DESTROYPAGINGQUEUE {
+                            hPagingQueue: self.h_paging_queue,
+                        };
+                        let _ = destroy_pq(self.h_rt_device, &req);
+                    }
+                    self.h_paging_queue = 0;
+                    self.h_paging_sync_object = 0;
+                    self.paging_fence_va = core::ptr::null();
                 }
             }
-            self.h_kmt_context = core::ptr::null_mut();
         }
         let res_list = core::mem::take(&mut self.resources);
         for res_id in res_list {
@@ -570,13 +608,10 @@ pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
     }
 
     // When invoked by the real Windows D3D11/DXGI runtime (`pAdapterCallbacks != NULL`),
-    // enable hardware D3D11-over-VirGL acceleration by default for all user applications unless:
+    // enable full WDDM 2.0 D3D11.1+ / DXGI 1.4 / DirectFlip hardware acceleration by default
+    // for all processes unless:
     //   1. Explicitly disabled via emergency kill switch `VIOGPU_DISABLE_D3D11_UMD=1`.
-    //   2. Running inside Windows desktop compositor / logon / RDP-IddCx host processes
-    //      (`dwm.exe`, `LogonUI.exe`, `winlogon.exe`, `csrss.exe`, `WUDFHost.exe`, `svchost.exe`),
-    //      which require full WDDM 2.0 D3D11.1+/DXGI1.4 MPO/DirectFlip/IddCx interop — let them
-    //      fall back cleanly to WARP so RDP & desktop composition never black-screen or disconnect
-    //      (override with `VIOGPU_ENABLE_DWM_UMD=1` for compositor testing).
+    //   2. Desktop shell exclusion `VIOGPU_DISABLE_DWM_UMD=1` is set for troubleshooting.
     //   3. The host VirtIO-GPU does not advertise 3D VirGL (`VIRTIO_GPU_F_VIRGL`).
     if !(*args).pAdapterCallbacks.is_null() {
         let disabled = std::env::var("VIOGPU_DISABLE_D3D11_UMD")
@@ -586,10 +621,10 @@ pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
             return DXGI_ERROR_UNSUPPORTED;
         }
         if is_desktop_compositor_shell_process() {
-            let allow_dwm = std::env::var("VIOGPU_ENABLE_DWM_UMD")
+            let disable_dwm = std::env::var("VIOGPU_DISABLE_DWM_UMD")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            if !allow_dwm {
+            if disable_dwm {
                 return DXGI_ERROR_UNSUPPORTED;
             }
         }
@@ -644,6 +679,13 @@ unsafe extern "system" fn umd_calc_private_device_size(
     size_of::<*mut UmdDevice>()
 }
 
+const SUPPORTED_DDI_VERSIONS: [u64; 4] = [
+    D3DWDDM2_0_DDI_SUPPORTED,
+    D3DWDDM1_3_DDI_SUPPORTED,
+    D3D11_1_DDI_SUPPORTED,
+    D3D11_0_DDI_SUPPORTED,
+];
+
 unsafe extern "system" fn umd_get_supported_versions(
     _adapter: D3D10DDI_HADAPTER,
     entries: *mut u32,
@@ -653,13 +695,14 @@ unsafe extern "system" fn umd_get_supported_versions(
         return E_INVALIDARG;
     }
     if versions.is_null() {
-        *entries = 1;
+        *entries = SUPPORTED_DDI_VERSIONS.len() as u32;
         return S_OK;
     }
-    if *entries >= 1 {
-        *versions = D3D11_0_DDI_SUPPORTED;
-        *entries = 1;
+    let count = (*entries as usize).min(SUPPORTED_DDI_VERSIONS.len());
+    for i in 0..count {
+        *versions.add(i) = SUPPORTED_DDI_VERSIONS[i];
     }
+    *entries = count as u32;
     S_OK
 }
 
@@ -678,23 +721,89 @@ unsafe extern "system" fn umd_get_caps(
         );
     }
     if !q.pData.is_null() && q.DataSize > 0 {
-        core::ptr::write_bytes(q.pData as *mut u8, 0, q.DataSize as usize);
-        if q.DataSize >= 4 {
-            let caps_u32 = q.pData as *mut u32;
-            match q.Type {
-                D3D11DDICAPS_3DPIPELINESUPPORT => {
-                    *caps_u32 = D3D11DDI_3DPIPELINELEVEL_10_0_BIT
-                        | D3D11DDI_3DPIPELINELEVEL_10_1_BIT
-                        | D3D11DDI_3DPIPELINELEVEL_11_0_BIT;
-                }
-                D3D11DDICAPS_SHADER => {
-                    *caps_u32 = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X;
-                }
-                D3D11DDICAPS_THREADING => {
-                    *caps_u32 = 0; // Single-threaded immediate context
-                }
-                _ => {}
+        let data_size = q.DataSize as usize;
+        core::ptr::write_bytes(q.pData as *mut u8, 0, data_size);
+        match q.Type {
+            D3D11DDICAPS_3DPIPELINESUPPORT if data_size >= 4 => {
+                *(q.pData as *mut u32) = D3D11DDI_3DPIPELINELEVEL_10_0_BIT
+                    | D3D11DDI_3DPIPELINELEVEL_10_1_BIT
+                    | D3D11DDI_3DPIPELINELEVEL_11_0_BIT
+                    | D3D11_1DDI_3DPIPELINELEVEL_11_1_BIT
+                    | D3D11_1DDI_3DPIPELINELEVEL_9_1_BIT
+                    | D3D11_1DDI_3DPIPELINELEVEL_9_2_BIT
+                    | D3D11_1DDI_3DPIPELINELEVEL_9_3_BIT;
             }
+            D3D11DDICAPS_SHADER if data_size >= 4 => {
+                *(q.pData as *mut u32) =
+                    D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X;
+            }
+            D3D11DDICAPS_THREADING if data_size >= 4 => {
+                *(q.pData as *mut u32) = 0; // Single-threaded immediate context
+            }
+            D3D11_1DDICAPS_D3D11_OPTIONS
+                if data_size >= size_of::<D3D11_1DDI_D3D11_OPTIONS_DATA>() =>
+            {
+                let out = &mut *(q.pData as *mut D3D11_1DDI_D3D11_OPTIONS_DATA);
+                out.OutputMergerLogicOp = 1;
+                out.AssignDebugBinarySupport = 0;
+            }
+            D3D11_1DDICAPS_ARCHITECTURE_INFO
+                if data_size >= size_of::<D3D11_1DDI_ARCHITECTURE_INFO_DATA>() =>
+            {
+                let out = &mut *(q.pData as *mut D3D11_1DDI_ARCHITECTURE_INFO_DATA);
+                out.TileBasedDeferredRenderer = 0;
+            }
+            D3D11_1DDICAPS_SHADER_MIN_PRECISION_SUPPORT
+                if data_size >= size_of::<D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA>() =>
+            {
+                let out = &mut *(q.pData as *mut D3D11_DDI_SHADER_MIN_PRECISION_SUPPORT_DATA);
+                out.PixelShaderMinPrecision = 0;
+                out.AllOtherStagesMinPrecision = 0;
+            }
+            D3DWDDM1_3DDICAPS_D3D11_OPTIONS1
+                if data_size >= size_of::<D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1>() =>
+            {
+                let out = &mut *(q.pData as *mut D3DWDDM1_3DDI_D3D11_OPTIONS_DATA1);
+                out.TiledResourcesSupportFlags = 0;
+            }
+            D3DWDDM1_3DDICAPS_MARKER if data_size >= 4 => {
+                *(q.pData as *mut u32) = 0; // D3DWDDM1_3DDI_MARKER_TYPE_NONE
+            }
+            D3DWDDM2_0DDICAPS_D3D11_OPTIONS2
+                if data_size >= size_of::<D3DWDDM2_0DDI_D3D11_OPTIONS2_DATA>() =>
+            {
+                let out = &mut *(q.pData as *mut D3DWDDM2_0DDI_D3D11_OPTIONS2_DATA);
+                out.ConservativeRasterizationTier = 0;
+            }
+            D3DWDDM2_0DDICAPS_MEMORY_ARCHITECTURE
+                if data_size >= size_of::<D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS>() =>
+            {
+                let out = &mut *(q.pData as *mut D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS);
+                out.UMA = 0;
+                out.CacheCoherent = 1;
+            }
+            D3DWDDM2_0DDICAPS_TEXTURE_LAYOUT | D3DWDDM2_0DDICAPS_TEXTURE_LAYOUT1
+                if q.pInfo.is_null()
+                    && data_size >= size_of::<D3DWDDM2_0DDI_TEXTURE_LAYOUT_CAPS>() =>
+            {
+                let out = &mut *(q.pData as *mut D3DWDDM2_0DDI_TEXTURE_LAYOUT_CAPS);
+                out.DeviceDependentLayoutCount = 0;
+                out.DeviceDependentSwizzleCount = 0;
+                out.Supports64KStandardSwizzle = 0;
+            }
+            D3DWDDM2_0DDICAPS_D3D11_OPTIONS3
+                if data_size >= size_of::<D3DWDDM2_0DDI_D3D11_OPTIONS3_DATA>() =>
+            {
+                let out = &mut *(q.pData as *mut D3DWDDM2_0DDI_D3D11_OPTIONS3_DATA);
+                out.VPAndRTArrayIndexFromAnyShaderFeedingRasterizer = 0;
+            }
+            D3DWDDM2_0DDICAPS_GPUVA_CAPS
+                if data_size >= size_of::<D3DWDDM2_0DDI_GPUVA_CAPS_DATA>() =>
+            {
+                let out = &mut *(q.pData as *mut D3DWDDM2_0DDI_GPUVA_CAPS_DATA);
+                out.MaxGPUVirtualAddressBitsPerResource = 39;
+            }
+            _ => {}
         }
     }
     S_OK
@@ -739,6 +848,9 @@ unsafe extern "system" fn umd_create_device(
         (*args).pKTCallbacks,
     ));
 
+    let iface = (*args).Interface;
+    let build = (*args).Version >> 16;
+
     let mut dev = match UmdDevice::new(transport) {
         Ok(d) => Box::new(d),
         Err(_) => {
@@ -749,16 +861,26 @@ unsafe extern "system" fn umd_create_device(
                     (*args).hRTDevice.handle,
                     (*args).pKTCallbacks,
                 )),
+                interface_version: iface,
+                build_version: build,
                 h_rt_device: core::ptr::null_mut(),
                 kt_callbacks: core::ptr::null(),
                 dxgi_callbacks: core::ptr::null(),
                 h_kmt_context: core::ptr::null_mut(),
+                h_paging_queue: 0,
+                h_paging_sync_object: 0,
+                paging_fence_va: core::ptr::null(),
                 ctx_id: 0,
                 sub_ctx_id: 1,
                 encoder: VirglEncoder::new(),
                 next_obj_handle: 1,
                 current_topology: PipePrimType::Triangles,
                 current_index_size: 4,
+                active_rtv_handles: Vec::new(),
+                active_dsv_handle: 0,
+                active_scissors: Vec::new(),
+                marker_mode: 0,
+                hw_protection_enabled: false,
                 shaders: BTreeMap::new(),
                 surfaces: BTreeMap::new(),
                 resources: Vec::new(),
@@ -767,20 +889,46 @@ unsafe extern "system" fn umd_create_device(
         }
     };
 
+    dev.interface_version = iface;
+    dev.build_version = build;
     dev.h_rt_device = (*args).hRTDevice.handle;
     dev.kt_callbacks = (*args).pKTCallbacks;
     dev.dxgi_callbacks = (*args).DXGIBaseDDI.pDXGIBaseCallbacks;
 
-    // Create a lightweight WDDM scheduler context on Node 0 so `DXGI_DDI_BASE_CALLBACKS::pfnPresentCb`
-    // can submit kernel present notifications (`D3DKMTPresent` -> `DxgkDdiPresent`) to `dxgkrnl` / DWM.
+    // Initialize WDDM 2.0 paging queue & virtual context (or legacy WDDM 1.x context) on Node 0
+    // so `pfnMakeResidentCb`, `pfnMapGpuVirtualAddressCb`, and `pfnPresentCb` work end-to-end.
     if !dev.kt_callbacks.is_null() && !dev.h_rt_device.is_null() {
-        if let Some(create_ctx_cb) = (*dev.kt_callbacks).pfnCreateContextCb {
-            let mut ctx_cb: D3DDDICB_CREATECONTEXT = core::mem::zeroed();
-            ctx_cb.NodeOrdinal = 0;
-            ctx_cb.EngineAffinity = 1;
-            let hr = create_ctx_cb(dev.h_rt_device, &mut ctx_cb);
-            if hr == S_OK && !ctx_cb.hContext.is_null() {
-                dev.h_kmt_context = ctx_cb.hContext;
+        let kt = &*dev.kt_callbacks;
+        if iface >= D3DWDDM2_0_DDI_INTERFACE_VERSION {
+            if let Some(create_pq) = kt.pfnCreatePagingQueueCb {
+                let mut pq: D3DDDICB_CREATEPAGINGQUEUE = core::mem::zeroed();
+                pq.Priority = 0; // D3DDDI_PAGINGQUEUE_PRIORITY_NORMAL
+                pq.PhysicalAdapterIndex = 0;
+                if create_pq(dev.h_rt_device, &mut pq) == S_OK && pq.hPagingQueue != 0 {
+                    dev.h_paging_queue = pq.hPagingQueue;
+                    dev.h_paging_sync_object = pq.hSyncObject;
+                    dev.paging_fence_va = pq.FenceValueCPUVirtualAddress as *const u64;
+                }
+            }
+            if let Some(create_ctx_v) = kt.pfnCreateContextVirtualCb {
+                let mut ctx_v: D3DDDICB_CREATECONTEXTVIRTUAL = core::mem::zeroed();
+                ctx_v.NodeOrdinal = 0;
+                ctx_v.EngineAffinity = 1;
+                let hr = create_ctx_v(dev.h_rt_device, &mut ctx_v);
+                if hr == S_OK && !ctx_v.hContext.is_null() {
+                    dev.h_kmt_context = ctx_v.hContext;
+                }
+            }
+        }
+        if dev.h_kmt_context.is_null() {
+            if let Some(create_ctx_cb) = kt.pfnCreateContextCb {
+                let mut ctx_cb: D3DDDICB_CREATECONTEXT = core::mem::zeroed();
+                ctx_cb.NodeOrdinal = 0;
+                ctx_cb.EngineAffinity = 1;
+                let hr = create_ctx_cb(dev.h_rt_device, &mut ctx_cb);
+                if hr == S_OK && !ctx_cb.hContext.is_null() {
+                    dev.h_kmt_context = ctx_cb.hContext;
+                }
             }
         }
     }
@@ -788,9 +936,10 @@ unsafe extern "system" fn umd_create_device(
     let slot = (*args).hDrvDevice.pDrvPrivate as *mut *mut UmdDevice;
     *slot = Box::into_raw(dev);
 
-    // Populate DXGI Base DDI function table if requested by DXGI/D3D11 runtime.
+    // Populate DXGI Base DDI function table matching the exact negotiated DDI interface version.
     if !(*args).DXGIBaseDDI.pDXGIDDIBaseFunctions.is_null() {
-        let dxgi = &mut *(*args).DXGIBaseDDI.pDXGIDDIBaseFunctions;
+        let dxgi_ptr = (*args).DXGIBaseDDI.pDXGIDDIBaseFunctions;
+        let dxgi = &mut *dxgi_ptr;
         dxgi.pfnPresent = Some(dxgi_present);
         dxgi.pfnGetGammaCaps = Some(dxgi_get_gamma_caps);
         dxgi.pfnSetDisplayMode = Some(dxgi_set_display_mode);
@@ -798,18 +947,72 @@ unsafe extern "system" fn umd_create_device(
         dxgi.pfnQueryResourceResidency = Some(dxgi_query_resource_residency);
         dxgi.pfnRotateResourceIdentities = Some(dxgi_rotate_resource_identities);
         dxgi.pfnBlt = Some(dxgi_blt);
-        // Only fill DXGI 1.1+ slot if interface version is D3D11+
-        if (*args).Interface >= D3D11_0_DDI_INTERFACE_VERSION {
+        if iface >= D3D11_0_DDI_INTERFACE_VERSION {
             dxgi.pfnResolveSharedResource = Some(dxgi_resolve_shared_resource);
         }
+        if iface >= D3DWDDM2_0_DDI_INTERFACE_VERSION {
+            let d14 = &mut *(dxgi_ptr as *mut DXGI1_4_DDI_BASE_FUNCTIONS);
+            d14.base1_3.pfnBlt1 = Some(dxgi_blt1);
+            d14.base1_3.pfnOfferResources = Some(dxgi_offer_resources);
+            d14.base1_3.pfnReclaimResources = Some(dxgi_reclaim_resources);
+            d14.base1_3.pfnGetMultiplaneOverlayCaps = Some(dxgi_get_multiplane_overlay_caps);
+            d14.base1_3.pfnGetMultiplaneOverlayGroupCaps =
+                Some(dxgi_get_multiplane_overlay_group_caps);
+            d14.base1_3.pfnReserved1 = Some(dxgi_noop_ok);
+            d14.base1_3.pfnPresentMultiplaneOverlay = Some(dxgi_present_multiplane_overlay);
+            d14.base1_3.pfnReserved2 = Some(dxgi_noop_ok);
+            d14.base1_3.pfnPresent1 = Some(dxgi_present1);
+            d14.base1_3.pfnCheckPresentDurationSupport =
+                Some(dxgi_check_present_duration_support);
+            d14.pfnTrimResidencySet = Some(dxgi_trim_residency_set);
+            d14.pfnCheckMultiplaneOverlayColorSpaceSupport =
+                Some(dxgi_check_multiplane_overlay_color_space_support);
+            d14.pfnPresentMultiplaneOverlay1 = Some(dxgi_present_multiplane_overlay1);
+        } else if iface >= D3DWDDM1_3_DDI_INTERFACE_VERSION {
+            let d13 = &mut *(dxgi_ptr as *mut DXGI1_3_DDI_BASE_FUNCTIONS);
+            d13.pfnBlt1 = Some(dxgi_blt1);
+            d13.pfnOfferResources = Some(dxgi_offer_resources);
+            d13.pfnReclaimResources = Some(dxgi_reclaim_resources);
+            d13.pfnGetMultiplaneOverlayCaps = Some(dxgi_get_multiplane_overlay_caps);
+            d13.pfnGetMultiplaneOverlayGroupCaps = Some(dxgi_get_multiplane_overlay_group_caps);
+            d13.pfnReserved1 = Some(dxgi_noop_ok);
+            d13.pfnPresentMultiplaneOverlay = Some(dxgi_present_multiplane_overlay);
+            d13.pfnReserved2 = Some(dxgi_noop_ok);
+            d13.pfnPresent1 = Some(dxgi_present1);
+            d13.pfnCheckPresentDurationSupport = Some(dxgi_check_present_duration_support);
+        } else if iface >= D3D11_1_DDI_INTERFACE_VERSION {
+            let d12 = &mut *(dxgi_ptr as *mut DXGI1_2_DDI_BASE_FUNCTIONS);
+            d12.pfnBlt1 = Some(dxgi_blt1);
+            d12.pfnOfferResources = Some(dxgi_offer_resources);
+            d12.pfnReclaimResources = Some(dxgi_reclaim_resources);
+            d12.pfnGetMultiplaneOverlayCaps = Some(dxgi_get_multiplane_overlay_caps);
+            d12.pfnGetMultiplaneOverlayFilterRange = Some(dxgi_noop_ok);
+            d12.pfnCheckMultiplaneOverlaySupport = Some(dxgi_check_multiplane_overlay_support);
+            d12.pfnPresentMultiplaneOverlay = Some(dxgi_present_multiplane_overlay);
+        }
     }
+
+    // Determine exact caller DeviceFuncs table size so we never overflow smaller caller buffers.
+    let table_bytes = if iface >= D3DWDDM2_0_DDI_INTERFACE_VERSION {
+        if build >= 9 || (*args).Version == 0 {
+            size_of::<D3DWDDM2_0DDI_DEVICEFUNCS>()
+        } else {
+            size_of::<D3DWDDM2_0DDI_DEVICEFUNCS>() - size_of::<PVOID>()
+        }
+    } else if iface >= D3DWDDM1_3_DDI_INTERFACE_VERSION {
+        size_of::<D3DWDDM1_3DDI_DEVICEFUNCS>()
+    } else if iface >= D3D11_1_DDI_INTERFACE_VERSION {
+        size_of::<D3D11_1DDI_DEVICEFUNCS>()
+    } else {
+        size_of::<D3D11DDI_DEVICEFUNCS>()
+    };
 
     let f = &mut *(*args).p11DeviceFuncs;
     // Populate every slot with a zero-returning safe default first so CFG / d3d11.dll never
     // dereferences NULL or receives uninitialized RAX from a void stub.
     let slots = core::slice::from_raw_parts_mut(
         (f as *mut D3D11DDI_DEVICEFUNCS) as *mut PVOID,
-        size_of::<D3D11DDI_DEVICEFUNCS>() / size_of::<PVOID>(),
+        table_bytes / size_of::<PVOID>(),
     );
     for s in slots.iter_mut() {
         *s = umd_noop_zero as PVOID;
@@ -931,6 +1134,63 @@ unsafe extern "system" fn umd_create_device(
     f.pfnCreateUnorderedAccessView = umd_create_uav as PVOID;
     f.pfnDestroyUnorderedAccessView = umd_destroy_uav as PVOID;
     f.pfnDispatch = Some(umd_dispatch);
+
+    // D3D11.1+ signature overrides & appended entries (offsets 1200..1240)
+    if iface >= D3D11_1_DDI_INTERFACE_VERSION {
+        f.pfnDefaultConstantBufferUpdateSubresourceUP =
+            umd_resource_update_subresource_up_11_1 as PVOID;
+        f.pfnResourceUpdateSubresourceUP = umd_resource_update_subresource_up_11_1 as PVOID;
+        f.pfnResourceCopyRegion = umd_resource_copy_region_11_1 as PVOID;
+        f.pfnResourceConvertRegion = umd_resource_copy_region_11_1 as PVOID;
+        f.pfnVsSetConstantBuffers = umd_vs_set_constant_buffers_11_1 as PVOID;
+        f.pfnPsSetConstantBuffers = umd_ps_set_constant_buffers_11_1 as PVOID;
+        f.pfnGsSetConstantBuffers = umd_gs_set_constant_buffers_11_1 as PVOID;
+        f.pfnHsSetConstantBuffers = umd_hs_set_constant_buffers_11_1 as PVOID;
+        f.pfnDsSetConstantBuffers = umd_ds_set_constant_buffers_11_1 as PVOID;
+        f.pfnCsSetConstantBuffers = umd_cs_set_constant_buffers_11_1 as PVOID;
+        f.pfnCreateBlendState = umd_create_blend_state_11_1 as PVOID;
+        f.pfnCreateRasterizerState = umd_create_rasterizer_state_11_1 as PVOID;
+        f.pfnFlush = Some(core::mem::transmute::<
+            unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT) -> BOOL,
+            unsafe extern "system" fn(D3D10DDI_HDEVICE),
+        >(umd_flush_11_1));
+
+        let f11_1 = &mut *((f as *mut D3D11DDI_DEVICEFUNCS) as *mut D3D11_1DDI_DEVICEFUNCS);
+        f11_1.pfnDiscard = umd_discard as PVOID;
+        f11_1.pfnAssignDebugBinary = umd_assign_debug_binary as PVOID;
+        f11_1.pfnDynamicConstantBufferMapNoOverwrite = umd_resource_map as PVOID;
+        f11_1.pfnCheckDirectFlipSupport = umd_check_direct_flip_support as PVOID;
+        f11_1.pfnClearView = umd_clear_view as PVOID;
+    }
+
+    // WDDM 1.3+ overrides & appended entries (offsets 1240..1312)
+    if iface >= D3DWDDM1_3_DDI_INTERFACE_VERSION {
+        f.pfnCheckMultisampleQualityLevels = umd_check_msaa_levels_wddm1_3 as PVOID;
+        let f1_3 = &mut *((f as *mut D3D11DDI_DEVICEFUNCS) as *mut D3DWDDM1_3DDI_DEVICEFUNCS);
+        f1_3.pfnSetMarker = umd_set_marker as PVOID;
+        f1_3.pfnSetMarkerMode = umd_set_marker_mode as PVOID;
+    }
+
+    // WDDM 2.0+ overrides & appended entries (offsets 1312..1344)
+    if iface >= D3DWDDM2_0_DDI_INTERFACE_VERSION {
+        f.pfnFlush = Some(core::mem::transmute::<
+            unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT) -> BOOL,
+            unsafe extern "system" fn(D3D10DDI_HDEVICE),
+        >(umd_flush_wddm2_0));
+        f.pfnCreateRasterizerState = umd_create_rasterizer_state_wddm2_0 as PVOID;
+        f.pfnCreateRenderTargetView = umd_create_render_target_view_wddm2_0 as PVOID;
+        f.pfnCreateShaderResourceView = umd_create_shader_resource_view_wddm2_0 as PVOID;
+        f.pfnCreateUnorderedAccessView = umd_create_uav_wddm2_0 as PVOID;
+        f.pfnCreateQuery = umd_create_query_wddm2_0 as PVOID;
+
+        let base_ptr = (f as *mut D3D11DDI_DEVICEFUNCS) as *mut PVOID;
+        *base_ptr.add(164) = umd_set_hardware_protection as PVOID;
+        *base_ptr.add(165) = umd_get_resource_layout as PVOID;
+        *base_ptr.add(166) = umd_retrieve_shader_comment as PVOID;
+        if table_bytes >= size_of::<D3DWDDM2_0DDI_DEVICEFUNCS>() {
+            *base_ptr.add(167) = umd_set_hardware_protection_state as PVOID;
+        }
+    }
 
     S_OK
 }
@@ -1092,6 +1352,386 @@ unsafe extern "system" fn dxgi_resolve_shared_resource(
         }
     }
     S_OK
+}
+
+unsafe extern "system" fn dxgi_noop_ok(_args: PVOID) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRESULT {
+    if args.is_null() {
+        return E_INVALIDARG;
+    }
+    let p = &mut *args;
+    let h_dev = D3D10DDI_HDEVICE {
+        pDrvPrivate: p.hDevice as PVOID,
+    };
+    if let Some(dev) = get_dev(h_dev) {
+        if dev.interface_version >= D3DWDDM2_0_DDI_INTERFACE_VERSION {
+            p.BackBufferMultiplicity = 1;
+        }
+        let _ = dev.finish(2000);
+
+        let src_h = if !p.phSurfacesToPresent.is_null() && p.SurfacesToPresent > 0 {
+            (*p.phSurfacesToPresent).hSurface
+        } else {
+            0
+        };
+        let h_src = D3D10DDI_HRESOURCE {
+            pDrvPrivate: src_h as PVOID,
+        };
+        let h_dst = D3D10DDI_HRESOURCE {
+            pDrvPrivate: p.hDstResource as PVOID,
+        };
+        let dst_km_alloc = get_res(h_dst).map_or(0, |d| d.km_alloc_handle);
+        if let Some(src) = get_res(h_src) {
+            let mut presented_via_cb = false;
+            if !dev.dxgi_callbacks.is_null()
+                && !dev.h_rt_device.is_null()
+                && !p.pDXGIContext.is_null()
+                && src.km_alloc_handle != 0
+            {
+                if let Some(present_cb_fn) = (*dev.dxgi_callbacks).pfnPresentCb {
+                    let mut present_cb: DXGIDDICB_PRESENT = core::mem::zeroed();
+                    present_cb.hSrcAllocation = src.km_alloc_handle;
+                    present_cb.hDstAllocation = dst_km_alloc;
+                    present_cb.pDXGIContext = p.pDXGIContext;
+                    present_cb.hContext = dev.h_kmt_context;
+                    if present_cb_fn(dev.h_rt_device, &mut present_cb) == S_OK {
+                        presented_via_cb = true;
+                    }
+                }
+            }
+            if (!presented_via_cb || src.is_primary) && src.host_res_id != 0 {
+                let rect = VirtioGpuRect {
+                    x: 0,
+                    y: 0,
+                    width: src.width.max(1),
+                    height: src.height.max(1),
+                };
+                let _ = escape_flush_scanout(dev.transport.as_mut(), 0, src.host_res_id, rect);
+            }
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn dxgi_blt1(args: *mut DXGI_DDI_ARG_BLT1) -> HRESULT {
+    if args.is_null() {
+        return E_INVALIDARG;
+    }
+    let b = &*args;
+    let h_dev = D3D10DDI_HDEVICE {
+        pDrvPrivate: b.hDevice as PVOID,
+    };
+    let h_dst = D3D10DDI_HRESOURCE {
+        pDrvPrivate: b.hDstResource as PVOID,
+    };
+    let h_src = D3D10DDI_HRESOURCE {
+        pDrvPrivate: b.hSrcResource as PVOID,
+    };
+    if let (Some(dev), Some(dst), Some(src)) = (get_dev(h_dev), get_res(h_dst), get_res(h_src)) {
+        let sx = b.SrcLeft.min(src.width.saturating_sub(1));
+        let sy = b.SrcTop.min(src.height.saturating_sub(1));
+        let src_w = if b.SrcRight > b.SrcLeft {
+            b.SrcRight - b.SrcLeft
+        } else {
+            src.width.saturating_sub(sx)
+        };
+        let src_h = if b.SrcBottom > b.SrcTop {
+            b.SrcBottom - b.SrcTop
+        } else {
+            src.height.saturating_sub(sy)
+        };
+        let dst_w = if b.DstRight > b.DstLeft {
+            b.DstRight - b.DstLeft
+        } else {
+            dst.width.saturating_sub(b.DstLeft)
+        };
+        let dst_h = if b.DstBottom > b.DstTop {
+            b.DstBottom - b.DstTop
+        } else {
+            dst.height.saturating_sub(b.DstTop)
+        };
+        let w = src_w
+            .min(dst_w)
+            .min(src.width.saturating_sub(sx))
+            .min(dst.width.saturating_sub(b.DstLeft))
+            .max(1);
+        let h = src_h
+            .min(dst_h)
+            .min(src.height.saturating_sub(sy))
+            .min(dst.height.saturating_sub(b.DstTop))
+            .max(1);
+        if dst.host_res_id != 0 && src.host_res_id != 0 {
+            dev.encoder.resource_copy_region(
+                dst.host_res_id,
+                b.DstSubresource,
+                b.DstLeft,
+                b.DstTop,
+                0,
+                src.host_res_id,
+                b.SrcSubresource,
+                sx,
+                sy,
+                0,
+                w,
+                h,
+                1,
+            );
+        }
+        let _ = dev.finish(2000);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn dxgi_offer_resources(args: *mut DXGI_DDI_ARG_OFFERRESOURCES) -> HRESULT {
+    if args.is_null() {
+        return E_INVALIDARG;
+    }
+    let o = &*args;
+    let h_dev = D3D10DDI_HDEVICE {
+        pDrvPrivate: o.hDevice as PVOID,
+    };
+    if let Some(dev) = get_dev(h_dev) {
+        if !o.pResources.is_null()
+            && o.Resources > 0
+            && !dev.kt_callbacks.is_null()
+            && !dev.h_rt_device.is_null()
+        {
+            if let Some(offer_cb) = (*dev.kt_callbacks).pfnOfferAllocationsCb {
+                let mut allocs = Vec::with_capacity(o.Resources as usize);
+                for i in 0..(o.Resources as usize) {
+                    let h_res = D3D10DDI_HRESOURCE {
+                        pDrvPrivate: *o.pResources.add(i) as PVOID,
+                    };
+                    if let Some(r) = get_res(h_res) {
+                        if r.km_alloc_handle != 0 {
+                            allocs.push(r.km_alloc_handle);
+                        }
+                    }
+                }
+                if !allocs.is_empty() {
+                    let req = D3DDDICB_OFFERALLOCATIONS {
+                        pResources: core::ptr::null(),
+                        HandleList: allocs.as_ptr(),
+                        NumAllocations: allocs.len() as UINT,
+                        Priority: o.Priority,
+                    };
+                    let _ = offer_cb(dev.h_rt_device, &req);
+                }
+            }
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn dxgi_reclaim_resources(
+    args: *mut DXGI_DDI_ARG_RECLAIMRESOURCES,
+) -> HRESULT {
+    if args.is_null() {
+        return E_INVALIDARG;
+    }
+    let r = &*args;
+    if !r.pDiscarded.is_null() {
+        for i in 0..(r.Resources as usize) {
+            *r.pDiscarded.add(i) = 0;
+        }
+    }
+    let h_dev = D3D10DDI_HDEVICE {
+        pDrvPrivate: r.hDevice as PVOID,
+    };
+    if let Some(dev) = get_dev(h_dev) {
+        if !r.pResources.is_null()
+            && r.Resources > 0
+            && !dev.kt_callbacks.is_null()
+            && !dev.h_rt_device.is_null()
+        {
+            let mut allocs = Vec::with_capacity(r.Resources as usize);
+            let mut indices = Vec::with_capacity(r.Resources as usize);
+            for i in 0..(r.Resources as usize) {
+                let h_res = D3D10DDI_HRESOURCE {
+                    pDrvPrivate: *r.pResources.add(i) as PVOID,
+                };
+                if let Some(res) = get_res(h_res) {
+                    if res.km_alloc_handle != 0 {
+                        allocs.push(res.km_alloc_handle);
+                        indices.push(i);
+                    }
+                }
+            }
+            if !allocs.is_empty() {
+                let mut discarded = vec![0i32; allocs.len()];
+                let kt = &*dev.kt_callbacks;
+                if dev.interface_version >= D3DWDDM2_0_DDI_INTERFACE_VERSION
+                    && dev.h_paging_queue != 0
+                {
+                    if let Some(reclaim2) = kt.pfnReclaimAllocations2Cb {
+                        let mut req = D3DDDICB_RECLAIMALLOCATIONS2 {
+                            PagingQueue: dev.h_paging_queue,
+                            NumAllocations: allocs.len() as UINT,
+                            pResources: core::ptr::null(),
+                            HandleList: allocs.as_ptr(),
+                            pDiscarded: discarded.as_mut_ptr(),
+                            PagingFenceValue: 0,
+                        };
+                        let _ = reclaim2(dev.h_rt_device, &mut req);
+                    }
+                } else if let Some(reclaim1) = kt.pfnReclaimAllocationsCb {
+                    let req = D3DDDICB_RECLAIMALLOCATIONS {
+                        pResources: core::ptr::null(),
+                        HandleList: allocs.as_ptr(),
+                        pDiscarded: discarded.as_mut_ptr(),
+                        NumAllocations: allocs.len() as UINT,
+                    };
+                    let _ = reclaim1(dev.h_rt_device, &req);
+                }
+                if !r.pDiscarded.is_null() {
+                    for (k, &orig_idx) in indices.iter().enumerate() {
+                        *r.pDiscarded.add(orig_idx) = discarded[k];
+                    }
+                }
+            }
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn dxgi_trim_residency_set(
+    args: *mut DXGI_DDI_ARG_TRIMRESIDENCYSET,
+) -> HRESULT {
+    if !args.is_null() {
+        let t = &*args;
+        let h_dev = D3D10DDI_HDEVICE {
+            pDrvPrivate: t.hDevice as PVOID,
+        };
+        if let Some(dev) = get_dev(h_dev) {
+            let _ = dev.flush();
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn dxgi_check_present_duration_support(
+    args: *mut DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT,
+) -> HRESULT {
+    if args.is_null() {
+        return E_INVALIDARG;
+    }
+    // Report standard 60 Hz frame duration (16.6667 ms = 166,667 x 100ns units).
+    (*args).ClosestSmallerDuration = 166_667;
+    (*args).ClosestLargerDuration = 166_667;
+    S_OK
+}
+
+unsafe extern "system" fn dxgi_get_multiplane_overlay_caps(
+    args: *mut DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS,
+) -> HRESULT {
+    if args.is_null() {
+        return E_INVALIDARG;
+    }
+    (*args).MultiplaneOverlayCaps.MaxPlanes = 1;
+    (*args).MultiplaneOverlayCaps.NumCapabilityGroups = 0;
+    S_OK
+}
+
+unsafe extern "system" fn dxgi_get_multiplane_overlay_group_caps(
+    args: *mut DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS,
+) -> HRESULT {
+    if args.is_null() {
+        return E_INVALIDARG;
+    }
+    (*args).MultiplaneOverlayGroupCaps = DXGI_DDI_MULTIPLANE_OVERLAY_GROUP_CAPS {
+        NumPlanes: 1,
+        MaxStretchFactor: 1.0,
+        MaxShrinkFactor: 1.0,
+        OverlayCaps: 0,
+        StereoCaps: 0,
+    };
+    S_OK
+}
+
+unsafe extern "system" fn dxgi_check_multiplane_overlay_support(
+    args: *mut DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYSUPPORT,
+) -> HRESULT {
+    if args.is_null() {
+        return E_INVALIDARG;
+    }
+    (*args).Supported = 0;
+    S_OK
+}
+
+unsafe extern "system" fn dxgi_check_multiplane_overlay_color_space_support(
+    args: *mut DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT,
+) -> HRESULT {
+    if args.is_null() {
+        return E_INVALIDARG;
+    }
+    (*args).Supported = 0;
+    S_OK
+}
+
+unsafe extern "system" fn dxgi_present_multiplane_overlay(_args: PVOID) -> HRESULT {
+    DXGI_ERROR_UNSUPPORTED
+}
+
+unsafe extern "system" fn dxgi_present_multiplane_overlay1(_args: PVOID) -> HRESULT {
+    DXGI_ERROR_UNSUPPORTED
+}
+
+/// Maps a WDDM 2.0 KMD allocation into GPU virtual address space and makes it resident
+/// via `pfnMapGpuVirtualAddressCb` and `pfnMakeResidentCb`.
+unsafe fn wddm2_bind_gpuva_and_residency(dev: &UmdDevice, res: &mut UmdResource) {
+    if dev.interface_version < D3DWDDM2_0_DDI_INTERFACE_VERSION
+        || res.km_alloc_handle == 0
+        || dev.kt_callbacks.is_null()
+        || dev.h_rt_device.is_null()
+    {
+        return;
+    }
+    let kt = &*dev.kt_callbacks;
+    if let Some(map_va) = kt.pfnMapGpuVirtualAddressCb {
+        let pages = (res.byte_size.div_ceil(4096).max(1)) as u64;
+        let mut req = D3DDDI_MAPGPUVIRTUALADDRESS {
+            hPagingQueue: dev.h_paging_queue,
+            BaseAddress: 0,
+            MinimumAddress: 0,
+            MaximumAddress: 0,
+            hAllocation: res.km_alloc_handle,
+            OffsetInPages: 0,
+            SizeInPages: pages,
+            Protection: 1, // Write = 1
+            DriverProtection: 0,
+            Reserved0: 0,
+            Reserved1: 0,
+            VirtualAddress: 0,
+            PagingFenceValue: 0,
+        };
+        let hr = map_va(dev.h_rt_device, &mut req);
+        // S_OK (0) or STATUS_PENDING (0x103) both return a valid GPU VA assignment.
+        if (hr == S_OK || hr == 0x0000_0103) && req.VirtualAddress != 0 {
+            res.gpu_va = req.VirtualAddress;
+            res.gpu_va_size = pages * 4096;
+        }
+    }
+    if dev.h_paging_queue != 0 {
+        if let Some(make_res) = kt.pfnMakeResidentCb {
+            let handles = [res.km_alloc_handle];
+            let mut req = D3DDDI_MAKERESIDENT {
+                hPagingQueue: dev.h_paging_queue,
+                NumAllocations: 1,
+                AllocationList: handles.as_ptr(),
+                PriorityList: core::ptr::null(),
+                Flags: 0,
+                PagingFenceValue: 0,
+                NumBytesToTrim: 0,
+            };
+            let hr = make_res(dev.h_rt_device, &mut req);
+            if hr == S_OK || hr == 0x0000_0103 || hr == (0x8000_000Au32 as i32) {
+                res.is_resident = true;
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1307,12 +1947,16 @@ unsafe extern "system" fn umd_create_resource(
         }
     }
 
-    let res = Box::new(UmdResource {
+    let mut res = Box::new(UmdResource {
         host_res_id,
         h_rt_res: h_rt_res.handle,
         km_alloc_handle,
         km_resource_handle,
         kmd_owns_host_res,
+        gpu_va: 0,
+        gpu_va_size: 0,
+        is_resident: false,
+        hw_protected: false,
         is_primary,
         dimension: desc.ResourceDimension,
         target,
@@ -1327,6 +1971,8 @@ unsafe extern "system" fn umd_create_resource(
         shadow,
         mapped_for_write: false,
     });
+
+    wddm2_bind_gpuva_and_residency(dev, &mut res);
 
     if !desc.pInitialDataUP.is_null() && res.host_res_id != 0 {
         upload_resource_to_host(dev, &res);
@@ -1463,12 +2109,16 @@ unsafe extern "system" fn umd_open_resource(
         _ => D3D10DDIRESOURCE_TEXTURE2D,
     };
 
-    let res = Box::new(UmdResource {
+    let mut res = Box::new(UmdResource {
         host_res_id,
         h_rt_res: h_rt_res.handle,
         km_alloc_handle,
         km_resource_handle,
         kmd_owns_host_res,
+        gpu_va: 0,
+        gpu_va_size: 0,
+        is_resident: false,
+        hw_protected: false,
         is_primary,
         dimension,
         target,
@@ -1483,6 +2133,9 @@ unsafe extern "system" fn umd_open_resource(
         shadow: Vec::new(),
         mapped_for_write: false,
     });
+    if let Some(dev) = get_dev(h_dev) {
+        wddm2_bind_gpuva_and_residency(dev, &mut res);
+    }
     *(h_res.pDrvPrivate as *mut *mut UmdResource) = Box::into_raw(res);
 }
 
@@ -1520,8 +2173,64 @@ unsafe extern "system" fn umd_destroy_resource(
                 && !dev.kt_callbacks.is_null()
                 && !dev.h_rt_device.is_null()
             {
-                if let Some(dealloc_cb_fn) = (*dev.kt_callbacks).pfnDeallocateCb {
-                    let handle_list = [res.km_alloc_handle];
+                let kt = &*dev.kt_callbacks;
+                if res.is_resident {
+                    if let Some(evict_cb) = kt.pfnEvictCb {
+                        let handles = [res.km_alloc_handle];
+                        let mut ev = D3DDDICB_EVICT {
+                            NumAllocations: 1,
+                            AllocationList: handles.as_ptr(),
+                            Flags: 0,
+                            NumBytesToTrim: 0,
+                        };
+                        let _ = evict_cb(dev.h_rt_device, &mut ev);
+                    }
+                }
+                if res.gpu_va != 0 {
+                    if let Some(free_va) = kt.pfnFreeGpuVirtualAddressCb {
+                        let req = D3DDDICB_FREEGPUVIRTUALADDRESS {
+                            BaseAddress: res.gpu_va,
+                            Size: res.gpu_va_size,
+                        };
+                        let _ = free_va(dev.h_rt_device, &req);
+                    }
+                }
+                let handle_list = [res.km_alloc_handle];
+                if dev.interface_version >= D3DWDDM2_0_DDI_INTERFACE_VERSION {
+                    if let Some(dealloc2_fn) = kt.pfnDeallocate2Cb {
+                        let dealloc2 = if !res.h_rt_res.is_null() {
+                            D3DDDICB_DEALLOCATE2 {
+                                hResource: res.h_rt_res,
+                                NumAllocations: 0,
+                                HandleList: core::ptr::null(),
+                                Flags: 0,
+                            }
+                        } else {
+                            D3DDDICB_DEALLOCATE2 {
+                                hResource: core::ptr::null_mut(),
+                                NumAllocations: 1,
+                                HandleList: handle_list.as_ptr(),
+                                Flags: 0,
+                            }
+                        };
+                        let _ = dealloc2_fn(dev.h_rt_device, &dealloc2);
+                    } else if let Some(dealloc_cb_fn) = kt.pfnDeallocateCb {
+                        let dealloc = if !res.h_rt_res.is_null() {
+                            D3DDDICB_DEALLOCATE {
+                                hResource: res.h_rt_res,
+                                NumAllocations: 0,
+                                HandleList: core::ptr::null(),
+                            }
+                        } else {
+                            D3DDDICB_DEALLOCATE {
+                                hResource: core::ptr::null_mut(),
+                                NumAllocations: 1,
+                                HandleList: handle_list.as_ptr(),
+                            }
+                        };
+                        let _ = dealloc_cb_fn(dev.h_rt_device, &dealloc);
+                    }
+                } else if let Some(dealloc_cb_fn) = kt.pfnDeallocateCb {
                     let dealloc = if !res.h_rt_res.is_null() {
                         D3DDDICB_DEALLOCATE {
                             hResource: res.h_rt_res,
@@ -1995,16 +2704,201 @@ unsafe extern "system" fn umd_destroy_element_layout(
     }
 }
 
+fn map_d3d_blend_factor(v: UINT) -> PipeBlendFactor {
+    match v {
+        1 => PipeBlendFactor::Zero,
+        2 => PipeBlendFactor::One,
+        3 => PipeBlendFactor::SrcColor,
+        4 => PipeBlendFactor::InvSrcColor,
+        5 => PipeBlendFactor::SrcAlpha,
+        6 => PipeBlendFactor::InvSrcAlpha,
+        7 => PipeBlendFactor::DstAlpha,
+        8 => PipeBlendFactor::InvDstAlpha,
+        9 => PipeBlendFactor::DstColor,
+        10 => PipeBlendFactor::InvDstColor,
+        11 => PipeBlendFactor::SrcAlphaSaturate,
+        14 => PipeBlendFactor::ConstColor,
+        15 => PipeBlendFactor::InvConstColor,
+        20 => PipeBlendFactor::ConstAlpha,
+        21 => PipeBlendFactor::InvConstAlpha,
+        _ => PipeBlendFactor::One,
+    }
+}
+
+fn map_d3d_blend_op(v: UINT) -> PipeBlendFunc {
+    match v {
+        1 => PipeBlendFunc::Add,
+        2 => PipeBlendFunc::Subtract,
+        3 => PipeBlendFunc::ReverseSubtract,
+        4 => PipeBlendFunc::Min,
+        5 => PipeBlendFunc::Max,
+        _ => PipeBlendFunc::Add,
+    }
+}
+
+fn map_d3d_logic_op(v: UINT) -> u8 {
+    // Maps D3D11_1_DDI_LOGIC_OP (0..15) to Gallium PIPE_LOGICOP_* (0..15).
+    match v {
+        0 => 0,  // CLEAR
+        1 => 15, // SET
+        2 => 3,  // COPY
+        3 => 12, // COPY_INVERTED
+        4 => 5,  // NOOP
+        5 => 10, // INVERT
+        6 => 1,  // AND
+        7 => 14, // NAND
+        8 => 7,  // OR
+        9 => 8,  // NOR
+        10 => 6, // XOR
+        11 => 9, // EQUIV
+        12 => 2, // AND_REVERSE
+        13 => 4, // AND_INVERTED
+        14 => 11, // OR_REVERSE
+        15 => 13, // OR_INVERTED
+        _ => 3,
+    }
+}
+
+fn map_d3d_compare_func(v: UINT) -> PipeCompareFunc {
+    match v {
+        1 => PipeCompareFunc::Never,
+        2 => PipeCompareFunc::Less,
+        3 => PipeCompareFunc::Equal,
+        4 => PipeCompareFunc::Lequal,
+        5 => PipeCompareFunc::Greater,
+        6 => PipeCompareFunc::Notequal,
+        7 => PipeCompareFunc::Gequal,
+        8 => PipeCompareFunc::Always,
+        _ => PipeCompareFunc::Always,
+    }
+}
+
+fn map_d3d_stencil_op(v: UINT) -> PipeStencilOp {
+    match v {
+        1 => PipeStencilOp::Keep,
+        2 => PipeStencilOp::Zero,
+        3 => PipeStencilOp::Replace,
+        4 => PipeStencilOp::Incr,
+        5 => PipeStencilOp::Decr,
+        6 => PipeStencilOp::Invert,
+        7 => PipeStencilOp::IncrWrap,
+        8 => PipeStencilOp::DecrWrap,
+        _ => PipeStencilOp::Keep,
+    }
+}
+
+fn map_d3d_tex_wrap(v: UINT) -> PipeTexWrap {
+    match v {
+        1 => PipeTexWrap::Repeat,
+        2 => PipeTexWrap::MirrorRepeat,
+        3 => PipeTexWrap::ClampToEdge,
+        4 => PipeTexWrap::ClampToBorder,
+        5 => PipeTexWrap::MirrorClampToEdge,
+        _ => PipeTexWrap::ClampToEdge,
+    }
+}
+
+fn build_virgl_rasterizer(
+    fill_mode: UINT,
+    cull_mode: UINT,
+    front_ccw: BOOL,
+    depth_bias: i32,
+    depth_bias_clamp: f32,
+    slope_scaled_depth_bias: f32,
+    depth_clip_enable: BOOL,
+    scissor_enable: BOOL,
+    multisample_enable: BOOL,
+) -> VirglRasterizerState {
+    let poly_mode = if fill_mode == 2 {
+        PipePolygonMode::Line
+    } else {
+        PipePolygonMode::Fill
+    };
+    let cull_face = match cull_mode {
+        1 => PipeCullFace::None,
+        2 => PipeCullFace::Front,
+        3 => PipeCullFace::Back,
+        _ => PipeCullFace::Back,
+    };
+    VirglRasterizerState {
+        depth_clip: depth_clip_enable != 0,
+        cull_face,
+        fill_front: poly_mode,
+        fill_back: poly_mode,
+        scissor: scissor_enable != 0,
+        front_ccw: front_ccw != 0,
+        multisample: multisample_enable != 0,
+        offset_units: depth_bias as f32,
+        offset_scale: slope_scaled_depth_bias,
+        offset_clamp: depth_bias_clamp,
+        ..VirglRasterizerState::default()
+    }
+}
+
 unsafe extern "system" fn umd_create_blend_state(
     h_dev: D3D10DDI_HDEVICE,
-    _desc: PVOID,
+    desc: PVOID,
     h_blend: D3D10DDI_HBLENDSTATE,
     _h_rt_blend: D3D10DDI_HRTBLENDSTATE,
 ) {
-    if let Some(dev) = get_dev(h_dev) {
-        let handle = dev.create_blend_state(&VirglBlendState::default());
-        write_handle_u32(h_blend.pDrvPrivate, handle);
+    let Some(dev) = get_dev(h_dev) else {
+        return;
+    };
+    let mut state = VirglBlendState::default();
+    if !desc.is_null() {
+        let d = &*(desc as *const D3D10_1_DDI_BLEND_DESC);
+        state.alpha_to_coverage = d.AlphaToCoverageEnable != 0;
+        state.independent_blend_enable = d.IndependentBlendEnable != 0;
+        for i in 0..VIRGL_MAX_COLOR_BUFS {
+            let rt = &d.RenderTarget[i];
+            state.rt[i] = VirglRtBlendState {
+                blend_enable: rt.BlendEnable != 0,
+                rgb_func: map_d3d_blend_op(rt.BlendOp),
+                rgb_src_factor: map_d3d_blend_factor(rt.SrcBlend),
+                rgb_dst_factor: map_d3d_blend_factor(rt.DestBlend),
+                alpha_func: map_d3d_blend_op(rt.BlendOpAlpha),
+                alpha_src_factor: map_d3d_blend_factor(rt.SrcBlendAlpha),
+                alpha_dst_factor: map_d3d_blend_factor(rt.DestBlendAlpha),
+                colormask: rt.RenderTargetWriteMask & 0x0f,
+            };
+        }
     }
+    let handle = dev.create_blend_state(&state);
+    write_handle_u32(h_blend.pDrvPrivate, handle);
+}
+
+unsafe extern "system" fn umd_create_blend_state_11_1(
+    h_dev: D3D10DDI_HDEVICE,
+    desc: *const D3D11_1_DDI_BLEND_DESC,
+    h_blend: D3D10DDI_HBLENDSTATE,
+    _h_rt_blend: D3D10DDI_HRTBLENDSTATE,
+) {
+    let Some(dev) = get_dev(h_dev) else {
+        return;
+    };
+    let mut state = VirglBlendState::default();
+    if !desc.is_null() {
+        let d = &*desc;
+        state.alpha_to_coverage = d.AlphaToCoverageEnable != 0;
+        state.independent_blend_enable = d.IndependentBlendEnable != 0;
+        state.logicop_enable = d.RenderTarget[0].LogicOpEnable != 0;
+        state.logicop_func = map_d3d_logic_op(d.RenderTarget[0].LogicOp);
+        for i in 0..VIRGL_MAX_COLOR_BUFS {
+            let rt = &d.RenderTarget[i];
+            state.rt[i] = VirglRtBlendState {
+                blend_enable: rt.BlendEnable != 0,
+                rgb_func: map_d3d_blend_op(rt.BlendOp),
+                rgb_src_factor: map_d3d_blend_factor(rt.SrcBlend),
+                rgb_dst_factor: map_d3d_blend_factor(rt.DestBlend),
+                alpha_func: map_d3d_blend_op(rt.BlendOpAlpha),
+                alpha_src_factor: map_d3d_blend_factor(rt.SrcBlendAlpha),
+                alpha_dst_factor: map_d3d_blend_factor(rt.DestBlendAlpha),
+                colormask: rt.RenderTargetWriteMask & 0x0f,
+            };
+        }
+    }
+    let handle = dev.create_blend_state(&state);
+    write_handle_u32(h_blend.pDrvPrivate, handle);
 }
 
 unsafe extern "system" fn umd_destroy_blend_state(
@@ -2022,14 +2916,41 @@ unsafe extern "system" fn umd_destroy_blend_state(
 
 unsafe extern "system" fn umd_create_depth_stencil_state(
     h_dev: D3D10DDI_HDEVICE,
-    _desc: PVOID,
+    desc: PVOID,
     h_dsa: D3D10DDI_HDEPTHSTENCILSTATE,
     _h_rt_dsa: D3D10DDI_HRTDEPTHSTENCILSTATE,
 ) {
-    if let Some(dev) = get_dev(h_dev) {
-        let handle = dev.create_depth_stencil_state(&VirglDsaState::default());
-        write_handle_u32(h_dsa.pDrvPrivate, handle);
+    let Some(dev) = get_dev(h_dev) else {
+        return;
+    };
+    let mut state = VirglDsaState::default();
+    if !desc.is_null() {
+        let d = &*(desc as *const D3D10_DDI_DEPTH_STENCIL_DESC);
+        state.depth_enabled = d.DepthEnable != 0;
+        state.depth_writemask = d.DepthWriteMask != 0;
+        state.depth_func = map_d3d_compare_func(d.DepthFunc);
+        let st_en = d.StencilEnable != 0;
+        state.stencil_front = VirglStencilFace {
+            enabled: st_en && d.FrontEnable != 0,
+            func: map_d3d_compare_func(d.FrontFace.StencilFunc),
+            fail_op: map_d3d_stencil_op(d.FrontFace.StencilFailOp),
+            zpass_op: map_d3d_stencil_op(d.FrontFace.StencilPassOp),
+            zfail_op: map_d3d_stencil_op(d.FrontFace.StencilDepthFailOp),
+            valuemask: d.StencilReadMask,
+            writemask: d.StencilWriteMask,
+        };
+        state.stencil_back = VirglStencilFace {
+            enabled: st_en && d.BackEnable != 0,
+            func: map_d3d_compare_func(d.BackFace.StencilFunc),
+            fail_op: map_d3d_stencil_op(d.BackFace.StencilFailOp),
+            zpass_op: map_d3d_stencil_op(d.BackFace.StencilPassOp),
+            zfail_op: map_d3d_stencil_op(d.BackFace.StencilDepthFailOp),
+            valuemask: d.StencilReadMask,
+            writemask: d.StencilWriteMask,
+        };
     }
+    let handle = dev.create_depth_stencil_state(&state);
+    write_handle_u32(h_dsa.pDrvPrivate, handle);
 }
 
 unsafe extern "system" fn umd_destroy_depth_stencil_state(
@@ -2047,14 +2968,51 @@ unsafe extern "system" fn umd_destroy_depth_stencil_state(
 
 unsafe extern "system" fn umd_create_rasterizer_state(
     h_dev: D3D10DDI_HDEVICE,
-    _desc: PVOID,
+    desc: PVOID,
     h_rs: D3D10DDI_HRASTERIZERSTATE,
     _h_rt_rs: D3D10DDI_HRTRASTERIZERSTATE,
 ) {
-    if let Some(dev) = get_dev(h_dev) {
-        let handle = dev.create_rasterizer_state(&VirglRasterizerState::default());
-        write_handle_u32(h_rs.pDrvPrivate, handle);
-    }
+    let Some(dev) = get_dev(h_dev) else {
+        return;
+    };
+    let state = if !desc.is_null() {
+        let d = &*(desc as *const D3D10_DDI_RASTERIZER_DESC);
+        build_virgl_rasterizer(
+            d.FillMode,
+            d.CullMode,
+            d.FrontCounterClockwise,
+            d.DepthBias,
+            d.DepthBiasClamp,
+            d.SlopeScaledDepthBias,
+            d.DepthClipEnable,
+            d.ScissorEnable,
+            d.MultisampleEnable,
+        )
+    } else {
+        VirglRasterizerState::default()
+    };
+    let handle = dev.create_rasterizer_state(&state);
+    write_handle_u32(h_rs.pDrvPrivate, handle);
+}
+
+unsafe extern "system" fn umd_create_rasterizer_state_11_1(
+    h_dev: D3D10DDI_HDEVICE,
+    desc: *const D3D11_1_DDI_RASTERIZER_DESC,
+    h_rs: D3D10DDI_HRASTERIZERSTATE,
+    h_rt_rs: D3D10DDI_HRTRASTERIZERSTATE,
+) {
+    // Prefix 0..40 of D3D11_1_DDI_RASTERIZER_DESC is identical to D3D10_DDI_RASTERIZER_DESC.
+    umd_create_rasterizer_state(h_dev, desc as PVOID, h_rs, h_rt_rs);
+}
+
+unsafe extern "system" fn umd_create_rasterizer_state_wddm2_0(
+    h_dev: D3D10DDI_HDEVICE,
+    desc: *const D3DWDDM2_0DDI_RASTERIZER_DESC,
+    h_rs: D3D10DDI_HRASTERIZERSTATE,
+    h_rt_rs: D3D10DDI_HRTRASTERIZERSTATE,
+) {
+    // Prefix 0..40 of D3DWDDM2_0DDI_RASTERIZER_DESC is identical to D3D10_DDI_RASTERIZER_DESC.
+    umd_create_rasterizer_state(h_dev, desc as PVOID, h_rs, h_rt_rs);
 }
 
 unsafe extern "system" fn umd_destroy_rasterizer_state(
@@ -2073,16 +3031,54 @@ unsafe extern "system" fn umd_destroy_rasterizer_state(
 
 unsafe extern "system" fn umd_create_sampler(
     h_dev: D3D10DDI_HDEVICE,
-    _desc: PVOID,
+    desc: PVOID,
     h_samp: D3D10DDI_HSAMPLER,
     _h_rt_samp: D3D10DDI_HRTSAMPLER,
 ) {
-    if let Some(dev) = get_dev(h_dev) {
-        let handle = dev.alloc_handle();
-        dev.encoder
-            .create_sampler_state(handle, &VirglSamplerState::default());
-        write_handle_u32(h_samp.pDrvPrivate, handle);
+    let Some(dev) = get_dev(h_dev) else {
+        return;
+    };
+    let mut state = VirglSamplerState::default();
+    if !desc.is_null() {
+        let d = &*(desc as *const D3D10_DDI_SAMPLER_DESC);
+        let f = d.Filter;
+        // D3D10_DDI_FILTER bit encoding: bit 0=mip linear, bit 2=mag linear, bit 4=min linear,
+        // bit 6=anisotropic, bit 7=comparison.
+        let is_aniso = (f & 0x40) != 0;
+        let is_cmp = (f & 0x80) != 0;
+        state.min_img_filter = if is_aniso || (f & 0x10) != 0 {
+            PipeTexFilter::Linear
+        } else {
+            PipeTexFilter::Nearest
+        };
+        state.mag_img_filter = if is_aniso || (f & 0x04) != 0 {
+            PipeTexFilter::Linear
+        } else {
+            PipeTexFilter::Nearest
+        };
+        state.min_mip_filter = if is_aniso || (f & 0x01) != 0 {
+            PipeTexMipFilter::Linear
+        } else {
+            PipeTexMipFilter::Nearest
+        };
+        state.wrap_s = map_d3d_tex_wrap(d.AddressU);
+        state.wrap_t = map_d3d_tex_wrap(d.AddressV);
+        state.wrap_r = map_d3d_tex_wrap(d.AddressW);
+        state.lod_bias = d.MipLODBias;
+        state.max_anisotropy = if is_aniso {
+            d.MaxAnisotropy.min(16) as u8
+        } else {
+            0
+        };
+        state.compare_mode = is_cmp;
+        state.compare_func = map_d3d_compare_func(d.ComparisonFunc);
+        state.border_color = d.BorderColor;
+        state.min_lod = d.MinLOD;
+        state.max_lod = d.MaxLOD;
     }
+    let handle = dev.alloc_handle();
+    dev.encoder.create_sampler_state(handle, &state);
+    write_handle_u32(h_samp.pDrvPrivate, handle);
 }
 
 unsafe extern "system" fn umd_destroy_sampler(
@@ -2700,6 +3696,7 @@ unsafe extern "system" fn umd_set_scissor_rects(
 ) {
     if let Some(dev) = get_dev(h_dev) {
         if rects.is_null() || num_rects == 0 {
+            dev.active_scissors.clear();
             return;
         }
         let mut out = Vec::with_capacity(num_rects as usize);
@@ -2712,13 +3709,32 @@ unsafe extern "system" fn umd_set_scissor_rects(
                 maxy: r.bottom.max(0) as u16,
             });
         }
+        dev.active_scissors = out.clone();
         dev.encoder.set_scissor_state(0, &out);
+    }
+}
+
+unsafe fn clear_specific_rtv(dev: &mut UmdDevice, rtv_handle: u32, rgba: [f32; 4]) {
+    if rtv_handle != 0 {
+        if let Some(slot) = dev.active_rtv_handles.iter().position(|&h| h == rtv_handle) {
+            let mask = PipeClearFlags::COLOR0 << (slot as u32);
+            dev.encoder.clear(mask, rgba, 1.0, 0);
+            return;
+        }
+        // Temporarily bind the requested offscreen RTV, clear COLOR0, then restore previous framebuffer.
+        let prev_rtvs = dev.active_rtv_handles.clone();
+        let prev_dsv = dev.active_dsv_handle;
+        dev.encoder.set_framebuffer_state(0, &[rtv_handle]);
+        dev.encoder.clear(PipeClearFlags::COLOR0, rgba, 1.0, 0);
+        dev.encoder.set_framebuffer_state(prev_dsv, &prev_rtvs);
+    } else {
+        dev.clear_render_target(rgba);
     }
 }
 
 unsafe extern "system" fn umd_clear_rtv(
     h_dev: D3D10DDI_HDEVICE,
-    _h_rtv: D3D10DDI_HRENDERTARGETVIEW,
+    h_rtv: D3D10DDI_HRENDERTARGETVIEW,
     color: *const [f32; 4],
 ) {
     if let Some(dev) = get_dev(h_dev) {
@@ -2727,19 +3743,29 @@ unsafe extern "system" fn umd_clear_rtv(
         } else {
             *color
         };
-        dev.clear_render_target(rgba);
+        let rtv_handle = read_handle_u32(h_rtv.pDrvPrivate);
+        clear_specific_rtv(dev, rtv_handle, rgba);
     }
 }
 
 unsafe extern "system" fn umd_clear_dsv(
     h_dev: D3D10DDI_HDEVICE,
-    _h_dsv: D3D10DDI_HDEPTHSTENCILVIEW,
+    h_dsv: D3D10DDI_HDEPTHSTENCILVIEW,
     flags: UINT,
     depth: f32,
     stencil: u8,
 ) {
     if let Some(dev) = get_dev(h_dev) {
-        dev.clear_depth_stencil(flags, depth, stencil);
+        let dsv_handle = read_handle_u32(h_dsv.pDrvPrivate);
+        if dsv_handle != 0 && dsv_handle != dev.active_dsv_handle {
+            let prev_rtvs = dev.active_rtv_handles.clone();
+            let prev_dsv = dev.active_dsv_handle;
+            dev.encoder.set_framebuffer_state(dsv_handle, &[]);
+            dev.clear_depth_stencil(flags, depth, stencil);
+            dev.encoder.set_framebuffer_state(prev_dsv, &prev_rtvs);
+        } else {
+            dev.clear_depth_stencil(flags, depth, stencil);
+        }
     }
 }
 
@@ -2747,6 +3773,475 @@ unsafe extern "system" fn umd_flush(h_dev: D3D10DDI_HDEVICE) {
     if let Some(dev) = get_dev(h_dev) {
         let _ = dev.finish(2000);
     }
+}
+
+unsafe extern "system" fn umd_flush_11_1(h_dev: D3D10DDI_HDEVICE, _flush_flags: UINT) -> BOOL {
+    if let Some(dev) = get_dev(h_dev) {
+        let _ = dev.finish(2000);
+    }
+    1
+}
+
+unsafe extern "system" fn umd_flush_wddm2_0(
+    h_dev: D3D10DDI_HDEVICE,
+    _context_type: UINT,
+    _flush_flags: UINT,
+) -> BOOL {
+    if let Some(dev) = get_dev(h_dev) {
+        let _ = dev.finish(2000);
+    }
+    1
+}
+
+// ---------------------------------------------------------------------------
+// D3D11.1, WDDM 1.3 & WDDM 2.0 Extended Device DDIs
+// ---------------------------------------------------------------------------
+
+unsafe fn set_constant_buffers_stage_11_1(
+    h_dev: D3D10DDI_HDEVICE,
+    stage: PipeShaderType,
+    start_slot: UINT,
+    num_buffers: UINT,
+    buffers: *const D3D10DDI_HRESOURCE,
+    first_constants: *const UINT,
+    num_constants: *const UINT,
+) {
+    let Some(dev) = get_dev(h_dev) else {
+        return;
+    };
+    if buffers.is_null() {
+        return;
+    }
+    for i in 0..(num_buffers as usize) {
+        let h = *buffers.add(i);
+        let (res_id, total_len) = get_res(h).map_or((0, 0), |r| (r.host_res_id, r.width));
+        let byte_offset = if !first_constants.is_null() {
+            (*first_constants.add(i)).saturating_mul(16)
+        } else {
+            0
+        };
+        let byte_len = if !num_constants.is_null() {
+            let req = (*num_constants.add(i)).saturating_mul(16);
+            if req > 0 {
+                req.min(total_len.saturating_sub(byte_offset))
+            } else {
+                total_len.saturating_sub(byte_offset)
+            }
+        } else {
+            total_len.saturating_sub(byte_offset)
+        };
+        dev.encoder
+            .set_uniform_buffer(stage, start_slot + i as u32, byte_offset, byte_len, res_id);
+    }
+}
+
+unsafe extern "system" fn umd_vs_set_constant_buffers_11_1(
+    h_dev: D3D10DDI_HDEVICE,
+    start_slot: UINT,
+    num_buffers: UINT,
+    buffers: *const D3D10DDI_HRESOURCE,
+    first_constants: *const UINT,
+    num_constants: *const UINT,
+) {
+    set_constant_buffers_stage_11_1(
+        h_dev,
+        PipeShaderType::Vertex,
+        start_slot,
+        num_buffers,
+        buffers,
+        first_constants,
+        num_constants,
+    );
+}
+
+unsafe extern "system" fn umd_ps_set_constant_buffers_11_1(
+    h_dev: D3D10DDI_HDEVICE,
+    start_slot: UINT,
+    num_buffers: UINT,
+    buffers: *const D3D10DDI_HRESOURCE,
+    first_constants: *const UINT,
+    num_constants: *const UINT,
+) {
+    set_constant_buffers_stage_11_1(
+        h_dev,
+        PipeShaderType::Fragment,
+        start_slot,
+        num_buffers,
+        buffers,
+        first_constants,
+        num_constants,
+    );
+}
+
+unsafe extern "system" fn umd_gs_set_constant_buffers_11_1(
+    h_dev: D3D10DDI_HDEVICE,
+    start_slot: UINT,
+    num_buffers: UINT,
+    buffers: *const D3D10DDI_HRESOURCE,
+    first_constants: *const UINT,
+    num_constants: *const UINT,
+) {
+    set_constant_buffers_stage_11_1(
+        h_dev,
+        PipeShaderType::Geometry,
+        start_slot,
+        num_buffers,
+        buffers,
+        first_constants,
+        num_constants,
+    );
+}
+
+unsafe extern "system" fn umd_hs_set_constant_buffers_11_1(
+    h_dev: D3D10DDI_HDEVICE,
+    start_slot: UINT,
+    num_buffers: UINT,
+    buffers: *const D3D10DDI_HRESOURCE,
+    first_constants: *const UINT,
+    num_constants: *const UINT,
+) {
+    set_constant_buffers_stage_11_1(
+        h_dev,
+        PipeShaderType::TessCtrl,
+        start_slot,
+        num_buffers,
+        buffers,
+        first_constants,
+        num_constants,
+    );
+}
+
+unsafe extern "system" fn umd_ds_set_constant_buffers_11_1(
+    h_dev: D3D10DDI_HDEVICE,
+    start_slot: UINT,
+    num_buffers: UINT,
+    buffers: *const D3D10DDI_HRESOURCE,
+    first_constants: *const UINT,
+    num_constants: *const UINT,
+) {
+    set_constant_buffers_stage_11_1(
+        h_dev,
+        PipeShaderType::TessEval,
+        start_slot,
+        num_buffers,
+        buffers,
+        first_constants,
+        num_constants,
+    );
+}
+
+unsafe extern "system" fn umd_cs_set_constant_buffers_11_1(
+    h_dev: D3D10DDI_HDEVICE,
+    start_slot: UINT,
+    num_buffers: UINT,
+    buffers: *const D3D10DDI_HRESOURCE,
+    first_constants: *const UINT,
+    num_constants: *const UINT,
+) {
+    set_constant_buffers_stage_11_1(
+        h_dev,
+        PipeShaderType::Compute,
+        start_slot,
+        num_buffers,
+        buffers,
+        first_constants,
+        num_constants,
+    );
+}
+
+unsafe extern "system" fn umd_resource_copy_region_11_1(
+    h_dev: D3D10DDI_HDEVICE,
+    h_dst: D3D10DDI_HRESOURCE,
+    dst_subres: UINT,
+    dst_x: UINT,
+    dst_y: UINT,
+    dst_z: UINT,
+    h_src: D3D10DDI_HRESOURCE,
+    src_subres: UINT,
+    src_box: *const D3D10_DDI_BOX,
+    _copy_flags: UINT,
+) {
+    umd_resource_copy_region(
+        h_dev, h_dst, dst_subres, dst_x, dst_y, dst_z, h_src, src_subres, src_box,
+    );
+}
+
+unsafe extern "system" fn umd_resource_update_subresource_up_11_1(
+    h_dev: D3D10DDI_HDEVICE,
+    h_dst_res: D3D10DDI_HRESOURCE,
+    dst_subresource: UINT,
+    dst_box: *const D3D10_DDI_BOX,
+    src_data: PVOID,
+    src_row_pitch: UINT,
+    src_depth_pitch: UINT,
+    _copy_flags: UINT,
+) {
+    umd_resource_update_subresource_up(
+        h_dev,
+        h_dst_res,
+        dst_subresource,
+        dst_box,
+        src_data,
+        src_row_pitch,
+        src_depth_pitch,
+    );
+}
+
+unsafe extern "system" fn umd_discard(
+    _h_dev: D3D10DDI_HDEVICE,
+    _handle_type: UINT,
+    _h_resource_or_view: PVOID,
+    _rects: *const RECT,
+    _num_rects: UINT,
+) {
+}
+
+unsafe extern "system" fn umd_assign_debug_binary(
+    _h_dev: D3D10DDI_HDEVICE,
+    _h_shader: D3D10DDI_HSHADER,
+    _binary_size: UINT,
+    _p_binary: PVOID,
+) {
+}
+
+unsafe extern "system" fn umd_check_direct_flip_support(
+    _h_dev: D3D10DDI_HDEVICE,
+    h_res1: D3D10DDI_HRESOURCE,
+    h_res2: D3D10DDI_HRESOURCE,
+    _flags: UINT,
+    p_supported: *mut BOOL,
+) {
+    if p_supported.is_null() {
+        return;
+    }
+    let supported = match (get_res(h_res1), get_res(h_res2)) {
+        (Some(r1), Some(r2)) => {
+            let fmt_ok = |f: DxgiFormat| {
+                matches!(
+                    f,
+                    DxgiFormat::B8G8R8A8Unorm
+                        | DxgiFormat::B8G8R8X8Unorm
+                        | DxgiFormat::B8G8R8A8UnormSrgb
+                        | DxgiFormat::B8G8R8X8UnormSrgb
+                        | DxgiFormat::R8G8B8A8Unorm
+                        | DxgiFormat::R8G8B8A8UnormSrgb
+                        | DxgiFormat::R10G10B10A2Unorm
+                        | DxgiFormat::R16G16B16A16Float
+                )
+            };
+            r1.dimension == D3D10DDIRESOURCE_TEXTURE2D
+                && r2.dimension == D3D10DDIRESOURCE_TEXTURE2D
+                && fmt_ok(r1.dxgi_format)
+                && fmt_ok(r2.dxgi_format)
+        }
+        _ => false,
+    };
+    *p_supported = if supported { 1 } else { 0 };
+}
+
+unsafe extern "system" fn umd_clear_view(
+    h_dev: D3D10DDI_HDEVICE,
+    view_type: UINT,
+    h_view: PVOID,
+    color: *const [f32; 4],
+    rects: *const RECT,
+    num_rects: UINT,
+) {
+    let Some(dev) = get_dev(h_dev) else {
+        return;
+    };
+    let rgba = if color.is_null() {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        *color
+    };
+    let view_handle = read_handle_u32(h_view);
+
+    let do_clear = |dev: &mut UmdDevice| match view_type {
+        D3D10DDI_HT_RENDERTARGETVIEW => {
+            clear_specific_rtv(dev, view_handle, rgba);
+        }
+        D3D10DDI_HT_DEPTHSTENCILVIEW => {
+            let h_dsv = D3D10DDI_HDEPTHSTENCILVIEW {
+                pDrvPrivate: h_view,
+            };
+            umd_clear_dsv(h_dev, h_dsv, 1, rgba[0], 0);
+        }
+        _ => {}
+    };
+
+    if !rects.is_null() && num_rects > 0 {
+        let prev_scissors = dev.active_scissors.clone();
+        for i in 0..(num_rects as usize) {
+            let r = &*rects.add(i);
+            let sc = VirglScissor {
+                minx: r.left.max(0) as u16,
+                miny: r.top.max(0) as u16,
+                maxx: r.right.max(0) as u16,
+                maxy: r.bottom.max(0) as u16,
+            };
+            dev.encoder.set_scissor_state(0, &[sc]);
+            do_clear(dev);
+        }
+        if !prev_scissors.is_empty() {
+            dev.encoder.set_scissor_state(0, &prev_scissors);
+        }
+    } else {
+        do_clear(dev);
+    }
+}
+
+unsafe extern "system" fn umd_check_msaa_levels_wddm1_3(
+    _h_dev: D3D10DDI_HDEVICE,
+    _format: UINT,
+    sample_count: UINT,
+    _flags: UINT,
+    p_levels: *mut UINT,
+) {
+    if !p_levels.is_null() {
+        *p_levels = if sample_count <= 1 { 1 } else { 0 };
+    }
+}
+
+unsafe extern "system" fn umd_set_marker(_h_dev: D3D10DDI_HDEVICE) {}
+
+unsafe extern "system" fn umd_set_marker_mode(
+    h_dev: D3D10DDI_HDEVICE,
+    marker_type: UINT,
+    _flags: UINT,
+) {
+    if let Some(dev) = get_dev(h_dev) {
+        dev.marker_mode = marker_type;
+    }
+}
+
+unsafe extern "system" fn umd_create_render_target_view_wddm2_0(
+    h_dev: D3D10DDI_HDEVICE,
+    args: *const D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW,
+    h_rtv: D3D10DDI_HRENDERTARGETVIEW,
+    h_rt_rtv: D3D10DDI_HRTRENDERTARGETVIEW,
+) {
+    if args.is_null() {
+        return;
+    }
+    let a = &*args;
+    let compat = D3D10DDIARG_CREATERENDERTARGETVIEW {
+        hDrvResource: a.hDrvResource,
+        Format: a.Format,
+        ResourceDimension: a.ResourceDimension,
+        Tex2D: D3D10DDIARG_TEX2D_RENDERTARGETVIEW {
+            MipSlice: a.Tex2D.MipSlice,
+            FirstArraySlice: a.Tex2D.FirstArraySlice,
+            ArraySize: a.Tex2D.ArraySize,
+        },
+    };
+    umd_create_render_target_view(h_dev, &compat, h_rtv, h_rt_rtv);
+}
+
+unsafe extern "system" fn umd_create_shader_resource_view_wddm2_0(
+    h_dev: D3D10DDI_HDEVICE,
+    args: *const D3DWDDM2_0DDIARG_CREATESHADERRESOURCEVIEW,
+    h_srv: D3D10DDI_HSHADERRESOURCEVIEW,
+    h_rt_srv: D3D10DDI_HRTSHADERRESOURCEVIEW,
+) {
+    if args.is_null() {
+        return;
+    }
+    let a = &*args;
+    let compat = D3D11DDIARG_CREATESHADERRESOURCEVIEW {
+        hDrvResource: a.hDrvResource,
+        Format: a.Format,
+        ResourceDimension: a.ResourceDimension,
+        Data: [a.Data[0], a.Data[1], a.Data[2], a.Data[3]],
+    };
+    umd_create_shader_resource_view(h_dev, &compat, h_srv, h_rt_srv);
+}
+
+unsafe extern "system" fn umd_create_uav_wddm2_0(
+    h_dev: D3D10DDI_HDEVICE,
+    args: *const D3DWDDM2_0DDIARG_CREATEUNORDEREDACCESSVIEW,
+    h_uav: D3D10DDI_HSHADERRESOURCEVIEW,
+    h_rt_uav: D3D10DDI_HRTSHADERRESOURCEVIEW,
+) {
+    umd_create_uav(h_dev, args as PVOID, h_uav, h_rt_uav);
+}
+
+unsafe extern "system" fn umd_create_query_wddm2_0(
+    h_dev: D3D10DDI_HDEVICE,
+    args: *const D3DWDDM2_0DDIARG_CREATEQUERY,
+    h_query: D3D10DDI_HQUERY,
+    h_rt_query: D3D10DDI_HRTQUERY,
+) {
+    umd_create_query(h_dev, args as PVOID, h_query, h_rt_query);
+}
+
+unsafe extern "system" fn umd_set_hardware_protection(
+    _h_dev: D3D10DDI_HDEVICE,
+    h_res: D3D10DDI_HRESOURCE,
+    protected: BOOL,
+) {
+    if let Some(res) = get_res(h_res) {
+        res.hw_protected = protected != 0;
+    }
+}
+
+unsafe extern "system" fn umd_set_hardware_protection_state(
+    h_dev: D3D10DDI_HDEVICE,
+    hw_protection_enable: BOOL,
+) {
+    if let Some(dev) = get_dev(h_dev) {
+        dev.hw_protection_enabled = hw_protection_enable != 0;
+    }
+}
+
+unsafe extern "system" fn umd_get_resource_layout(
+    _h_dev: D3D10DDI_HDEVICE,
+    h_res: D3D10DDI_HRESOURCE,
+    subresource_count: UINT,
+    p_km_alloc: *mut D3DKMT_HANDLE,
+    p_layout: *mut UINT,
+    p_mip_swizzle_transition: *mut UINT,
+    p_subresource_layouts: *mut D3DWDDM2_0DDI_SUBRESOURCE_LAYOUT,
+) {
+    let Some(res) = get_res(h_res) else {
+        return;
+    };
+    if !p_km_alloc.is_null() {
+        *p_km_alloc = res.km_alloc_handle;
+    }
+    if !p_layout.is_null() {
+        *p_layout = 0; // D3DWDDM2_0DDI_TL_ROW_MAJOR
+    }
+    if !p_mip_swizzle_transition.is_null() {
+        *p_mip_swizzle_transition = 0;
+    }
+    if !p_subresource_layouts.is_null() {
+        for i in 0..(subresource_count as usize) {
+            *p_subresource_layouts.add(i) = D3DWDDM2_0DDI_SUBRESOURCE_LAYOUT {
+                BaseOffset: (i as u64) * (res.depth_pitch as u64),
+                RowByteOffset: 0,
+                ColumnOffset: 0,
+                DepthOffset: 0,
+                RowPitch: res.row_pitch as u64,
+                DepthPitch: res.depth_pitch as u64,
+            };
+        }
+    }
+}
+
+unsafe extern "system" fn umd_retrieve_shader_comment(
+    _h_dev: D3D10DDI_HDEVICE,
+    _h_shader: D3D10DDI_HSHADER,
+    p_buffer: *mut u16,
+    p_char_count: *mut SIZE_T,
+) -> HRESULT {
+    if !p_char_count.is_null() {
+        *p_char_count = 1;
+    }
+    if !p_buffer.is_null() {
+        *p_buffer = 0;
+    }
+    S_OK
 }
 
 unsafe extern "system" fn umd_dispatch(
@@ -2783,7 +4278,7 @@ unsafe extern "system" fn umd_noop_zero() -> usize {
 }
 
 unsafe extern "system" fn umd_check_format_support(
-    _h_dev: D3D10DDI_HDEVICE,
+    h_dev: D3D10DDI_HDEVICE,
     format: UINT,
     p_caps: *mut UINT,
 ) {
@@ -2796,6 +4291,9 @@ unsafe extern "system" fn umd_check_format_support(
         *p_caps = 0;
         return;
     }
+    let is_11_1 = get_dev(h_dev)
+        .map(|d| d.interface_version >= D3D11_1_DDI_INTERFACE_VERSION)
+        .unwrap_or(false);
     let mut caps = 0u32;
     match dxgi_fmt {
         DxgiFormat::B8G8R8A8Unorm
@@ -2804,13 +4302,23 @@ unsafe extern "system" fn umd_check_format_support(
         | DxgiFormat::B8G8R8X8UnormSrgb
         | DxgiFormat::R8G8B8A8Unorm
         | DxgiFormat::R8G8B8A8UnormSrgb
-        | DxgiFormat::R16G16B16A16Float
-        | DxgiFormat::R32G32B32A32Float
+        | DxgiFormat::R10G10B10A2Unorm
+        | DxgiFormat::R16G16B16A16Float => {
+            caps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE
+                | D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET
+                | D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
+            if is_11_1 {
+                caps |= D3D11_1DDI_FORMAT_SUPPORT_DISPLAY
+                    | D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER
+                    | D3D11_1DDI_FORMAT_SUPPORT_BUFFER
+                    | 0x0000_2000; // D3D11_1DDI_FORMAT_SUPPORT_OUTPUT_MERGER_LOGIC_OP
+            }
+        }
+        DxgiFormat::R32G32B32A32Float
         | DxgiFormat::R32G32Float
         | DxgiFormat::R32Float
         | DxgiFormat::R16G16Float
         | DxgiFormat::R16Float
-        | DxgiFormat::R10G10B10A2Unorm
         | DxgiFormat::R11G11B10Float
         | DxgiFormat::R8G8Unorm
         | DxgiFormat::R8Unorm
@@ -2820,6 +4328,11 @@ unsafe extern "system" fn umd_check_format_support(
             caps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE
                 | D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET
                 | D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
+            if is_11_1 {
+                caps |= D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER
+                    | D3D11_1DDI_FORMAT_SUPPORT_BUFFER
+                    | 0x0000_2000;
+            }
         }
         DxgiFormat::R32G32B32A32Uint
         | DxgiFormat::R32G32B32A32Sint
@@ -2834,14 +4347,24 @@ unsafe extern "system" fn umd_check_format_support(
         | DxgiFormat::R16Uint
         | DxgiFormat::R8Uint => {
             caps = D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET;
+            if is_11_1 {
+                caps |= D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER
+                    | D3D11_1DDI_FORMAT_SUPPORT_BUFFER
+                    | 0x0000_2000;
+            }
         }
         DxgiFormat::Bc1Unorm
         | DxgiFormat::Bc2Unorm
         | DxgiFormat::Bc3Unorm
         | DxgiFormat::Bc7Unorm
-        | DxgiFormat::Bc7UnormSrgb
-        | DxgiFormat::R32G32B32Float => {
+        | DxgiFormat::Bc7UnormSrgb => {
             caps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
+        }
+        DxgiFormat::R32G32B32Float => {
+            caps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
+            if is_11_1 {
+                caps |= D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER | D3D11_1DDI_FORMAT_SUPPORT_BUFFER;
+            }
         }
         DxgiFormat::D32Float
         | DxgiFormat::D24UnormS8Uint

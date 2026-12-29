@@ -176,12 +176,12 @@ pub fn run_live_d3d11_test() -> ExitCode {
             return ExitCode::FAILURE;
         }
 
-        let levels = [0xB000u32, 0xA100u32, 0xA000u32]; // 11_0, 10_1, 10_0
+        let levels = [0xB100u32, 0xB000u32, 0xA100u32, 0xA000u32]; // 11_1, 11_0, 10_1, 10_0
         let mut device: *mut c_void = core::ptr::null_mut();
         let mut context: *mut c_void = core::ptr::null_mut();
         let mut chosen_level = 0u32;
 
-        println!("\nCalling Windows D3D11CreateDevice on live VirtIO-GPU 3D adapter...");
+        println!("\nCalling Windows D3D11CreateDevice (requesting Feature Level 11.1 / WDDM 2.0) on live VirtIO-GPU 3D adapter...");
         let hr = create_device(
             target_adapter,
             0, // D3D_DRIVER_TYPE_UNKNOWN

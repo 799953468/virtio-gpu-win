@@ -1380,7 +1380,8 @@ unsafe extern "system" fn ddi_create_allocation(
         info.SupportedWriteSegmentSet = 0x1;
         info.EvictionSegmentSet = 0x1;
         info.PreferredSegment = 1;
-        info.Flags = 0x1; // CpuVisible
+        // CpuVisible (0x1) | Cached (0x4): matches Segment 1 (Aperture | CacheCoherent) for Lock2Cb.
+        info.Flags = 0x1 | 0x4;
 
         let alloc = Box::new(ViogpuAllocationHandle {
             host_res_id,
@@ -1432,7 +1433,10 @@ unsafe extern "system" fn ddi_describe_allocation(
     let alloc = &*((*args).hAllocation as *const ViogpuAllocationHandle);
     (*args).Width = alloc.width;
     (*args).Height = alloc.height;
-    (*args).Format = 21; // D3DDDIFMT_A8R8G8B8
+    (*args).Format = match alloc.pipe_format {
+        67 => 32, // PIPE_FORMAT_R8G8B8A8_UNORM -> D3DDDIFMT_A8B8G8R8
+        _ => D3DDDIFMT_A8R8G8B8,
+    };
     (*args).RefreshRate = [60, 1];
     STATUS_SUCCESS
 }
@@ -1447,6 +1451,49 @@ unsafe extern "system" fn ddi_get_standard_allocation_driver_data(
     let std_alloc = &mut *(args as *mut DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA);
     std_alloc.ResourcePrivateDriverDataSize = 0;
 
+    let mut width = 1u32;
+    let mut height = 1u32;
+    let mut is_primary = false;
+
+    if !std_alloc.pCreateStandardAllocationData.is_null() {
+        match std_alloc.StandardAllocationType {
+            D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE => {
+                let info = &*(std_alloc.pCreateStandardAllocationData
+                    as *const D3DKMDT_SHAREDPRIMARYSURFACEDATA);
+                width = info.Width.max(1);
+                height = info.Height.max(1);
+                is_primary = true;
+            }
+            D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE => {
+                let info = &mut *(std_alloc.pCreateStandardAllocationData
+                    as *mut D3DKMDT_SHADOWSURFACEDATA);
+                width = info.Width.max(1);
+                height = info.Height.max(1);
+                info.Pitch = width.saturating_mul(4);
+            }
+            D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE => {
+                let info = &mut *(std_alloc.pCreateStandardAllocationData
+                    as *mut D3DKMDT_STAGINGSURFACEDATA);
+                width = info.Width.max(1);
+                height = info.Height.max(1);
+                info.Pitch = width.saturating_mul(4);
+            }
+            D3DKMDT_STANDARDALLOCATION_GDISURFACE => {
+                let info = &mut *(std_alloc.pCreateStandardAllocationData
+                    as *mut D3DKMDT_GDISURFACEDATA);
+                width = info.Width.max(1);
+                height = info.Height.max(1);
+                info.Pitch = width.saturating_mul(4);
+            }
+            _ => {
+                let info = &*(std_alloc.pCreateStandardAllocationData
+                    as *const D3DKMDT_SHAREDPRIMARYSURFACEDATA);
+                width = info.Width.max(1);
+                height = info.Height.max(1);
+            }
+        }
+    }
+
     let required = size_of::<ViogpuAllocationPrivateData>() as u32;
     if std_alloc.pAllocationPrivateDriverData.is_null() {
         std_alloc.AllocationPrivateDriverDataSize = required;
@@ -1458,14 +1505,11 @@ unsafe extern "system" fn ddi_get_standard_allocation_driver_data(
     }
 
     let mut priv_data = ViogpuAllocationPrivateData::default();
-    if !std_alloc.pCreateSharedPrimarySurfaceData.is_null() {
-        let info = &*std_alloc.pCreateSharedPrimarySurfaceData;
-        priv_data.width = info.Width.max(1);
-        priv_data.height = info.Height.max(1);
-        priv_data.pitch = priv_data.width.saturating_mul(4);
-        priv_data.byte_size = (priv_data.pitch as u64).saturating_mul(priv_data.height as u64);
-        priv_data.is_primary = u32::from(std_alloc.StandardAllocationType == 1);
-    }
+    priv_data.width = width;
+    priv_data.height = height;
+    priv_data.pitch = width.saturating_mul(4);
+    priv_data.byte_size = (priv_data.pitch as u64).saturating_mul(height as u64);
+    priv_data.is_primary = u32::from(is_primary);
 
     core::ptr::write_unaligned(
         std_alloc.pAllocationPrivateDriverData as *mut ViogpuAllocationPrivateData,
@@ -1515,9 +1559,31 @@ unsafe extern "system" fn ddi_build_paging_buffer(
     if args.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    // Paging buffer commands (MapAperture / UnmapAperture / Transfer / Fill) succeed with
-    // zero extra DMA bytes needed since VirtIO-GPU manages backing pages directly.
-    STATUS_SUCCESS
+    let bp = &*args;
+    // WDDM 2.0 paging operations (`UPDATE_PAGE_TABLE`, `FLUSH_TLB`, `MAP_APERTURE_SEGMENT`,
+    // `UNMAP_APERTURE_SEGMENT`, `TRANSFER`, `VIRTUAL_TRANSFER`, `FILL`, `VIRTUAL_FILL`,
+    // `NOTIFY_RESIDENCY`, `SIGNAL_MONITORED_FENCE`) succeed with zero extra DMA bytes because
+    // VirtIO-GPU manages host resource backing pages directly and page tables use CPU_VIRTUAL mode.
+    match bp.Operation {
+        paging_op::TRANSFER
+        | paging_op::FILL
+        | paging_op::DISCARD_CONTENT
+        | paging_op::READ_PHYSICAL
+        | paging_op::WRITE_PHYSICAL
+        | paging_op::MAP_APERTURE_SEGMENT
+        | paging_op::UNMAP_APERTURE_SEGMENT
+        | paging_op::SPECIAL_LOCK_TRANSFER
+        | paging_op::VIRTUAL_TRANSFER
+        | paging_op::VIRTUAL_FILL
+        | paging_op::INIT_CONTEXT_RESOURCE
+        | paging_op::UPDATE_PAGE_TABLE
+        | paging_op::FLUSH_TLB
+        | paging_op::UPDATE_CONTEXT_ALLOCATION
+        | paging_op::COPY_PAGE_TABLE_ENTRIES
+        | paging_op::NOTIFY_RESIDENCY
+        | paging_op::SIGNAL_MONITORED_FENCE => STATUS_SUCCESS,
+        _ => STATUS_SUCCESS,
+    }
 }
 
 unsafe extern "system" fn ddi_render(

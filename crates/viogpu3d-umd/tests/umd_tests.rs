@@ -9,7 +9,8 @@ use virtio_gpu_proto::format::PipeShaderType;
 use wddm_sys::nt::{DXGI_ERROR_UNSUPPORTED, E_NOTIMPL, S_OK};
 use wddm_sys::umd::{
     D3D10DDIARG_OPENADAPTER, D3D10DDI_HADAPTER, D3D10DDI_HRTADAPTER, D3D10_2DDI_ADAPTERFUNCS,
-    D3D11_0_DDI_INTERFACE_VERSION, D3D11_0_DDI_SUPPORTED, D3DDDI_ADAPTERCALLBACKS,
+    D3D11_0_DDI_INTERFACE_VERSION, D3D11_0_DDI_SUPPORTED, D3D11_1_DDI_SUPPORTED,
+    D3DDDI_ADAPTERCALLBACKS, D3DWDDM1_3_DDI_SUPPORTED, D3DWDDM2_0_DDI_SUPPORTED,
 };
 
 #[test]
@@ -57,14 +58,23 @@ fn test_open_adapter_10_2_and_supported_versions() {
         unsafe { get_versions(open_args.hAdapter, &mut count, core::ptr::null_mut()) },
         S_OK
     );
-    assert_eq!(count, 1);
+    assert_eq!(count, 4);
 
-    let mut ver = 0u64;
+    let mut vers = [0u64; 4];
     assert_eq!(
-        unsafe { get_versions(open_args.hAdapter, &mut count, &mut ver) },
+        unsafe { get_versions(open_args.hAdapter, &mut count, vers.as_mut_ptr()) },
         S_OK
     );
-    assert_eq!(ver, D3D11_0_DDI_SUPPORTED);
+    assert_eq!(count, 4);
+    assert_eq!(
+        vers,
+        [
+            D3DWDDM2_0_DDI_SUPPORTED,
+            D3DWDDM1_3_DDI_SUPPORTED,
+            D3D11_1_DDI_SUPPORTED,
+            D3D11_0_DDI_SUPPORTED,
+        ]
+    );
 
     let close = adapter_funcs.pfnCloseAdapter.expect("pfnCloseAdapter");
     assert_eq!(unsafe { close(open_args.hAdapter) }, S_OK);
@@ -209,6 +219,10 @@ fn test_full_d3d11_umd_ddi_device_resource_map_view_shader_and_dxgi_callbacks() 
         D3D11DDI_3DPIPELINELEVEL_10_0_BIT
             | D3D11DDI_3DPIPELINELEVEL_10_1_BIT
             | D3D11DDI_3DPIPELINELEVEL_11_0_BIT
+            | D3D11_1DDI_3DPIPELINELEVEL_11_1_BIT
+            | D3D11_1DDI_3DPIPELINELEVEL_9_1_BIT
+            | D3D11_1DDI_3DPIPELINELEVEL_9_2_BIT
+            | D3D11_1DDI_3DPIPELINELEVEL_9_3_BIT
     );
 
     // 2. Create D3D11 device & verify both D3D11DDI_DEVICEFUNCS and DXGI1_1_DDI_BASE_FUNCTIONS are populated
@@ -409,6 +423,600 @@ fn test_full_d3d11_umd_ddi_device_resource_map_view_shader_and_dxgi_callbacks() 
         unsafe { (adapter_funcs.pfnCloseAdapter.unwrap())(open_args.hAdapter) },
         S_OK
     );
+}
+
+#[test]
+fn test_wddm2_0_d3d11_1_dxgi1_4_directflip_paging_and_gpuva_lifecycle() {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use wddm_sys::nt::{BOOL, HANDLE, HRESULT, PVOID, RECT, SIZE_T, UINT};
+    use wddm_sys::umd::*;
+
+    static PQ_CREATED: AtomicU32 = AtomicU32::new(0);
+    static PQ_DESTROYED: AtomicU32 = AtomicU32::new(0);
+    static VCTX_CREATED: AtomicU32 = AtomicU32::new(0);
+    static VCTX_DESTROYED: AtomicU32 = AtomicU32::new(0);
+    static ALLOC_CALLS: AtomicU32 = AtomicU32::new(0);
+    static MAP_VA_CALLS: AtomicU32 = AtomicU32::new(0);
+    static FREE_VA_CALLS: AtomicU32 = AtomicU32::new(0);
+    static MAKE_RES_CALLS: AtomicU32 = AtomicU32::new(0);
+    static EVICT_CALLS: AtomicU32 = AtomicU32::new(0);
+    static DEALLOC2_CALLS: AtomicU32 = AtomicU32::new(0);
+    static OFFER_CALLS: AtomicU32 = AtomicU32::new(0);
+    static RECLAIM2_CALLS: AtomicU32 = AtomicU32::new(0);
+    static PRESENT1_CB_CALLS: AtomicU32 = AtomicU32::new(0);
+    static LAST_MAPPED_VA: AtomicU64 = AtomicU64::new(0);
+
+    unsafe extern "system" fn mock_create_pq(
+        _h_dev: HANDLE,
+        args: *mut D3DDDICB_CREATEPAGINGQUEUE,
+    ) -> HRESULT {
+        (*args).hPagingQueue = 0x7777_0001;
+        (*args).hSyncObject = 0x7777_0002;
+        PQ_CREATED.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_destroy_pq(
+        _h_dev: HANDLE,
+        args: *const D3DDDI_DESTROYPAGINGQUEUE,
+    ) -> HRESULT {
+        assert_eq!((*args).hPagingQueue, 0x7777_0001);
+        PQ_DESTROYED.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_create_ctx_v(
+        _h_dev: HANDLE,
+        args: *mut D3DDDICB_CREATECONTEXTVIRTUAL,
+    ) -> HRESULT {
+        assert_eq!((*args).NodeOrdinal, 0);
+        (*args).hContext = 0x2020_8888usize as HANDLE;
+        VCTX_CREATED.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_destroy_ctx(
+        _h_dev: HANDLE,
+        args: *const D3DDDICB_DESTROYCONTEXT,
+    ) -> HRESULT {
+        assert_eq!((*args).hContext as usize, 0x2020_8888usize);
+        VCTX_DESTROYED.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_allocate(
+        _h_dev: HANDLE,
+        args: *mut D3DDDICB_ALLOCATE,
+    ) -> HRESULT {
+        let n = ALLOC_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+        let info = &mut *(*args).pAllocationInfo;
+        info.hAllocation = 0xA000_0000 | n;
+        (*args).hKMResource = 0xB000_0000 | n;
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_map_va(
+        _h_dev: HANDLE,
+        args: *mut D3DDDI_MAPGPUVIRTUALADDRESS,
+    ) -> HRESULT {
+        assert_eq!((*args).hPagingQueue, 0x7777_0001);
+        let n = MAP_VA_CALLS.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+        let va = 0x0000_0001_0000_0000u64 + n * 0x0010_0000u64;
+        (*args).VirtualAddress = va;
+        LAST_MAPPED_VA.store(va, Ordering::SeqCst);
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_free_va(
+        _h_dev: HANDLE,
+        args: *const D3DDDICB_FREEGPUVIRTUALADDRESS,
+    ) -> HRESULT {
+        assert!((*args).BaseAddress >= 0x0000_0001_0000_0000u64);
+        assert!((*args).Size >= 4096);
+        FREE_VA_CALLS.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_make_resident(
+        _h_dev: HANDLE,
+        args: *mut D3DDDI_MAKERESIDENT,
+    ) -> HRESULT {
+        assert_eq!((*args).hPagingQueue, 0x7777_0001);
+        assert_eq!((*args).NumAllocations, 1);
+        MAKE_RES_CALLS.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_evict(
+        _h_dev: HANDLE,
+        args: *mut D3DDDICB_EVICT,
+    ) -> HRESULT {
+        assert_eq!((*args).NumAllocations, 1);
+        EVICT_CALLS.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_dealloc2(
+        _h_dev: HANDLE,
+        _args: *const D3DDDICB_DEALLOCATE2,
+    ) -> HRESULT {
+        DEALLOC2_CALLS.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_offer(
+        _h_dev: HANDLE,
+        args: *const D3DDDICB_OFFERALLOCATIONS,
+    ) -> HRESULT {
+        assert!((*args).NumAllocations >= 1);
+        OFFER_CALLS.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_reclaim2(
+        _h_dev: HANDLE,
+        args: *mut D3DDDICB_RECLAIMALLOCATIONS2,
+    ) -> HRESULT {
+        assert_eq!((*args).PagingQueue, 0x7777_0001);
+        RECLAIM2_CALLS.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_present_cb(
+        _h_dev: HANDLE,
+        args: *mut DXGIDDICB_PRESENT,
+    ) -> HRESULT {
+        assert_eq!((*args).hContext as usize, 0x2020_8888usize);
+        assert_ne!((*args).hSrcAllocation, 0);
+        PRESENT1_CB_CALLS.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    // 1. OpenAdapter10_2 & verify all WDDM 2.0 / D3D11.1+ GetCaps queries
+    let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
+    let mut open_args = D3D10DDIARG_OPENADAPTER {
+        hRTAdapter: D3D10DDI_HRTADAPTER::default(),
+        hAdapter: D3D10DDI_HADAPTER::default(),
+        Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
+        Version: D3DWDDM2_0_DDI_BUILD_VERSION << 16,
+        pAdapterCallbacks: core::ptr::null(),
+        pAdapterFuncs_2: &mut adapter_funcs,
+    };
+    assert_eq!(unsafe { OpenAdapter10_2(&mut open_args) }, S_OK);
+    let get_caps = adapter_funcs.pfnGetCaps.unwrap();
+
+    let mut opt11_1 = D3D11_1DDI_D3D11_OPTIONS_DATA::default();
+    let q_opt = D3D10_2DDIARG_GETCAPS {
+        Type: D3D11_1DDICAPS_D3D11_OPTIONS,
+        pInfo: core::ptr::null_mut(),
+        pData: (&mut opt11_1 as *mut D3D11_1DDI_D3D11_OPTIONS_DATA) as PVOID,
+        DataSize: core::mem::size_of::<D3D11_1DDI_D3D11_OPTIONS_DATA>() as UINT,
+    };
+    assert_eq!(unsafe { get_caps(open_args.hAdapter, &q_opt) }, S_OK);
+    assert_eq!(opt11_1.OutputMergerLogicOp, 1);
+
+    let mut mem_arch = D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS::default();
+    let q_mem = D3D10_2DDIARG_GETCAPS {
+        Type: D3DWDDM2_0DDICAPS_MEMORY_ARCHITECTURE,
+        pInfo: core::ptr::null_mut(),
+        pData: (&mut mem_arch as *mut D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS) as PVOID,
+        DataSize: core::mem::size_of::<D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS>() as UINT,
+    };
+    assert_eq!(unsafe { get_caps(open_args.hAdapter, &q_mem) }, S_OK);
+    assert_eq!(mem_arch.UMA, 0);
+    assert_eq!(mem_arch.CacheCoherent, 1);
+
+    let mut gpuva = D3DWDDM2_0DDI_GPUVA_CAPS_DATA::default();
+    let q_va = D3D10_2DDIARG_GETCAPS {
+        Type: D3DWDDM2_0DDICAPS_GPUVA_CAPS,
+        pInfo: core::ptr::null_mut(),
+        pData: (&mut gpuva as *mut D3DWDDM2_0DDI_GPUVA_CAPS_DATA) as PVOID,
+        DataSize: core::mem::size_of::<D3DWDDM2_0DDI_GPUVA_CAPS_DATA>() as UINT,
+    };
+    assert_eq!(unsafe { get_caps(open_args.hAdapter, &q_va) }, S_OK);
+    assert_eq!(gpuva.MaxGPUVirtualAddressBitsPerResource, 39);
+
+    // 2. Create WDDM 2.0 Device with D3DWDDM2_0DDI_DEVICEFUNCS & DXGI1_4_DDI_BASE_FUNCTIONS
+    let mut kt_cbs: D3DDDI_DEVICECALLBACKS = unsafe { core::mem::zeroed() };
+    kt_cbs.pfnAllocateCb = Some(mock_allocate);
+    kt_cbs.pfnDestroyContextCb = Some(mock_destroy_ctx);
+    kt_cbs.pfnOfferAllocationsCb = Some(mock_offer);
+    kt_cbs.pfnMakeResidentCb = Some(mock_make_resident);
+    kt_cbs.pfnEvictCb = Some(mock_evict);
+    kt_cbs.pfnCreatePagingQueueCb = Some(mock_create_pq);
+    kt_cbs.pfnDestroyPagingQueueCb = Some(mock_destroy_pq);
+    kt_cbs.pfnMapGpuVirtualAddressCb = Some(mock_map_va);
+    kt_cbs.pfnFreeGpuVirtualAddressCb = Some(mock_free_va);
+    kt_cbs.pfnCreateContextVirtualCb = Some(mock_create_ctx_v);
+    kt_cbs.pfnDeallocate2Cb = Some(mock_dealloc2);
+    kt_cbs.pfnReclaimAllocations2Cb = Some(mock_reclaim2);
+
+    let mut dxgi_cbs: DXGI_DDI_BASE_CALLBACKS = unsafe { core::mem::zeroed() };
+    dxgi_cbs.pfnPresentCb = Some(mock_present_cb);
+
+    let dev_size = unsafe {
+        (adapter_funcs.pfnCalcPrivateDeviceSize.unwrap())(
+            open_args.hAdapter,
+            &D3D10DDIARG_CALCPRIVATEDEVICESIZE {
+                Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
+                Version: D3DWDDM2_0_DDI_BUILD_VERSION << 16,
+                Flags: 0,
+            },
+        )
+    };
+    let mut dev_storage = vec![0u8; dev_size];
+    let mut dev_funcs = D3DWDDM2_0DDI_DEVICEFUNCS::default();
+    let mut dxgi14: DXGI1_4_DDI_BASE_FUNCTIONS = unsafe { core::mem::zeroed() };
+    let mut create_dev_args = D3D10DDIARG_CREATEDEVICE {
+        hRTDevice: D3D10DDI_HRTDEVICE {
+            handle: 0x3333_4444usize as HANDLE,
+        },
+        Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
+        Version: D3DWDDM2_0_DDI_BUILD_VERSION << 16,
+        pKTCallbacks: &kt_cbs,
+        p11DeviceFuncs: (&mut dev_funcs as *mut D3DWDDM2_0DDI_DEVICEFUNCS)
+            as *mut D3D11DDI_DEVICEFUNCS,
+        hDrvDevice: D3D10DDI_HDEVICE {
+            pDrvPrivate: dev_storage.as_mut_ptr() as PVOID,
+        },
+        DXGIBaseDDI: DXGI_DDI_BASE_ARGS {
+            pDXGIBaseCallbacks: &dxgi_cbs,
+            pDXGIDDIBaseFunctions: (&mut dxgi14 as *mut DXGI1_4_DDI_BASE_FUNCTIONS)
+                as *mut DXGI1_1_DDI_BASE_FUNCTIONS,
+        },
+        hRTCoreLayer: D3D10DDI_HRTCORELAYER::default(),
+        p11UMCallbacks: core::ptr::null(),
+        Flags: 0,
+        ppfnRetrieveSubObject: core::ptr::null_mut(),
+    };
+
+    assert_eq!(
+        unsafe { (adapter_funcs.pfnCreateDevice.unwrap())(open_args.hAdapter, &mut create_dev_args) },
+        S_OK
+    );
+    assert_eq!(PQ_CREATED.load(Ordering::SeqCst), 1);
+    assert_eq!(VCTX_CREATED.load(Ordering::SeqCst), 1);
+    assert!(dxgi14.base1_3.pfnPresent1.is_some());
+    assert!(dxgi14.base1_3.pfnBlt1.is_some());
+    assert!(dxgi14.pfnTrimResidencySet.is_some());
+    assert!(!dev_funcs.base.base.pfnCheckDirectFlipSupport.is_null());
+    assert!(!dev_funcs.base.base.pfnClearView.is_null());
+    assert!(!dev_funcs.pfnGetResourceLayout.is_null());
+    assert!(!dev_funcs.pfnSetHardwareProtectionState.is_null());
+
+    let h_dev = create_dev_args.hDrvDevice;
+    let f_base = &dev_funcs.base.base.base;
+
+    // 3. CheckFormatSupport (11.1 DISPLAY flag) & WDDM 1.3 5-arg CheckMultisampleQualityLevels
+    let check_fmt: unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, *mut UINT) =
+        unsafe { core::mem::transmute(f_base.pfnCheckFormatSupport) };
+    let mut bgra_caps = 0u32;
+    unsafe { check_fmt(h_dev, 87, &mut bgra_caps) };
+    assert_ne!(bgra_caps & D3D11_1DDI_FORMAT_SUPPORT_DISPLAY, 0);
+
+    let check_msaa: unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT, UINT, *mut UINT) =
+        unsafe { core::mem::transmute(f_base.pfnCheckMultisampleQualityLevels) };
+    let mut msaa_levels = 99u32;
+    unsafe { check_msaa(h_dev, 87, 1, 0, &mut msaa_levels) };
+    assert_eq!(msaa_levels, 1);
+
+    // 4. Create two presentable BGRA8 textures -> AllocateCb + MapGpuVA + MakeResident
+    let calc_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, PVOID) -> SIZE_T =
+        unsafe { core::mem::transmute(f_base.pfnCalcPrivateResourceSize) };
+    let create_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D11DDIARG_CREATERESOURCE,
+        D3D10DDI_HRESOURCE,
+        D3D10DDI_HRTRESOURCE,
+    ) = unsafe { core::mem::transmute(f_base.pfnCreateResource) };
+    let destroy_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE) =
+        unsafe { core::mem::transmute(f_base.pfnDestroyResource) };
+
+    let res_sz = unsafe { calc_res(h_dev, core::ptr::null_mut()) };
+    let mut s1 = vec![0u8; res_sz];
+    let mut s2 = vec![0u8; res_sz];
+    let h_r1 = D3D10DDI_HRESOURCE {
+        pDrvPrivate: s1.as_mut_ptr() as PVOID,
+    };
+    let h_r2 = D3D10DDI_HRESOURCE {
+        pDrvPrivate: s2.as_mut_ptr() as PVOID,
+    };
+    let mip0 = D3D10DDI_MIPINFO {
+        TexelWidth: 128,
+        TexelHeight: 128,
+        TexelDepth: 1,
+        PhysicalWidth: 128,
+        PhysicalHeight: 128,
+        PhysicalDepth: 1,
+    };
+    let cr = D3D11DDIARG_CREATERESOURCE {
+        pMipInfoList: &mip0,
+        pInitialDataUP: core::ptr::null(),
+        ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+        Usage: 0,
+        BindFlags: D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT,
+        MapFlags: 0,
+        MiscFlags: D3D10_DDI_RESOURCE_MISC_SHARED,
+        Format: 87,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        MipLevels: 1,
+        ArraySize: 1,
+        pPrimaryDesc: core::ptr::null_mut(),
+        ByteStride: 0,
+        DecoderBufferType: 0,
+        TextureLayout: 0,
+    };
+    unsafe {
+        create_res(
+            h_dev,
+            &cr,
+            h_r1,
+            D3D10DDI_HRTRESOURCE {
+                handle: 0xC001usize as HANDLE,
+            },
+        );
+        create_res(
+            h_dev,
+            &cr,
+            h_r2,
+            D3D10DDI_HRTRESOURCE {
+                handle: 0xC002usize as HANDLE,
+            },
+        );
+    }
+    assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(MAP_VA_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(MAKE_RES_CALLS.load(Ordering::SeqCst), 2);
+    assert!(LAST_MAPPED_VA.load(Ordering::SeqCst) >= 0x0000_0001_0020_0000u64);
+
+    // 5. CheckDirectFlipSupport + ClearView + GetResourceLayout + WDDM 2.0 Flush
+    let check_df: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        D3D10DDI_HRESOURCE,
+        D3D10DDI_HRESOURCE,
+        UINT,
+        *mut BOOL,
+    ) = unsafe { core::mem::transmute(dev_funcs.base.base.pfnCheckDirectFlipSupport) };
+    let mut df_ok: BOOL = 0;
+    unsafe { check_df(h_dev, h_r1, h_r2, 0, &mut df_ok) };
+    assert_eq!(df_ok, 1);
+
+    let clear_view: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        UINT,
+        PVOID,
+        *const [f32; 4],
+        *const RECT,
+        UINT,
+    ) = unsafe { core::mem::transmute(dev_funcs.base.base.pfnClearView) };
+    let mut rtv_slot = 0u64;
+    let color = [0.25f32, 0.5, 0.75, 1.0];
+    let rect = RECT {
+        left: 0,
+        top: 0,
+        right: 64,
+        bottom: 64,
+    };
+    unsafe {
+        clear_view(
+            h_dev,
+            D3D10DDI_HT_RENDERTARGETVIEW,
+            (&mut rtv_slot as *mut u64) as PVOID,
+            &color,
+            &rect,
+            1,
+        );
+    }
+
+    let get_layout: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        D3D10DDI_HRESOURCE,
+        UINT,
+        *mut D3DKMT_HANDLE,
+        *mut UINT,
+        *mut UINT,
+        *mut D3DWDDM2_0DDI_SUBRESOURCE_LAYOUT,
+    ) = unsafe { core::mem::transmute(dev_funcs.pfnGetResourceLayout) };
+    let mut km_h = 0u32;
+    let mut layout_kind = 99u32;
+    let mut mip_trans = 99u32;
+    let mut sub_layout = D3DWDDM2_0DDI_SUBRESOURCE_LAYOUT::default();
+    unsafe {
+        get_layout(
+            h_dev,
+            h_r1,
+            1,
+            &mut km_h,
+            &mut layout_kind,
+            &mut mip_trans,
+            &mut sub_layout,
+        );
+    }
+    assert_eq!(km_h, 0xA000_0001);
+    assert_eq!(layout_kind, 0);
+    assert_eq!(sub_layout.RowPitch, 128 * 4);
+
+    let flush_wddm2: unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT) -> BOOL =
+        unsafe { core::mem::transmute(f_base.pfnFlush.unwrap()) };
+    assert_eq!(unsafe { flush_wddm2(h_dev, 0, 0) }, 1);
+
+    // 6. DXGI 1.4 Present1, Blt1, OfferResources, ReclaimResources, TrimResidencySet, CheckPresentDurationSupport
+    let surf = DXGI_DDI_ARG_PRESENTSURFACE {
+        hSurface: h_r1.pDrvPrivate as usize,
+        SubResourceIndex: 0,
+    };
+    let mut p1 = DXGI_DDI_ARG_PRESENT1 {
+        hDevice: h_dev.pDrvPrivate as usize,
+        phSurfacesToPresent: &surf,
+        SurfacesToPresent: 1,
+        hDstResource: 0,
+        DstSubResourceIndex: 0,
+        pDXGIContext: 0xDEAD_BEEFusize as PVOID,
+        Flags: 0,
+        FlipInterval: 1,
+        Reserved: 0,
+        pDirtyRects: core::ptr::null(),
+        DirtyRects: 0,
+        BackBufferMultiplicity: 0,
+    };
+    assert_eq!(unsafe { (dxgi14.base1_3.pfnPresent1.unwrap())(&mut p1) }, S_OK);
+    assert_eq!(p1.BackBufferMultiplicity, 1);
+    assert_eq!(PRESENT1_CB_CALLS.load(Ordering::SeqCst), 1);
+
+    let mut blt1 = DXGI_DDI_ARG_BLT1 {
+        hDevice: h_dev.pDrvPrivate as usize,
+        hDstResource: h_r2.pDrvPrivate as usize,
+        DstSubresource: 0,
+        DstLeft: 0,
+        DstTop: 0,
+        DstRight: 64,
+        DstBottom: 64,
+        hSrcResource: h_r1.pDrvPrivate as usize,
+        SrcSubresource: 0,
+        SrcLeft: 0,
+        SrcTop: 0,
+        SrcRight: 64,
+        SrcBottom: 64,
+        Flags: 0,
+        Rotate: 1,
+    };
+    assert_eq!(unsafe { (dxgi14.base1_3.pfnBlt1.unwrap())(&mut blt1) }, S_OK);
+
+    let res_handles = [h_r1.pDrvPrivate as usize];
+    let mut offer = DXGI_DDI_ARG_OFFERRESOURCES {
+        hDevice: h_dev.pDrvPrivate as usize,
+        pResources: res_handles.as_ptr(),
+        Resources: 1,
+        Priority: 1,
+    };
+    assert_eq!(
+        unsafe { (dxgi14.base1_3.pfnOfferResources.unwrap())(&mut offer) },
+        S_OK
+    );
+    assert_eq!(OFFER_CALLS.load(Ordering::SeqCst), 1);
+
+    let mut discarded = 1i32;
+    let mut reclaim = DXGI_DDI_ARG_RECLAIMRESOURCES {
+        hDevice: h_dev.pDrvPrivate as usize,
+        pResources: res_handles.as_ptr(),
+        pDiscarded: &mut discarded,
+        Resources: 1,
+    };
+    assert_eq!(
+        unsafe { (dxgi14.base1_3.pfnReclaimResources.unwrap())(&mut reclaim) },
+        S_OK
+    );
+    assert_eq!(RECLAIM2_CALLS.load(Ordering::SeqCst), 1);
+    assert_eq!(discarded, 0);
+
+    let mut trim = DXGI_DDI_ARG_TRIMRESIDENCYSET {
+        hDevice: h_dev.pDrvPrivate as usize,
+        TrimFlags: 1,
+        NumBytesToTrim: 0,
+    };
+    assert_eq!(
+        unsafe { (dxgi14.pfnTrimResidencySet.unwrap())(&mut trim) },
+        S_OK
+    );
+
+    let mut dur = DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT {
+        hDevice: h_dev.pDrvPrivate as usize,
+        VidPnSourceId: 0,
+        DesiredPresentDuration: 166_667,
+        ClosestSmallerDuration: 0,
+        ClosestLargerDuration: 0,
+    };
+    assert_eq!(
+        unsafe { (dxgi14.base1_3.pfnCheckPresentDurationSupport.unwrap())(&mut dur) },
+        S_OK
+    );
+    assert_eq!(dur.ClosestSmallerDuration, 166_667);
+
+    // 7. Tear down resources & device -> Evict + FreeGpuVA + Deallocate2 + DestroyContext + DestroyPagingQueue
+    unsafe {
+        destroy_res(h_dev, h_r1);
+        destroy_res(h_dev, h_r2);
+        (f_base.pfnDestroyDevice.unwrap())(h_dev);
+    }
+    assert_eq!(EVICT_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(FREE_VA_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(DEALLOC2_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(VCTX_DESTROYED.load(Ordering::SeqCst), 1);
+    assert_eq!(PQ_DESTROYED.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        unsafe { (adapter_funcs.pfnCloseAdapter.unwrap())(open_args.hAdapter) },
+        S_OK
+    );
+}
+
+#[test]
+fn test_dxbc_to_tgsi_sm5_integer_bitwise_and_compute_opcodes() {
+    use viogpu3d_umd::dxbc_to_tgsi::{sm_opcode, sm_reg, wrap_sm_tokens_in_dxbc};
+
+    let op = |code: u32, len: u32| -> u32 { (code & 0x7ff) | ((len & 0x7f) << 24) };
+    let dst = |reg: u32, mask: u32| -> u32 {
+        2 | ((mask & 0xf) << 4) | ((reg & 0xff) << 12) | (1 << 20)
+    };
+    let src = |reg: u32| -> u32 { 2 | (1 << 2) | (0xE4 << 4) | ((reg & 0xff) << 12) | (1 << 20) };
+
+    let mut toks = vec![
+        (5u32 << 16) | (5 << 4), // PROG_COMPUTE SM5.0
+        0,
+        op(sm_opcode::DCL_THREAD_GROUP, 4),
+        8,
+        8,
+        1,
+        op(sm_opcode::DCL_TEMPS, 2),
+        3,
+        op(sm_opcode::SQRT, 5),
+        dst(sm_reg::TEMP, 0xf),
+        0,
+        src(sm_reg::TEMP),
+        1,
+        op(sm_opcode::RCP, 5),
+        dst(sm_reg::TEMP, 0xf),
+        1,
+        src(sm_reg::TEMP),
+        0,
+        op(sm_opcode::IMAD, 9),
+        dst(sm_reg::TEMP, 0xf),
+        2,
+        src(sm_reg::TEMP),
+        0,
+        src(sm_reg::TEMP),
+        1,
+        src(sm_reg::TEMP),
+        2,
+        op(sm_opcode::ULT, 7),
+        dst(sm_reg::TEMP, 0xf),
+        0,
+        src(sm_reg::TEMP),
+        1,
+        src(sm_reg::TEMP),
+        2,
+        op(sm_opcode::F32TOF16, 5),
+        dst(sm_reg::TEMP, 0xf),
+        1,
+        src(sm_reg::TEMP),
+        0,
+        op(sm_opcode::COUNTBITS, 5),
+        dst(sm_reg::TEMP, 0xf),
+        2,
+        src(sm_reg::TEMP),
+        1,
+        op(sm_opcode::RET, 1),
+    ];
+    toks[1] = toks.len() as u32;
+    let dxbc = wrap_sm_tokens_in_dxbc(&toks);
+    let translated = translate_dxbc_to_tgsi(&dxbc).expect("SM5 compute translation");
+    assert_eq!(translated.stage, PipeShaderType::Compute);
+    assert!(translated.tgsi_text.contains("PROPERTY CS_FIXED_BLOCK_WIDTH 8"));
+    assert!(translated.tgsi_text.contains("SQRT TEMP[0], TEMP[1]"));
+    assert!(translated.tgsi_text.contains("RCP TEMP[1], TEMP[0]"));
+    assert!(translated.tgsi_text.contains("UMAD TEMP[2], TEMP[0], TEMP[1], TEMP[2]"));
+    assert!(translated.tgsi_text.contains("USLT TEMP[0], TEMP[1], TEMP[2]"));
+    assert!(translated.tgsi_text.contains("F2H TEMP[1], TEMP[0]"));
+    assert!(translated.tgsi_text.contains("POPC TEMP[2], TEMP[1]"));
 }
 
 #[test]
@@ -713,3 +1321,4 @@ fn test_shared_surface_allocate_open_present_resolve_and_deallocate_callbacks() 
         S_OK
     );
 }
+
