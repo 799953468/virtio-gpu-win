@@ -387,6 +387,13 @@ unsafe extern "system" fn ddi_start_device(
         }
     }
     kdiag_u32(&DIAG_BAR_MASK, bar_mask);
+    // Snapshot PCI Command register (offset 0x04) before enabling Bus Master / running init
+    let pci_cmd_before = virtio_gpu_device::VirtioHardwareBus::pci_read_u16(&pci_bus, 0x04).unwrap_or(0xFFFF) as u32;
+    if (pci_cmd_before & 0x0006) != 0x0006 && pci_cmd_before != 0xFFFF {
+        let _ = virtio_gpu_device::VirtioHardwareBus::pci_write_u16(&pci_bus, 0x04, (pci_cmd_before as u16) | 0x0006);
+    }
+    let pci_cmd_after = virtio_gpu_device::VirtioHardwareBus::pci_read_u16(&pci_bus, 0x04).unwrap_or(0xFFFF) as u32;
+    kdiag_u32(&DIAG_CAPS, (pci_cmd_before << 16) | (pci_cmd_after & 0xFFFF));
     kdiag_u32(&DIAG_STAGE, 4);
 
     match VirtioGpuDevice::init(pci_bus) {

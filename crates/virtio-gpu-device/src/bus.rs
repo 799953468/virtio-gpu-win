@@ -32,6 +32,11 @@ pub trait VirtioHardwareBus {
     /// Reads 4 bytes (little-endian) from PCI configuration space at `offset`.
     fn pci_read_u32(&self, offset: u16) -> Result<u32, VirtioBusError>;
 
+    /// Writes 2 bytes (little-endian) to PCI configuration space at `offset`.
+    fn pci_write_u16(&self, _offset: u16, _val: u16) -> Result<(), VirtioBusError> {
+        Ok(())
+    }
+
     /// Reads 1 byte from mapped PCI BAR `bar` at byte `offset`.
     fn bar_read_u8(&self, bar: u8, offset: u64) -> Result<u8, VirtioBusError>;
 

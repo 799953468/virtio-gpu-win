@@ -151,6 +151,14 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             .device_cfg
             .ok_or(DeviceError::MissingCapability("DEVICE_CFG"))?;
 
+        // Ensure PCI Memory Space (0x0002) and Bus Master (0x0004) are enabled before any
+        // virtqueue DMA; `BasicDisplay` / PnP device handoff may leave Bus Master cleared.
+        if let Ok(pci_cmd) = bus.pci_read_u16(0x04) {
+            if (pci_cmd & 0x0006) != 0x0006 {
+                let _ = bus.pci_write_u16(0x04, pci_cmd | 0x0006);
+            }
+        }
+
         // 1. Reset device and wait for `device_status == 0` readback (VirtIO 1.1 Spec §4.1.4.3.2)
         bus.bar_write_u8(
             common.bar,

@@ -220,6 +220,31 @@ impl KernelPciBus {
         Ok(())
     }
 
+    fn write_pci_bytes(&self, offset: u16, data: &[u8]) -> Result<(), VirtioBusError> {
+        let write_fn = self
+            .dxgk_interface
+            .DxgkCbWriteDeviceSpace
+            .ok_or(VirtioBusError::PciConfigReadFailed)?;
+        let mut bytes_written = 0u32;
+        let mut buf = [0u8; 4];
+        let len = data.len().min(buf.len());
+        buf[..len].copy_from_slice(&data[..len]);
+        let status = unsafe {
+            write_fn(
+                self.dxgk_interface.DeviceHandle,
+                DXGK_WHICHSPACE_CONFIG,
+                buf.as_mut_ptr() as PVOID,
+                offset as u32,
+                len as u32,
+                &mut bytes_written,
+            )
+        };
+        if status != STATUS_SUCCESS || (bytes_written as usize) != len {
+            return Err(VirtioBusError::PciConfigReadFailed);
+        }
+        Ok(())
+    }
+
     fn bar_ptr(&self, bar: u8, offset: u64, access_len: u64) -> Result<*mut u8, VirtioBusError> {
         let idx = bar as usize;
         if idx >= self.bars.len() || !self.bars[idx].mapped {
@@ -264,6 +289,11 @@ impl VirtioHardwareBus for KernelPciBus {
         let mut buf = [0u8; 4];
         self.read_pci_bytes(offset, &mut buf)?;
         Ok(u32::from_le_bytes(buf))
+    }
+
+    fn pci_write_u16(&self, offset: u16, val: u16) -> Result<(), VirtioBusError> {
+        let buf = val.to_le_bytes();
+        self.write_pci_bytes(offset, &buf)
     }
 
     fn bar_read_u8(&self, bar: u8, offset: u64) -> Result<u8, VirtioBusError> {
