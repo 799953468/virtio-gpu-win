@@ -40,6 +40,10 @@ pub struct ViogpuAdapter {
     pub cursor_visible: bool,
     /// Bitmask of `DXGK_QUERYADAPTERINFOTYPE` values queried by `dxgkrnl.sys` (telemetry).
     pub qai_mask: AtomicU32,
+    /// Bitmask of post-StartDevice DDIs invoked by `dxgkrnl.sys` (telemetry).
+    pub ddi_mask: AtomicU32,
+    /// Packed diagnostic sizes: `(phys_caps_size << 16) | driver_caps_size`.
+    pub qai_sizes: AtomicU32,
 }
 
 /// Per-process KMD state (`DxgkDdiCreateProcess`).
@@ -170,6 +174,21 @@ const DIAG_CAPS: [u16; 9] = [
 const DIAG_QAI: [u16; 8] = [
     b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'Q' as u16, b'a' as u16, b'i' as u16, 0,
 ];
+const DIAG_DDI: [u16; 8] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'D' as u16, b'd' as u16, b'i' as u16, 0,
+];
+const DIAG_QAI_SZ: [u16; 10] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'Q' as u16, b'a' as u16, b'i' as u16,
+    b'S' as u16, b'z' as u16, 0,
+];
+
+#[inline]
+unsafe fn record_ddi_bit(adapter: &ViogpuAdapter, bit: u32) {
+    let prev = adapter.ddi_mask.fetch_or(bit, Ordering::AcqRel);
+    if (prev & bit) == 0 {
+        kdiag_u32(&DIAG_DDI, prev | bit);
+    }
+}
 
 /// Registers all WDDM 2.0 DDI callbacks with `dxgkrnl.sys` via `DxgkInitialize`.
 pub unsafe fn driver_entry(
@@ -184,6 +203,8 @@ pub unsafe fn driver_entry(
     kdiag_u32(&DIAG_STAGE, 1);
     kdiag_u32(&DIAG_INIT_ERR, 0);
     kdiag_u32(&DIAG_QAI, 0);
+    kdiag_u32(&DIAG_DDI, 0);
+    kdiag_u32(&DIAG_QAI_SZ, 0);
 
     let mut init = Box::new(DRIVER_INITIALIZATION_DATA::default());
     init.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
@@ -212,7 +233,10 @@ pub unsafe fn driver_entry(
     init.DxgkDdiQueryAdapterInfo = Some(ddi_query_adapter_info);
     init.DxgkDdiGetNodeMetadata = Some(ddi_get_node_metadata);
     init.DxgkDdiCalibrateGpuClock = Some(ddi_calibrate_gpu_clock);
+    init.DxgkDdiFormatHistoryBuffer = Some(ddi_format_history_buffer);
     init.DxgkDdiSetStablePowerState = Some(ddi_set_stable_power_state);
+    init.DxgkDdiMapCpuHostAperture = Some(ddi_map_cpu_host_aperture);
+    init.DxgkDdiUnmapCpuHostAperture = Some(ddi_unmap_cpu_host_aperture);
     init.DxgkDdiCreateProcess = Some(ddi_create_process);
     init.DxgkDdiDestroyProcess = Some(ddi_destroy_process);
     init.DxgkDdiCreateDevice = Some(ddi_create_device);
@@ -295,6 +319,8 @@ unsafe extern "system" fn ddi_add_device(
         cursor_res_id: 0,
         cursor_visible: false,
         qai_mask: AtomicU32::new(0),
+        ddi_mask: AtomicU32::new(0),
+        qai_sizes: AtomicU32::new(0),
     });
     KeInitializeSpinLock(&mut adapter.lock);
 
@@ -397,6 +423,7 @@ unsafe extern "system" fn ddi_start_device(
 unsafe extern "system" fn ddi_stop_device(miniport_device_context: PVOID) -> NTSTATUS {
     if !miniport_device_context.is_null() {
         let adapter = &mut *(miniport_device_context as *mut ViogpuAdapter);
+        record_ddi_bit(adapter, 1 << 2);
         adapter
             .isr_mmio_va
             .store(core::ptr::null_mut(), Ordering::SeqCst);
@@ -553,6 +580,7 @@ unsafe extern "system" fn ddi_query_child_relations(
         return STATUS_INVALID_PARAMETER;
     }
     let adapter = &*(miniport_device_context as *const ViogpuAdapter);
+    record_ddi_bit(adapter, 1 << 1);
     let count = adapter
         .gpu
         .as_ref()
@@ -712,6 +740,9 @@ unsafe extern "system" fn ddi_query_adapter_info(
             }
         }
         query_adapter_info::DRIVERCAPS => {
+            let sz = q.OutputDataSize & 0xFFFF;
+            let combined = adapter.qai_sizes.fetch_or(sz, Ordering::AcqRel) | sz;
+            kdiag_u32(&DIAG_QAI_SZ, combined);
             if q.pOutputData.is_null()
                 || (q.OutputDataSize as usize) < DXGK_DRIVERCAPS_WDDM1_3_SIZE
             {
@@ -730,7 +761,8 @@ unsafe extern "system" fn ddi_query_adapter_info(
             caps.PointerCaps = 0x3; // Color | MaskedColor
             caps.MaxQueuedFlipOnVSync = 1;
             caps.FlipCaps = 0x5; // FlipOnVSyncWithNoWait | FlipInterval (required by dxgkrnl)
-            caps.SchedulingCaps = 0x1; // MultiEngineAware
+            // MultiEngineAware (0x1) | PreemptionAware (0x4) | NoDmaPatching (0x8) | CancelCommandAware (0x10)
+            caps.SchedulingCaps = 0x1D;
             // WDDM 2.0 requires GPU Virtual Addressing (VirtualAddressingSupported | GpuMmuSupported).
             caps.MemoryManagementCaps = [0x0000_0060, 0];
             caps.GpuEngineTopology.NbAsymetricProcessingNodes = 1;
@@ -741,6 +773,7 @@ unsafe extern "system" fn ddi_query_adapter_info(
             ];
             caps.SupportNonVGA = 1;
             caps.SupportPerEngineTDR = 1;
+            caps.SupportDirectFlip = 1;
             caps.SupportSurpriseRemovalInHibernation = 1;
             if (q.OutputDataSize as usize) >= size_of::<DXGK_DRIVERCAPS_WDDM2_0>() {
                 caps.SupportSurpriseRemoval = 1;
@@ -844,6 +877,9 @@ unsafe extern "system" fn ddi_query_adapter_info(
             STATUS_SUCCESS
         }
         query_adapter_info::PHYSICALADAPTERCAPS => {
+            let sz_hi = (q.OutputDataSize & 0xFFFF) << 16;
+            let combined = adapter.qai_sizes.fetch_or(sz_hi, Ordering::AcqRel) | sz_hi;
+            kdiag_u32(&DIAG_QAI_SZ, combined);
             if q.pOutputData.is_null()
                 || (q.OutputDataSize as usize) < size_of::<DXGK_PHYSICALADAPTERCAPS>()
             {
@@ -888,11 +924,29 @@ unsafe extern "system" fn ddi_calibrate_gpu_clock(
 
 unsafe extern "system" fn ddi_set_stable_power_state(_h_adapter: HANDLE, _args: PCVOID) {}
 
-unsafe extern "system" fn ddi_get_node_metadata(
+unsafe extern "system" fn ddi_format_history_buffer(_h_context: HANDLE, _args: PVOID) -> NTSTATUS {
+    STATUS_SUCCESS
+}
+
+unsafe extern "system" fn ddi_map_cpu_host_aperture(_h_adapter: HANDLE, _args: PCVOID) -> NTSTATUS {
+    STATUS_SUCCESS
+}
+
+unsafe extern "system" fn ddi_unmap_cpu_host_aperture(
     _h_adapter: HANDLE,
+    _args: PCVOID,
+) -> NTSTATUS {
+    STATUS_SUCCESS
+}
+
+unsafe extern "system" fn ddi_get_node_metadata(
+    h_adapter: HANDLE,
     node_ordinal_and_adapter_index: UINT,
     node_metadata: *mut DXGK_NODEMETADATA,
 ) -> NTSTATUS {
+    if !h_adapter.is_null() {
+        record_ddi_bit(&*(h_adapter as *const ViogpuAdapter), 1 << 0);
+    }
     if node_metadata.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -914,9 +968,12 @@ unsafe extern "system" fn ddi_get_node_metadata(
 }
 
 unsafe extern "system" fn ddi_create_process(
-    _h_adapter: HANDLE,
+    h_adapter: HANDLE,
     args: *mut DXGKARG_CREATEPROCESS,
 ) -> NTSTATUS {
+    if !h_adapter.is_null() {
+        record_ddi_bit(&*(h_adapter as *const ViogpuAdapter), 1 << 3);
+    }
     if args.is_null() {
         return STATUS_INVALID_PARAMETER;
     }

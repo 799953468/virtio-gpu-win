@@ -1240,10 +1240,10 @@ pub struct DRIVER_INITIALIZATION_DATA {
     pub DxgkDdiCalibrateGpuClock: Option<
         unsafe extern "system" fn(HANDLE, UINT, UINT, *mut DXGKARG_CALIBRATEGPUCLOCK) -> NTSTATUS,
     >, // 696
-    pub DxgkDdiFormatHistoryBuffer: PVOID, // 704
+    pub DxgkDdiFormatHistoryBuffer: Option<unsafe extern "system" fn(HANDLE, PVOID) -> NTSTATUS>, // 704
 
     // WDDM 2.0 DDIs (15 pointers: offsets 712..832)
-    pub DxgkDdiRenderGdi: PVOID, // 712
+    pub DxgkDdiRenderGdi: Option<unsafe extern "system" fn(HANDLE, PVOID) -> NTSTATUS>, // 712
     pub DxgkDdiSubmitCommandVirtual: Option<
         unsafe extern "system" fn(HANDLE, *const DXGKARG_SUBMITCOMMANDVIRTUAL) -> NTSTATUS,
     >, // 720
@@ -1253,8 +1253,8 @@ pub struct DRIVER_INITIALIZATION_DATA {
     pub DxgkDdiGetRootPageTableSize: Option<
         unsafe extern "system" fn(HANDLE, *mut DXGKARG_GETROOTPAGETABLESIZE) -> SIZE_T,
     >, // 736
-    pub DxgkDdiMapCpuHostAperture: PVOID, // 744
-    pub DxgkDdiUnmapCpuHostAperture: PVOID, // 752
+    pub DxgkDdiMapCpuHostAperture: Option<unsafe extern "system" fn(HANDLE, PCVOID) -> NTSTATUS>, // 744
+    pub DxgkDdiUnmapCpuHostAperture: Option<unsafe extern "system" fn(HANDLE, PCVOID) -> NTSTATUS>, // 752
     pub DxgkDdiCheckMultiPlaneOverlaySupport2: PVOID, // 760
     pub DxgkDdiCreateProcess: Option<unsafe extern "system" fn(HANDLE, *mut DXGKARG_CREATEPROCESS) -> NTSTATUS>, // 768
     pub DxgkDdiDestroyProcess: Option<unsafe extern "system" fn(HANDLE, HANDLE) -> NTSTATUS>, // 776
