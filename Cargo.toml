@@ -6,12 +6,14 @@ members = [
     "crates/wddm-sys",
     "crates/virtio-gpu-device",
     "crates/viogpu3d-kmd",
+    "crates/viogpu3d-umd",
 ]
 default-members = [
     "crates/virtio-gpu-proto",
     "crates/viogpu-abi",
     "crates/wddm-sys",
     "crates/virtio-gpu-device",
+    "crates/viogpu3d-umd",
 ]
 
 [workspace.package]

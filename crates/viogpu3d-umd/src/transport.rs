@@ -1,0 +1,376 @@
+//! Transport abstraction bridging UMD / Vulkan ICD / CLI tools to `viogpu3d.sys`
+//! via WDDM `pfnEscapeCb`, Windows `gdi32.dll` `D3DKMTEscape`, or an in-process test backend.
+
+use std::ffi::c_void;
+use std::mem::size_of;
+
+use viogpu_abi::{
+    ViogpuEscapeAdapterCaps, ViogpuEscapeCreateContext, ViogpuEscapeCreateResource3d,
+    ViogpuEscapeDestroyContext, ViogpuEscapeFence, ViogpuEscapeHeader, ViogpuEscapeOpcode,
+    ViogpuEscapeResourceOp, ViogpuEscapeSubmit3d, ViogpuStatus,
+};
+use wddm_sys::nt::{HANDLE, HRESULT, LUID, NTSTATUS, PVOID, STATUS_SUCCESS, S_OK};
+use wddm_sys::umd::{
+    D3DDDICB_ESCAPE, D3DDDI_DEVICECALLBACKS, D3DKMT_ADAPTERINFO, D3DKMT_CLOSEADAPTER,
+    D3DKMT_ENUMADAPTERS2, D3DKMT_ESCAPE, D3DKMT_HANDLE, D3DKMT_OPENADAPTERFROMLUID,
+};
+
+/// Abstract transport channel capable of dispatching `viogpu-abi` escape buffers to KMD.
+pub trait EscapeTransport: Send {
+    fn escape(&mut self, data: &mut [u8]) -> Result<(), ViogpuStatus>;
+}
+
+/// WDDM Runtime callback transport using `D3DDDI_DEVICECALLBACKS::pfnEscapeCb`.
+pub struct WddmCallbackTransport {
+    h_rt_device: HANDLE,
+    callbacks: *const D3DDDI_DEVICECALLBACKS,
+}
+
+unsafe impl Send for WddmCallbackTransport {}
+
+impl WddmCallbackTransport {
+    pub fn new(h_rt_device: HANDLE, callbacks: *const D3DDDI_DEVICECALLBACKS) -> Self {
+        Self {
+            h_rt_device,
+            callbacks,
+        }
+    }
+}
+
+impl EscapeTransport for WddmCallbackTransport {
+    fn escape(&mut self, data: &mut [u8]) -> Result<(), ViogpuStatus> {
+        if self.callbacks.is_null() {
+            return Err(ViogpuStatus::DeviceError);
+        }
+        let esc_fn = unsafe { (*self.callbacks).pfnEscapeCb }.ok_or(ViogpuStatus::NotSupported)?;
+        let args = D3DDDICB_ESCAPE {
+            hDevice: self.h_rt_device,
+            Flags: 0,
+            pPrivateDriverData: data.as_mut_ptr() as PVOID,
+            PrivateDriverDataSize: data.len() as u32,
+            hContext: core::ptr::null_mut(),
+        };
+        let hr: HRESULT = unsafe { esc_fn(self.h_rt_device, &args) };
+        if hr != S_OK {
+            return Err(ViogpuStatus::DeviceError);
+        }
+        check_escape_header_status(data)
+    }
+}
+
+/// Dynamic loader for `gdi32.dll` `D3DKMT*` functions (used by Vulkan ICD & `viogpu-ctl.exe`).
+pub struct D3dkmtTransport {
+    h_adapter: D3DKMT_HANDLE,
+    pfn_escape: unsafe extern "system" fn(*const D3DKMT_ESCAPE) -> NTSTATUS,
+    pfn_close: unsafe extern "system" fn(*const D3DKMT_CLOSEADAPTER) -> NTSTATUS,
+}
+
+unsafe impl Send for D3dkmtTransport {}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+}
+
+impl D3dkmtTransport {
+    /// Enumerates all WDDM display adapters visible on the current Windows machine.
+    pub fn enum_adapters() -> Vec<D3DKMT_ADAPTERINFO> {
+        unsafe {
+            let gdi = LoadLibraryA(b"gdi32.dll\0".as_ptr());
+            if gdi.is_null() {
+                return Vec::new();
+            }
+            let proc_ptr = GetProcAddress(gdi, b"D3DKMTEnumAdapters2\0".as_ptr());
+            if proc_ptr.is_null() {
+                return Vec::new();
+            }
+            let enum_fn: unsafe extern "system" fn(*mut D3DKMT_ENUMADAPTERS2) -> NTSTATUS =
+                core::mem::transmute(proc_ptr);
+
+            let mut query = D3DKMT_ENUMADAPTERS2 {
+                NumAdapters: 0,
+                pAdapters: core::ptr::null_mut(),
+            };
+            if enum_fn(&mut query) != STATUS_SUCCESS || query.NumAdapters == 0 {
+                return Vec::new();
+            }
+            let mut list = vec![D3DKMT_ADAPTERINFO::default(); query.NumAdapters as usize];
+            query.pAdapters = list.as_mut_ptr();
+            if enum_fn(&mut query) != STATUS_SUCCESS {
+                return Vec::new();
+            }
+            list.truncate(query.NumAdapters as usize);
+            list
+        }
+    }
+
+    /// Opens a specific WDDM adapter by LUID for direct `D3DKMTEscape` calls.
+    pub fn open_by_luid(luid: LUID) -> Option<Self> {
+        unsafe {
+            let gdi = LoadLibraryA(b"gdi32.dll\0".as_ptr());
+            if gdi.is_null() {
+                return None;
+            }
+            let p_open = GetProcAddress(gdi, b"D3DKMTOpenAdapterFromLuid\0".as_ptr());
+            let p_esc = GetProcAddress(gdi, b"D3DKMTEscape\0".as_ptr());
+            let p_close = GetProcAddress(gdi, b"D3DKMTCloseAdapter\0".as_ptr());
+            if p_open.is_null() || p_esc.is_null() || p_close.is_null() {
+                return None;
+            }
+            let open_fn: unsafe extern "system" fn(*mut D3DKMT_OPENADAPTERFROMLUID) -> NTSTATUS =
+                core::mem::transmute(p_open);
+            let mut req = D3DKMT_OPENADAPTERFROMLUID {
+                AdapterLuid: luid,
+                hAdapter: 0,
+            };
+            if open_fn(&mut req) != STATUS_SUCCESS || req.hAdapter == 0 {
+                return None;
+            }
+            Some(Self {
+                h_adapter: req.hAdapter,
+                pfn_escape: core::mem::transmute(p_esc),
+                pfn_close: core::mem::transmute(p_close),
+            })
+        }
+    }
+
+    /// Searches all WDDM adapters and opens the first one responding to `ViogpuEscapeOpcode::QueryAdapterCaps`.
+    pub fn open_first_viogpu() -> Option<(Self, ViogpuEscapeAdapterCaps)> {
+        for info in Self::enum_adapters() {
+            if let Some(mut tr) = Self::open_by_luid(info.AdapterLuid) {
+                if let Ok(caps) = query_adapter_caps(&mut tr) {
+                    return Some((tr, caps));
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Drop for D3dkmtTransport {
+    fn drop(&mut self) {
+        let close = D3DKMT_CLOSEADAPTER {
+            hAdapter: self.h_adapter,
+        };
+        unsafe {
+            let _ = (self.pfn_close)(&close);
+        }
+    }
+}
+
+impl EscapeTransport for D3dkmtTransport {
+    fn escape(&mut self, data: &mut [u8]) -> Result<(), ViogpuStatus> {
+        let esc = D3DKMT_ESCAPE {
+            hAdapter: self.h_adapter,
+            hDevice: 0,
+            Type: 0, // D3DKMT_ESCAPE_DRIVERPRIVATE
+            Flags: 0,
+            pPrivateDriverData: data.as_mut_ptr() as PVOID,
+            PrivateDriverDataSize: data.len() as u32,
+            hContext: 0,
+        };
+        let status = unsafe { (self.pfn_escape)(&esc) };
+        if status != STATUS_SUCCESS {
+            return Err(ViogpuStatus::DeviceError);
+        }
+        check_escape_header_status(data)
+    }
+}
+
+fn check_escape_header_status(data: &[u8]) -> Result<(), ViogpuStatus> {
+    if data.len() < size_of::<ViogpuEscapeHeader>() {
+        return Err(ViogpuStatus::BufferTooSmall);
+    }
+    let hdr = unsafe { core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeHeader) };
+    if hdr.status == ViogpuStatus::Ok as i32 {
+        Ok(())
+    } else {
+        Err(ViogpuStatus::DeviceError)
+    }
+}
+
+// High-level typed Escape helpers usable by both D3D11 UMD, Vulkan ICD, and `viogpu-ctl`.
+
+pub fn query_adapter_caps(
+    transport: &mut dyn EscapeTransport,
+) -> Result<ViogpuEscapeAdapterCaps, ViogpuStatus> {
+    let mut req = ViogpuEscapeAdapterCaps {
+        header: ViogpuEscapeHeader::new(
+            ViogpuEscapeOpcode::QueryAdapterCaps,
+            size_of::<ViogpuEscapeAdapterCaps>() as u32,
+        ),
+        ..ViogpuEscapeAdapterCaps::default()
+    };
+    let slice = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut req as *mut ViogpuEscapeAdapterCaps) as *mut u8,
+            size_of::<ViogpuEscapeAdapterCaps>(),
+        )
+    };
+    transport.escape(slice)?;
+    Ok(req)
+}
+
+pub fn escape_create_context(
+    transport: &mut dyn EscapeTransport,
+    capset_id: u32,
+    name: &str,
+) -> Result<u32, ViogpuStatus> {
+    let mut req = ViogpuEscapeCreateContext {
+        header: ViogpuEscapeHeader::new(
+            ViogpuEscapeOpcode::CreateContext,
+            size_of::<ViogpuEscapeCreateContext>() as u32,
+        ),
+        capset_id,
+        out_ctx_id: 0,
+        name_len: 0,
+        flags: 0,
+        debug_name: [0; 64],
+    };
+    let bytes = name.as_bytes();
+    let len = bytes.len().min(64);
+    req.debug_name[..len].copy_from_slice(&bytes[..len]);
+    req.name_len = len as u32;
+
+    let slice = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut req as *mut ViogpuEscapeCreateContext) as *mut u8,
+            size_of::<ViogpuEscapeCreateContext>(),
+        )
+    };
+    transport.escape(slice)?;
+    Ok(req.out_ctx_id)
+}
+
+pub fn escape_destroy_context(
+    transport: &mut dyn EscapeTransport,
+    ctx_id: u32,
+) -> Result<(), ViogpuStatus> {
+    let mut req = ViogpuEscapeDestroyContext {
+        header: ViogpuEscapeHeader::new(
+            ViogpuEscapeOpcode::DestroyContext,
+            size_of::<ViogpuEscapeDestroyContext>() as u32,
+        ),
+        ctx_id,
+        reserved: 0,
+    };
+    let slice = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut req as *mut ViogpuEscapeDestroyContext) as *mut u8,
+            size_of::<ViogpuEscapeDestroyContext>(),
+        )
+    };
+    transport.escape(slice)
+}
+
+pub fn escape_create_resource_3d(
+    transport: &mut dyn EscapeTransport,
+    ctx_id: u32,
+    target: u32,
+    format: u32,
+    bind: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+) -> Result<u32, ViogpuStatus> {
+    let mut req = ViogpuEscapeCreateResource3d {
+        header: ViogpuEscapeHeader::new(
+            ViogpuEscapeOpcode::CreateResource3d,
+            size_of::<ViogpuEscapeCreateResource3d>() as u32,
+        ),
+        ctx_id,
+        target,
+        format,
+        bind,
+        width,
+        height,
+        depth,
+        array_size: 1,
+        last_level: 0,
+        nr_samples: 0,
+        flags: 0,
+        out_res_id: 0,
+    };
+    let slice = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut req as *mut ViogpuEscapeCreateResource3d) as *mut u8,
+            size_of::<ViogpuEscapeCreateResource3d>(),
+        )
+    };
+    transport.escape(slice)?;
+    Ok(req.out_res_id)
+}
+
+pub fn escape_destroy_resource(
+    transport: &mut dyn EscapeTransport,
+    ctx_id: u32,
+    res_id: u32,
+) -> Result<(), ViogpuStatus> {
+    let mut req = ViogpuEscapeResourceOp {
+        header: ViogpuEscapeHeader::new(
+            ViogpuEscapeOpcode::DestroyResource,
+            size_of::<ViogpuEscapeResourceOp>() as u32,
+        ),
+        ctx_id,
+        res_id,
+    };
+    let slice = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut req as *mut ViogpuEscapeResourceOp) as *mut u8,
+            size_of::<ViogpuEscapeResourceOp>(),
+        )
+    };
+    transport.escape(slice)
+}
+
+pub fn escape_submit_3d(
+    transport: &mut dyn EscapeTransport,
+    ctx_id: u32,
+    cmd_bytes: &[u8],
+) -> Result<u64, ViogpuStatus> {
+    let hdr_sz = size_of::<ViogpuEscapeSubmit3d>();
+    let mut buf = vec![0u8; hdr_sz + cmd_bytes.len()];
+    let req = ViogpuEscapeSubmit3d {
+        header: ViogpuEscapeHeader::new(ViogpuEscapeOpcode::Submit3d, buf.len() as u32),
+        ctx_id,
+        cmd_size: cmd_bytes.len() as u32,
+        ring_idx: 0,
+        request_fence: 1,
+        reserved: [0; 2],
+        pad: 0,
+        out_fence_id: 0,
+    };
+    unsafe {
+        core::ptr::write_unaligned(buf.as_mut_ptr() as *mut ViogpuEscapeSubmit3d, req);
+    }
+    buf[hdr_sz..].copy_from_slice(cmd_bytes);
+    transport.escape(&mut buf)?;
+    let resp = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const ViogpuEscapeSubmit3d) };
+    Ok(resp.out_fence_id)
+}
+
+pub fn escape_wait_fence(
+    transport: &mut dyn EscapeTransport,
+    fence_id: u64,
+    timeout_ms: u32,
+) -> Result<bool, ViogpuStatus> {
+    let mut req = ViogpuEscapeFence {
+        header: ViogpuEscapeHeader::new(
+            ViogpuEscapeOpcode::WaitFence,
+            size_of::<ViogpuEscapeFence>() as u32,
+        ),
+        fence_id,
+        timeout_ms,
+        signaled: 0,
+        last_completed_fence: 0,
+    };
+    let slice = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut req as *mut ViogpuEscapeFence) as *mut u8,
+            size_of::<ViogpuEscapeFence>(),
+        )
+    };
+    transport.escape(slice)?;
+    Ok(req.signaled != 0)
+}
