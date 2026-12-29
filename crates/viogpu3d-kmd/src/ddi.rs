@@ -833,22 +833,26 @@ unsafe extern "system" fn ddi_query_adapter_info(
             } else {
                 size_of::<DXGK_SEGMENTDESCRIPTOR4>()
             };
-            if stride < size_of::<DXGK_SEGMENTDESCRIPTOR4>() {
+            // Under WDDM 2.0, `VprReserveSize` ends at offset 92 (WDDM 2.2 places
+            // `NumUEFIFrameBufferRanges` in bytes 92..96), so accept any stride >= 92.
+            if stride < 92 {
+                kdiag_u32(&DIAG_INIT_ERR, 0x0B00_0000 | (stride as u32));
                 return STATUS_BUFFER_TOO_SMALL;
             }
             core::ptr::write_bytes(out.pSegmentDescriptor, 0, stride);
-            let seg0 = &mut *(out.pSegmentDescriptor as *mut DXGK_SEGMENTDESCRIPTOR4);
-            seg0.Flags = 0x1 | 0x10; // Aperture | CacheCoherent
-            seg0.BaseAddress = 0x1000_0000;
-            seg0.Size = 512 * 1024 * 1024;
-            seg0.CommitLimit = 512 * 1024 * 1024;
-            seg0.CpuTranslatedAddress = 0;
+            let base = out.pSegmentDescriptor;
+            core::ptr::write_unaligned(base.add(0) as *mut UINT, 0x1 | 0x10); // Aperture | CacheCoherent
+            core::ptr::write_unaligned(base.add(8) as *mut PHYSICAL_ADDRESS, 0x1000_0000);
+            core::ptr::write_unaligned(base.add(16) as *mut SIZE_T, 512 * 1024 * 1024);
+            core::ptr::write_unaligned(base.add(24) as *mut SIZE_T, 512 * 1024 * 1024);
+            core::ptr::write_unaligned(base.add(40) as *mut PHYSICAL_ADDRESS, 0);
             STATUS_SUCCESS
         }
         query_adapter_info::GPUMMUCAPS => {
             if q.pOutputData.is_null()
                 || (q.OutputDataSize as usize) < size_of::<DXGK_GPUMMUCAPS>()
             {
+                kdiag_u32(&DIAG_INIT_ERR, 0x0D00_0000 | q.OutputDataSize);
                 return STATUS_BUFFER_TOO_SMALL;
             }
             core::ptr::write_bytes(q.pOutputData as *mut u8, 0, q.OutputDataSize as usize);
@@ -866,6 +870,7 @@ unsafe extern "system" fn ddi_query_adapter_info(
             if q.pOutputData.is_null()
                 || (q.OutputDataSize as usize) < size_of::<DXGK_PAGE_TABLE_LEVEL_DESC>()
             {
+                kdiag_u32(&DIAG_INIT_ERR, 0x0E00_0000 | q.OutputDataSize);
                 return STATUS_BUFFER_TOO_SMALL;
             }
             let out = &mut *(q.pOutputData as *mut DXGK_PAGE_TABLE_LEVEL_DESC);
@@ -880,17 +885,21 @@ unsafe extern "system" fn ddi_query_adapter_info(
             let sz_hi = (q.OutputDataSize & 0xFFFF) << 16;
             let combined = adapter.qai_sizes.fetch_or(sz_hi, Ordering::AcqRel) | sz_hi;
             kdiag_u32(&DIAG_QAI_SZ, combined);
-            if q.pOutputData.is_null()
-                || (q.OutputDataSize as usize) < size_of::<DXGK_PHYSICALADAPTERCAPS>()
-            {
+            // WDDM 2.0 `dxgkrnl` passes `offsetof(DXGK_PHYSICALADAPTERCAPS, VPRPagingNode) == 20`
+            // bytes (without C's 4-byte tail alignment padding), so write fields directly to 0..20.
+            if q.pOutputData.is_null() || (q.OutputDataSize as usize) < 20 {
+                kdiag_u32(&DIAG_INIT_ERR, 0x0F00_0000 | q.OutputDataSize);
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            core::ptr::write_bytes(q.pOutputData as *mut u8, 0, q.OutputDataSize as usize);
-            let out = &mut *(q.pOutputData as *mut DXGK_PHYSICALADAPTERCAPS);
-            out.NumExecutionNodes = 1;
-            out.PagingNodeIndex = 0;
-            out.DxgkPhysicalAdapterHandle = adapter.dxgk_interface.DeviceHandle;
-            out.Flags = 0x2; // GpuMmuSupported = 1
+            let base = q.pOutputData as *mut u8;
+            core::ptr::write_bytes(base, 0, q.OutputDataSize as usize);
+            core::ptr::write_unaligned(base.add(0) as *mut u16, 1); // NumExecutionNodes = 1
+            core::ptr::write_unaligned(base.add(2) as *mut u16, 0); // PagingNodeIndex = 0
+            core::ptr::write_unaligned(
+                base.add(8) as *mut HANDLE,
+                adapter.dxgk_interface.DeviceHandle,
+            ); // DxgkPhysicalAdapterHandle
+            core::ptr::write_unaligned(base.add(16) as *mut UINT, 0x2); // Flags: GpuMmuSupported = 1
             STATUS_SUCCESS
         }
         query_adapter_info::DISPLAY_DRIVERCAPS_EXTENSION => {
