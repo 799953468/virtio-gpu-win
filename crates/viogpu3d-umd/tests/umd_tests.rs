@@ -410,3 +410,306 @@ fn test_full_d3d11_umd_ddi_device_resource_map_view_shader_and_dxgi_callbacks() 
         S_OK
     );
 }
+
+#[test]
+fn test_shared_surface_allocate_open_present_resolve_and_deallocate_callbacks() {
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use viogpu_abi::{ViogpuAllocationPrivateData, VIOGPU_ABI_MAGIC};
+    use wddm_sys::nt::{HANDLE, HRESULT, PVOID, UINT};
+    use wddm_sys::umd::*;
+
+    static CTX_CREATED: AtomicU32 = AtomicU32::new(0);
+    static CTX_DESTROYED: AtomicU32 = AtomicU32::new(0);
+    static ALLOC_COUNT: AtomicU32 = AtomicU32::new(0);
+    static DEALLOC_COUNT: AtomicU32 = AtomicU32::new(0);
+    static PRESENT_COUNT: AtomicU32 = AtomicU32::new(0);
+    static PRESENT_SRC_ALLOC: AtomicU32 = AtomicU32::new(0);
+    static PRESENT_CTX_PTR: AtomicUsize = AtomicUsize::new(0);
+    static CAPTURED_PRIV: Mutex<Option<ViogpuAllocationPrivateData>> = Mutex::new(None);
+
+    unsafe extern "system" fn mock_create_ctx(
+        _h_dev: HANDLE,
+        args: *mut D3DDDICB_CREATECONTEXT,
+    ) -> HRESULT {
+        assert!(!args.is_null());
+        assert_eq!((*args).NodeOrdinal, 0);
+        CTX_CREATED.fetch_add(1, Ordering::SeqCst);
+        (*args).hContext = 0x55AA_1234usize as HANDLE;
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_destroy_ctx(
+        _h_dev: HANDLE,
+        args: *const D3DDDICB_DESTROYCONTEXT,
+    ) -> HRESULT {
+        assert!(!args.is_null());
+        assert_eq!((*args).hContext as usize, 0x55AA_1234usize);
+        CTX_DESTROYED.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_allocate(
+        _h_dev: HANDLE,
+        args: *mut D3DDDICB_ALLOCATE,
+    ) -> HRESULT {
+        assert!(!args.is_null());
+        let a = &mut *args;
+        assert_eq!(a.NumAllocations, 1);
+        assert!(!a.pAllocationInfo.is_null());
+        let info = &mut *a.pAllocationInfo;
+        assert!(!info.pPrivateDriverData.is_null());
+        assert!(info.PrivateDriverDataSize as usize >= core::mem::size_of::<ViogpuAllocationPrivateData>());
+        let mut priv_data = core::ptr::read_unaligned(
+            info.pPrivateDriverData as *const ViogpuAllocationPrivateData,
+        );
+        assert_eq!(priv_data.magic, VIOGPU_ABI_MAGIC);
+        assert_eq!(priv_data.width, 320);
+        assert_eq!(priv_data.height, 240);
+        assert_eq!(priv_data.pitch, 320 * 4);
+        // Simulate KMD assigning a host_res_id and writing it back to PrivateDriverData
+        priv_data.host_res_id = 42;
+        core::ptr::write_unaligned(
+            info.pPrivateDriverData as *mut ViogpuAllocationPrivateData,
+            priv_data,
+        );
+        *CAPTURED_PRIV.lock().unwrap() = Some(priv_data);
+        info.hAllocation = 0xCAFE_0001;
+        a.hKMResource = 0xBEEF_0001;
+        ALLOC_COUNT.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_deallocate(
+        _h_dev: HANDLE,
+        args: *const D3DDDICB_DEALLOCATE,
+    ) -> HRESULT {
+        assert!(!args.is_null());
+        DEALLOC_COUNT.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_present_cb(
+        _h_dev: HANDLE,
+        args: *mut DXGIDDICB_PRESENT,
+    ) -> HRESULT {
+        assert!(!args.is_null());
+        let p = &*args;
+        PRESENT_SRC_ALLOC.store(p.hSrcAllocation, Ordering::SeqCst);
+        PRESENT_CTX_PTR.store(p.hContext as usize, Ordering::SeqCst);
+        assert!(!p.pDXGIContext.is_null());
+        PRESENT_COUNT.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
+    let mut open_args = D3D10DDIARG_OPENADAPTER {
+        hRTAdapter: D3D10DDI_HRTADAPTER::default(),
+        hAdapter: D3D10DDI_HADAPTER::default(),
+        Interface: D3D11_0_DDI_INTERFACE_VERSION,
+        Version: 4,
+        pAdapterCallbacks: core::ptr::null(),
+        pAdapterFuncs_2: &mut adapter_funcs,
+    };
+    assert_eq!(unsafe { OpenAdapter10_2(&mut open_args) }, S_OK);
+
+    let mut kt_cbs: D3DDDI_DEVICECALLBACKS = unsafe { core::mem::zeroed() };
+    kt_cbs.pfnAllocateCb = Some(mock_allocate);
+    kt_cbs.pfnDeallocateCb = Some(mock_deallocate);
+    kt_cbs.pfnCreateContextCb = Some(mock_create_ctx);
+    kt_cbs.pfnDestroyContextCb = Some(mock_destroy_ctx);
+
+    let mut dxgi_cbs: DXGI_DDI_BASE_CALLBACKS = unsafe { core::mem::zeroed() };
+    dxgi_cbs.pfnPresentCb = Some(mock_present_cb);
+
+    let dev_size = unsafe {
+        (adapter_funcs.pfnCalcPrivateDeviceSize.unwrap())(
+            open_args.hAdapter,
+            &D3D10DDIARG_CALCPRIVATEDEVICESIZE {
+                Interface: D3D11_0_DDI_INTERFACE_VERSION,
+                Version: 4,
+                Flags: 0,
+            },
+        )
+    };
+    let mut dev_storage = vec![0u8; dev_size];
+    let mut dev_funcs = D3D11DDI_DEVICEFUNCS::default();
+    let mut dxgi_funcs: DXGI1_1_DDI_BASE_FUNCTIONS = unsafe { core::mem::zeroed() };
+    let mut create_dev_args = D3D10DDIARG_CREATEDEVICE {
+        hRTDevice: D3D10DDI_HRTDEVICE {
+            handle: 0x1111_2222usize as HANDLE,
+        },
+        Interface: D3D11_0_DDI_INTERFACE_VERSION,
+        Version: 4,
+        pKTCallbacks: &kt_cbs,
+        p11DeviceFuncs: &mut dev_funcs,
+        hDrvDevice: D3D10DDI_HDEVICE {
+            pDrvPrivate: dev_storage.as_mut_ptr() as PVOID,
+        },
+        DXGIBaseDDI: DXGI_DDI_BASE_ARGS {
+            pDXGIBaseCallbacks: &dxgi_cbs,
+            pDXGIDDIBaseFunctions: &mut dxgi_funcs,
+        },
+        hRTCoreLayer: D3D10DDI_HRTCORELAYER::default(),
+        p11UMCallbacks: core::ptr::null(),
+        Flags: 0,
+        ppfnRetrieveSubObject: core::ptr::null_mut(),
+    };
+
+    assert_eq!(
+        unsafe { (adapter_funcs.pfnCreateDevice.unwrap())(open_args.hAdapter, &mut create_dev_args) },
+        S_OK
+    );
+    assert_eq!(CTX_CREATED.load(Ordering::SeqCst), 1);
+
+    let h_dev = create_dev_args.hDrvDevice;
+    let calc_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, PVOID) -> usize =
+        unsafe { core::mem::transmute(dev_funcs.pfnCalcPrivateResourceSize) };
+    let create_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D11DDIARG_CREATERESOURCE,
+        D3D10DDI_HRESOURCE,
+        D3D10DDI_HRTRESOURCE,
+    ) = unsafe { core::mem::transmute(dev_funcs.pfnCreateResource) };
+    let open_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D10DDIARG_OPENRESOURCE,
+        D3D10DDI_HRESOURCE,
+        D3D10DDI_HRTRESOURCE,
+    ) = unsafe { core::mem::transmute(dev_funcs.pfnOpenResource) };
+    let map_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        D3D10DDI_HRESOURCE,
+        UINT,
+        UINT,
+        UINT,
+        *mut D3D10DDI_MAPPED_SUBRESOURCE,
+    ) = unsafe { core::mem::transmute(dev_funcs.pfnResourceMap) };
+    let unmap_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT) =
+        unsafe { core::mem::transmute(dev_funcs.pfnResourceUnmap) };
+    let destroy_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE) =
+        unsafe { core::mem::transmute(dev_funcs.pfnDestroyResource) };
+
+    let res_sz = unsafe { calc_res(h_dev, core::ptr::null_mut()) };
+    let mut shared_storage = vec![0u8; res_sz];
+    let h_shared = D3D10DDI_HRESOURCE {
+        pDrvPrivate: shared_storage.as_mut_ptr() as PVOID,
+    };
+    let mip0 = D3D10DDI_MIPINFO {
+        TexelWidth: 320,
+        TexelHeight: 240,
+        TexelDepth: 1,
+        PhysicalWidth: 320,
+        PhysicalHeight: 240,
+        PhysicalDepth: 1,
+    };
+    let desc = D3D11DDIARG_CREATERESOURCE {
+        pMipInfoList: &mip0,
+        pInitialDataUP: core::ptr::null(),
+        ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+        Usage: 0,
+        BindFlags: D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT,
+        MapFlags: 0,
+        MiscFlags: D3D10_DDI_RESOURCE_MISC_SHARED,
+        Format: 87, // DXGI_FORMAT_B8G8R8A8_UNORM
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        MipLevels: 1,
+        ArraySize: 1,
+        pPrimaryDesc: core::ptr::null_mut(),
+        ByteStride: 0,
+        DecoderBufferType: 0,
+        TextureLayout: 0,
+    };
+    unsafe {
+        create_res(
+            h_dev,
+            &desc,
+            h_shared,
+            D3D10DDI_HRTRESOURCE {
+                handle: 0xAAAA_0001usize as HANDLE,
+            },
+        );
+    }
+    assert_eq!(ALLOC_COUNT.load(Ordering::SeqCst), 1);
+
+    // Process B opens the shared resource using the kernel-propagated ViogpuAllocationPrivateData
+    let captured = CAPTURED_PRIV
+        .lock()
+        .unwrap()
+        .expect("captured allocation private data");
+    let open_alloc = D3DDDI_OPENALLOCATIONINFO {
+        hAllocation: 0xCAFE_0002,
+        pPrivateDriverData: (&captured as *const ViogpuAllocationPrivateData) as wddm_sys::nt::PCVOID,
+        PrivateDriverDataSize: core::mem::size_of::<ViogpuAllocationPrivateData>() as UINT,
+    };
+    let open_res_args = D3D10DDIARG_OPENRESOURCE {
+        NumAllocations: 1,
+        pOpenAllocationInfo: &open_alloc,
+        hKMResource: D3D10DDI_HKMRESOURCE { handle: 0xBEEF_0002 },
+        pPrivateDriverData: core::ptr::null_mut(),
+        PrivateDriverDataSize: 0,
+    };
+    let mut opened_storage = vec![0u8; res_sz];
+    let h_opened = D3D10DDI_HRESOURCE {
+        pDrvPrivate: opened_storage.as_mut_ptr() as PVOID,
+    };
+    unsafe {
+        open_res(
+            h_dev,
+            &open_res_args,
+            h_opened,
+            D3D10DDI_HRTRESOURCE {
+                handle: 0xAAAA_0002usize as HANDLE,
+            },
+        );
+    }
+    let mut mapped = D3D10DDI_MAPPED_SUBRESOURCE {
+        pData: core::ptr::null_mut(),
+        RowPitch: 0,
+        DepthPitch: 0,
+    };
+    unsafe { map_res(h_dev, h_opened, 0, D3D10_DDI_MAP_WRITE, 0, &mut mapped) };
+    assert_eq!(mapped.RowPitch, 320 * 4);
+    assert_eq!(mapped.DepthPitch, 320 * 240 * 4);
+    unsafe { unmap_res(h_dev, h_opened, 0) };
+
+    // ResolveSharedResource + Present via DXGI_DDI_BASE_CALLBACKS::pfnPresentCb
+    let mut resolve_args = DXGI_DDI_ARG_RESOLVESHAREDRESOURCE {
+        hDevice: h_dev.pDrvPrivate as usize,
+        hResource: h_shared.pDrvPrivate as usize,
+    };
+    assert_eq!(
+        unsafe { (dxgi_funcs.pfnResolveSharedResource.unwrap())(&mut resolve_args) },
+        S_OK
+    );
+
+    let mut present_args = DXGI_DDI_ARG_PRESENT {
+        hDevice: h_dev.pDrvPrivate as usize,
+        hSurfaceToPresent: h_shared.pDrvPrivate as usize,
+        SrcSubResourceIndex: 0,
+        hDstResource: 0,
+        DstSubResourceIndex: 0,
+        pDXGIContext: 0x9999_8888usize as PVOID,
+        Flags: 0,
+        FlipInterval: 1,
+    };
+    assert_eq!(
+        unsafe { (dxgi_funcs.pfnPresent.unwrap())(&mut present_args) },
+        S_OK
+    );
+    assert_eq!(PRESENT_COUNT.load(Ordering::SeqCst), 1);
+    assert_eq!(PRESENT_SRC_ALLOC.load(Ordering::SeqCst), 0xCAFE_0001);
+    assert_eq!(PRESENT_CTX_PTR.load(Ordering::SeqCst), 0x55AA_1234usize);
+
+    unsafe {
+        destroy_res(h_dev, h_shared);
+        destroy_res(h_dev, h_opened);
+        (dev_funcs.pfnDestroyDevice.unwrap())(h_dev);
+    }
+    assert_eq!(DEALLOC_COUNT.load(Ordering::SeqCst), 2);
+    assert_eq!(CTX_DESTROYED.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        unsafe { (adapter_funcs.pfnCloseAdapter.unwrap())(open_args.hAdapter) },
+        S_OK
+    );
+}

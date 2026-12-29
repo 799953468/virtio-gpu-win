@@ -344,3 +344,86 @@ fn test_3d_boot_quirks_zero_runtime_sync_dma_and_async_scanout() {
     gpu.destroy_resource(res_2d).expect("destroy 2d");
     gpu.destroy_context(ctx_id).expect("destroy ctx");
 }
+
+#[test]
+fn test_cross_context_shared_3d_resource_attach_and_detach() {
+    use viogpu3d_umd::transport::{
+        escape_attach_resource, escape_create_context, escape_create_resource_3d,
+        escape_destroy_context, escape_destroy_resource, escape_detach_resource,
+        escape_transfer_from_host_3d, escape_transfer_to_host_3d, escape_wait_fence,
+    };
+
+    let (mut transport, _bus) = EmulatedKmdTransport::new();
+
+    // Process A (app) and Process B (DWM/compositor) each create their own VirGL context
+    let ctx_a = escape_create_context(&mut transport, capset::VIRGL2, "app-ctx").expect("ctx_a");
+    let ctx_b = escape_create_context(&mut transport, capset::VIRGL2, "dwm-ctx").expect("ctx_b");
+    assert_ne!(ctx_a, ctx_b);
+
+    // Process A creates a 16x4 BGRA shared 3D texture and uploads known pixels
+    let res_id = escape_create_resource_3d(
+        &mut transport,
+        ctx_a,
+        2, // Texture2d
+        PipeFormat::B8G8R8A8Unorm as u32,
+        PipeBindFlags::RENDER_TARGET | PipeBindFlags::SAMPLER_VIEW | PipeBindFlags::SHARED,
+        16,
+        4,
+        1,
+    )
+    .expect("create shared 3D texture");
+
+    let mut pixels = vec![0u8; 16 * 4 * 4];
+    for (i, b) in pixels.iter_mut().enumerate() {
+        *b = ((i * 13 + 7) & 0xFF) as u8;
+    }
+    let box3d = VirtioGpuBox {
+        x: 0,
+        y: 0,
+        z: 0,
+        w: 16,
+        h: 4,
+        d: 1,
+    };
+    let fence = escape_transfer_to_host_3d(
+        &mut transport,
+        ctx_a,
+        res_id,
+        box3d,
+        0,
+        0,
+        16 * 4,
+        16 * 4 * 4,
+        &pixels,
+    )
+    .expect("upload from ctx_a");
+    assert!(escape_wait_fence(&mut transport, fence, 1000).expect("wait upload fence"));
+
+    // Process B opens the shared resource -> attaches the same host_res_id to ctx_b
+    escape_attach_resource(&mut transport, ctx_b, res_id).expect("attach to ctx_b");
+
+    // Process A detaches (does NOT destroy while Process B holds its WDDM reference)
+    escape_detach_resource(&mut transport, ctx_a, res_id).expect("detach from ctx_a");
+
+    // Process B reads back the exact pixels rendered by Process A
+    let mut readback = vec![0u8; 16 * 4 * 4];
+    escape_transfer_from_host_3d(
+        &mut transport,
+        ctx_b,
+        res_id,
+        box3d,
+        0,
+        0,
+        16 * 4,
+        16 * 4 * 4,
+        &mut readback,
+    )
+    .expect("readback from ctx_b");
+    assert_eq!(readback, pixels);
+
+    // Final release: Process B detaches and KMD destroys the shared host resource once
+    escape_detach_resource(&mut transport, ctx_b, res_id).expect("detach from ctx_b");
+    escape_destroy_resource(&mut transport, ctx_b, res_id).expect("destroy shared res");
+    escape_destroy_context(&mut transport, ctx_b).expect("destroy ctx_b");
+    escape_destroy_context(&mut transport, ctx_a).expect("destroy ctx_a");
+}

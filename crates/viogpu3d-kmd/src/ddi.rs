@@ -1176,7 +1176,19 @@ unsafe extern "system" fn ddi_create_allocation(
                     let mut used_3d = false;
                     let mut used_blob = false;
 
-                    if priv_data.is_blob != 0 && gpu.supports_blob() {
+                    // If the UMD already created a VirtIO-GPU 3D/blob resource via Escape and is
+                    // registering it as a shareable/presentable WDDM allocation (`pfnAllocateCb`),
+                    // adopt the existing host resource so KMD ref-counted destruction owns its
+                    // lifetime across all processes that open the shared handle (`OpenResource`).
+                    if priv_data.host_res_id != 0 {
+                        if let Some(existing) = gpu.resources.get(&priv_data.host_res_id) {
+                            created_id = existing.res_id;
+                            used_3d = existing.is_3d;
+                            used_blob = existing.is_blob;
+                        }
+                    }
+
+                    if created_id == 0 && priv_data.is_blob != 0 && gpu.supports_blob() {
                         if let Ok(id) = gpu.create_blob(
                             priv_data.ctx_id,
                             priv_data.blob_mem,
@@ -1188,7 +1200,7 @@ unsafe extern "system" fn ddi_create_allocation(
                             used_blob = true;
                             used_3d = true;
                         }
-                    } else if priv_data.is_3d != 0 && gpu.supports_virgl() {
+                    } else if created_id == 0 && priv_data.is_3d != 0 && gpu.supports_virgl() {
                         if let Ok(id) = gpu.create_resource_3d(
                             priv_data.ctx_id,
                             priv_data.target,

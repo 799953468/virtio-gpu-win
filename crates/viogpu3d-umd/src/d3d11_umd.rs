@@ -14,15 +14,15 @@ use virtio_gpu_proto::virgl::{
     VirglViewport,
 };
 use wddm_sys::nt::{
-    BOOL, DXGI_ERROR_UNSUPPORTED, E_INVALIDARG, HRESULT, PVOID, RECT, SIZE_T, S_OK, UINT,
+    BOOL, DXGI_ERROR_UNSUPPORTED, E_INVALIDARG, HANDLE, HRESULT, PVOID, RECT, SIZE_T, S_OK, UINT,
 };
 use wddm_sys::umd::*;
 
 use crate::dxbc_to_tgsi::{translate_dxbc_to_tgsi, ShaderTranslateError};
 use crate::transport::{
-    escape_create_context, escape_create_resource_3d, escape_destroy_context,
-    escape_destroy_resource, escape_flush_scanout, escape_submit_3d,
-    escape_transfer_from_host_3d, escape_transfer_to_host_3d, escape_wait_fence,
+    escape_attach_resource, escape_create_context, escape_create_resource_3d,
+    escape_destroy_context, escape_destroy_resource, escape_detach_resource, escape_flush_scanout,
+    escape_submit_3d, escape_transfer_from_host_3d, escape_transfer_to_host_3d, escape_wait_fence,
     D3dkmtTransport, EscapeTransport, WddmCallbackTransport,
 };
 
@@ -37,6 +37,11 @@ pub struct UmdAdapter {
 /// Per-resource UMD metadata + lazily-allocated CPU shadow backing (for Map/Unmap, UpdateSubresource, Staging readback).
 pub struct UmdResource {
     pub host_res_id: u32,
+    pub h_rt_res: HANDLE,
+    pub km_alloc_handle: D3DKMT_HANDLE,
+    pub km_resource_handle: D3DKMT_HANDLE,
+    pub kmd_owns_host_res: bool,
+    pub is_primary: bool,
     pub dimension: u32,
     pub target: PipeTextureTarget,
     pub dxgi_format: DxgiFormat,
@@ -64,6 +69,10 @@ impl UmdResource {
 /// D3D11 Device context translating D3D11 commands into VirGL command streams.
 pub struct UmdDevice {
     pub transport: Box<dyn EscapeTransport>,
+    pub h_rt_device: HANDLE,
+    pub kt_callbacks: *const D3DDDI_DEVICECALLBACKS,
+    pub dxgi_callbacks: *const DXGI_DDI_BASE_CALLBACKS,
+    pub h_kmt_context: HANDLE,
     pub ctx_id: u32,
     pub sub_ctx_id: u32,
     pub encoder: VirglEncoder,
@@ -85,6 +94,10 @@ impl UmdDevice {
         encoder.set_sub_ctx(1);
         Ok(Self {
             transport,
+            h_rt_device: core::ptr::null_mut(),
+            kt_callbacks: core::ptr::null(),
+            dxgi_callbacks: core::ptr::null(),
+            h_kmt_context: core::ptr::null_mut(),
             ctx_id,
             sub_ctx_id: 1,
             encoder,
@@ -349,6 +362,20 @@ impl UmdDevice {
 impl Drop for UmdDevice {
     fn drop(&mut self) {
         let _ = self.flush();
+        if !self.h_kmt_context.is_null()
+            && !self.kt_callbacks.is_null()
+            && !self.h_rt_device.is_null()
+        {
+            unsafe {
+                if let Some(destroy_ctx) = (*self.kt_callbacks).pfnDestroyContextCb {
+                    let req = D3DDDICB_DESTROYCONTEXT {
+                        hContext: self.h_kmt_context,
+                    };
+                    let _ = destroy_ctx(self.h_rt_device, &req);
+                }
+            }
+            self.h_kmt_context = core::ptr::null_mut();
+        }
         let res_list = core::mem::take(&mut self.resources);
         for res_id in res_list {
             let _ = escape_destroy_resource(self.transport.as_mut(), self.ctx_id, res_id);
@@ -541,11 +568,10 @@ pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
     }
 
     // When invoked by the real Windows D3D11/DXGI runtime (`pAdapterCallbacks != NULL`),
-    // enable hardware D3D11-over-VirGL acceleration by default for all user applications unless:
+    // enable hardware D3D11-over-VirGL acceleration by default for all processes (including
+    // DWM / RDP compositor shells via WDDM shared allocations & DXGI PresentCb) unless:
     //   1. Explicitly disabled via emergency kill switch `VIOGPU_DISABLE_D3D11_UMD=1`.
-    //   2. Running inside Windows desktop compositor shells (`dwm.exe`/`LogonUI.exe`), which
-    //      require cross-process WDDM shared-surface / IddCx swapchain interop (override with
-    //      `VIOGPU_ENABLE_DWM_UMD=1` for testing).
+    //   2. Running inside desktop compositor shells with `VIOGPU_DISABLE_DWM_UMD=1` set.
     //   3. The host VirtIO-GPU does not advertise 3D VirGL (`VIRTIO_GPU_F_VIRGL`).
     if !(*args).pAdapterCallbacks.is_null() {
         let disabled = std::env::var("VIOGPU_DISABLE_D3D11_UMD")
@@ -555,10 +581,10 @@ pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
             return DXGI_ERROR_UNSUPPORTED;
         }
         if is_desktop_compositor_shell_process() {
-            let allow_dwm = std::env::var("VIOGPU_ENABLE_DWM_UMD")
+            let disable_dwm = std::env::var("VIOGPU_DISABLE_DWM_UMD")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            if !allow_dwm {
+            if disable_dwm {
                 return DXGI_ERROR_UNSUPPORTED;
             }
         }
@@ -708,7 +734,7 @@ unsafe extern "system" fn umd_create_device(
         (*args).pKTCallbacks,
     ));
 
-    let dev = match UmdDevice::new(transport) {
+    let mut dev = match UmdDevice::new(transport) {
         Ok(d) => Box::new(d),
         Err(_) => {
             // Fall back to an offline device context (ctx_id = 0) if runtime callbacks are stubbed
@@ -718,6 +744,10 @@ unsafe extern "system" fn umd_create_device(
                     (*args).hRTDevice.handle,
                     (*args).pKTCallbacks,
                 )),
+                h_rt_device: core::ptr::null_mut(),
+                kt_callbacks: core::ptr::null(),
+                dxgi_callbacks: core::ptr::null(),
+                h_kmt_context: core::ptr::null_mut(),
                 ctx_id: 0,
                 sub_ctx_id: 1,
                 encoder: VirglEncoder::new(),
@@ -731,6 +761,24 @@ unsafe extern "system" fn umd_create_device(
             })
         }
     };
+
+    dev.h_rt_device = (*args).hRTDevice.handle;
+    dev.kt_callbacks = (*args).pKTCallbacks;
+    dev.dxgi_callbacks = (*args).DXGIBaseDDI.pDXGIBaseCallbacks;
+
+    // Create a lightweight WDDM scheduler context on Node 0 so `DXGI_DDI_BASE_CALLBACKS::pfnPresentCb`
+    // can submit kernel present notifications (`D3DKMTPresent` -> `DxgkDdiPresent`) to `dxgkrnl` / DWM.
+    if !dev.kt_callbacks.is_null() && !dev.h_rt_device.is_null() {
+        if let Some(create_ctx_cb) = (*dev.kt_callbacks).pfnCreateContextCb {
+            let mut ctx_cb: D3DDDICB_CREATECONTEXT = core::mem::zeroed();
+            ctx_cb.NodeOrdinal = 0;
+            ctx_cb.EngineAffinity = 1;
+            let hr = create_ctx_cb(dev.h_rt_device, &mut ctx_cb);
+            if hr == S_OK && !ctx_cb.hContext.is_null() {
+                dev.h_kmt_context = ctx_cb.hContext;
+            }
+        }
+    }
 
     let slot = (*args).hDrvDevice.pDrvPrivate as *mut *mut UmdDevice;
     *slot = Box::into_raw(dev);
@@ -899,8 +947,35 @@ unsafe extern "system" fn dxgi_present(args: *mut DXGI_DDI_ARG_PRESENT) -> HRESU
         let h_src = D3D10DDI_HRESOURCE {
             pDrvPrivate: p.hSurfaceToPresent as PVOID,
         };
+        let h_dst = D3D10DDI_HRESOURCE {
+            pDrvPrivate: p.hDstResource as PVOID,
+        };
+        let dst_km_alloc = get_res(h_dst).map_or(0, |d| d.km_alloc_handle);
         if let Some(src) = get_res(h_src) {
-            if src.host_res_id != 0 {
+            let mut presented_via_cb = false;
+            if !dev.dxgi_callbacks.is_null()
+                && !dev.h_rt_device.is_null()
+                && !p.pDXGIContext.is_null()
+                && src.km_alloc_handle != 0
+            {
+                if let Some(present_cb_fn) = (*dev.dxgi_callbacks).pfnPresentCb {
+                    let mut present_cb: DXGIDDICB_PRESENT = core::mem::zeroed();
+                    present_cb.hSrcAllocation = src.km_alloc_handle;
+                    present_cb.hDstAllocation = dst_km_alloc;
+                    present_cb.pDXGIContext = p.pDXGIContext;
+                    present_cb.hContext = dev.h_kmt_context;
+                    let hr = present_cb_fn(dev.h_rt_device, &mut present_cb);
+                    if hr == S_OK {
+                        presented_via_cb = true;
+                    } else if umd_trace_enabled() {
+                        eprintln!(
+                            "[viogpu3d_umd] pfnPresentCb returned 0x{:08X} (src_km={} dst_km={} hCtx={:p})",
+                            hr as u32, src.km_alloc_handle, dst_km_alloc, dev.h_kmt_context
+                        );
+                    }
+                }
+            }
+            if (!presented_via_cb || src.is_primary) && src.host_res_id != 0 {
                 let rect = VirtioGpuRect {
                     x: 0,
                     y: 0,
@@ -928,7 +1003,40 @@ unsafe extern "system" fn dxgi_blt(args: *mut DXGI_DDI_ARG_BLT) -> HRESULT {
     let h_src = D3D10DDI_HRESOURCE {
         pDrvPrivate: b.hSrcResource as PVOID,
     };
-    umd_resource_copy(h_dev, h_dst, h_src);
+    if b.DstRight > b.DstLeft && b.DstBottom > b.DstTop {
+        let req_w = b.DstRight - b.DstLeft;
+        let req_h = b.DstBottom - b.DstTop;
+        if let (Some(dev), Some(dst), Some(src)) = (get_dev(h_dev), get_res(h_dst), get_res(h_src))
+        {
+            let w = req_w
+                .min(src.width)
+                .min(dst.width.saturating_sub(b.DstLeft))
+                .max(1);
+            let h = req_h
+                .min(src.height)
+                .min(dst.height.saturating_sub(b.DstTop))
+                .max(1);
+            if dst.host_res_id != 0 && src.host_res_id != 0 {
+                dev.encoder.resource_copy_region(
+                    dst.host_res_id,
+                    b.DstSubresource,
+                    b.DstLeft,
+                    b.DstTop,
+                    0,
+                    src.host_res_id,
+                    b.SrcSubresource,
+                    0,
+                    0,
+                    0,
+                    w,
+                    h,
+                    1,
+                );
+            }
+        }
+    } else {
+        umd_resource_copy(h_dev, h_dst, h_src);
+    }
     if let Some(dev) = get_dev(h_dev) {
         let _ = dev.finish(2000);
     }
@@ -966,7 +1074,18 @@ unsafe extern "system" fn dxgi_rotate_resource_identities(_args: PVOID) -> HRESU
     S_OK
 }
 
-unsafe extern "system" fn dxgi_resolve_shared_resource(_args: PVOID) -> HRESULT {
+unsafe extern "system" fn dxgi_resolve_shared_resource(
+    args: *mut DXGI_DDI_ARG_RESOLVESHAREDRESOURCE,
+) -> HRESULT {
+    if !args.is_null() {
+        let r = &*args;
+        let h_dev = D3D10DDI_HDEVICE {
+            pDrvPrivate: r.hDevice as PVOID,
+        };
+        if let Some(dev) = get_dev(h_dev) {
+            let _ = dev.finish(2000);
+        }
+    }
     S_OK
 }
 
@@ -985,7 +1104,7 @@ unsafe extern "system" fn umd_create_resource(
     h_dev: D3D10DDI_HDEVICE,
     args: *const D3D11DDIARG_CREATERESOURCE,
     h_res: D3D10DDI_HRESOURCE,
-    _h_rt_res: D3D10DDI_HRTRESOURCE,
+    h_rt_res: D3D10DDI_HRTRESOURCE,
 ) {
     if args.is_null() || h_res.pDrvPrivate.is_null() {
         return;
@@ -996,7 +1115,8 @@ unsafe extern "system" fn umd_create_resource(
     };
 
     let desc = &*args;
-    if !desc.pPrimaryDesc.is_null() {
+    let is_primary = !desc.pPrimaryDesc.is_null();
+    if is_primary {
         // Prefer copy/blt presentation style so RDP & windowed DXGI swapchains never require hardware flip.
         (*desc.pPrimaryDesc).DriverFlags |= DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
     }
@@ -1026,7 +1146,10 @@ unsafe extern "system" fn umd_create_resource(
     let (row_pitch, num_rows) = if target == PipeTextureTarget::Buffer {
         (width, 1u32)
     } else if pipe_fmt.is_block_compressed() {
-        (width.div_ceil(4).max(1).saturating_mul(bpp), height.div_ceil(4).max(1))
+        (
+            width.div_ceil(4).max(1).saturating_mul(bpp),
+            height.div_ceil(4).max(1),
+        )
     } else {
         (width.saturating_mul(bpp), height)
     };
@@ -1034,7 +1157,7 @@ unsafe extern "system" fn umd_create_resource(
     let total_bytes = (depth_pitch as usize).saturating_mul(depth as usize).max(1);
     let pipe_bind = map_d3d11_bind_flags(desc.BindFlags, desc.ResourceDimension);
 
-    let host_res_id = if dev.ctx_id != 0 {
+    let mut host_res_id = if dev.ctx_id != 0 {
         escape_create_resource_3d(
             dev.transport.as_mut(),
             dev.ctx_id,
@@ -1049,6 +1172,100 @@ unsafe extern "system" fn umd_create_resource(
     } else {
         0
     };
+
+    // Register shareable, presentable, remote (RDP), cross-adapter, or primary surfaces with
+    // `dxgkrnl.sys` via `pfnAllocateCb` so `IDXGIResource::GetSharedHandle`, cross-process
+    // `OpenResource`, and `DXGI_DDI_BASE_CALLBACKS::pfnPresentCb` work seamlessly (including DWM).
+    let is_present = (desc.BindFlags & D3D10_DDI_BIND_PRESENT) != 0;
+    let is_shared = (desc.MiscFlags
+        & (D3D10_DDI_RESOURCE_MISC_SHARED
+            | D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT
+            | D3D11_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX
+            | D3D11_DDI_RESOURCE_MISC_GDI_COMPATIBLE
+            | D3D10_DDI_RESOURCE_MISC_REMOTE
+            | D3DWDDM1_3DDI_RESOURCE_MISC_CROSS_ADAPTER
+            | D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE))
+        != 0;
+    let mut km_alloc_handle: D3DKMT_HANDLE = 0;
+    let mut km_resource_handle: D3DKMT_HANDLE = 0;
+    let mut kmd_owns_host_res = false;
+
+    if (is_primary || is_present || is_shared)
+        && !dev.kt_callbacks.is_null()
+        && !dev.h_rt_device.is_null()
+    {
+        if let Some(alloc_cb_fn) = (*dev.kt_callbacks).pfnAllocateCb {
+            let mut priv_data = viogpu_abi::ViogpuAllocationPrivateData {
+                magic: viogpu_abi::VIOGPU_ABI_MAGIC,
+                version: viogpu_abi::VIOGPU_ABI_VERSION,
+                flags: 0,
+                target: target as u32,
+                pipe_format: pipe_fmt as u32,
+                bind_flags: pipe_bind,
+                width,
+                height,
+                depth,
+                array_size: desc.ArraySize.max(1),
+                mip_levels: desc.MipLevels.max(1),
+                sample_count: desc.SampleDesc.Count,
+                pitch: row_pitch,
+                is_primary: u32::from(is_primary),
+                is_3d: 1,
+                is_blob: 0,
+                blob_mem: 0,
+                blob_flags: 0,
+                blob_id: 0,
+                byte_size: total_bytes as u64,
+                host_res_id,
+                ctx_id: dev.ctx_id,
+            };
+
+            // Use `D3DDDI_ALLOCATIONINFO2` (96 bytes; prefix 0..40 is identical to `D3DDDI_ALLOCATIONINFO`)
+            // so both WDDM 1.x and WDDM 2.0 runtimes can safely read/write the single allocation entry.
+            let mut alloc_info: D3DDDI_ALLOCATIONINFO2 = core::mem::zeroed();
+            alloc_info.pPrivateDriverData =
+                (&mut priv_data as *mut viogpu_abi::ViogpuAllocationPrivateData) as PVOID;
+            alloc_info.PrivateDriverDataSize =
+                size_of::<viogpu_abi::ViogpuAllocationPrivateData>() as UINT;
+
+            let mut alloc_cb = D3DDDICB_ALLOCATE {
+                pPrivateDriverData: core::ptr::null(),
+                PrivateDriverDataSize: 0,
+                hResource: h_rt_res.handle,
+                hKMResource: 0,
+                NumAllocations: 1,
+                pAllocationInfo: (&mut alloc_info as *mut D3DDDI_ALLOCATIONINFO2)
+                    as *mut D3DDDI_ALLOCATIONINFO,
+            };
+
+            let mut hr = alloc_cb_fn(dev.h_rt_device, &mut alloc_cb);
+            if hr != S_OK && is_primary {
+                alloc_info.VidPnSourceId = (*desc.pPrimaryDesc).VidPnSourceId;
+                alloc_info.Flags = 1; // Primary
+                hr = alloc_cb_fn(dev.h_rt_device, &mut alloc_cb);
+            }
+            if hr == S_OK && alloc_info.hAllocation != 0 {
+                km_alloc_handle = alloc_info.hAllocation;
+                km_resource_handle = alloc_cb.hKMResource;
+                if host_res_id == 0 && priv_data.host_res_id != 0 {
+                    host_res_id = priv_data.host_res_id;
+                    if dev.ctx_id != 0 {
+                        let _ = escape_attach_resource(
+                            dev.transport.as_mut(),
+                            dev.ctx_id,
+                            host_res_id,
+                        );
+                    }
+                }
+                kmd_owns_host_res = true;
+            } else if umd_trace_enabled() {
+                eprintln!(
+                    "[viogpu3d_umd] pfnAllocateCb returned 0x{:08X} (w={} h={} primary={} present={} shared={})",
+                    hr as u32, width, height, is_primary, is_present, is_shared
+                );
+            }
+        }
+    }
 
     let mut shadow = Vec::new();
     if !desc.pInitialDataUP.is_null() {
@@ -1087,6 +1304,11 @@ unsafe extern "system" fn umd_create_resource(
 
     let res = Box::new(UmdResource {
         host_res_id,
+        h_rt_res: h_rt_res.handle,
+        km_alloc_handle,
+        km_resource_handle,
+        kmd_owns_host_res,
+        is_primary,
         dimension: desc.ResourceDimension,
         target,
         dxgi_format: dxgi_fmt,
@@ -1110,48 +1332,149 @@ unsafe extern "system" fn umd_create_resource(
 
 unsafe extern "system" fn umd_open_resource(
     h_dev: D3D10DDI_HDEVICE,
-    _args: PVOID,
+    args: *const D3D10DDIARG_OPENRESOURCE,
     h_res: D3D10DDI_HRESOURCE,
-    _h_rt_res: D3D10DDI_HRTRESOURCE,
+    h_rt_res: D3D10DDI_HRTRESOURCE,
 ) {
     if h_res.pDrvPrivate.is_null() {
         return;
     }
-    let width = 256u32;
-    let height = 256u32;
-    let row_pitch = width * 4;
-    let depth_pitch = row_pitch * height;
-    let host_res_id = if let Some(dev) = get_dev(h_dev) {
-        if dev.ctx_id != 0 {
-            escape_create_resource_3d(
-                dev.transport.as_mut(),
-                dev.ctx_id,
-                PipeTextureTarget::Texture2d as u32,
-                PipeFormat::B8G8R8A8Unorm as u32,
-                PipeBindFlags::RENDER_TARGET | PipeBindFlags::SAMPLER_VIEW | PipeBindFlags::SHARED,
-                width,
-                height,
-                1,
-            )
-            .unwrap_or(0)
+
+    let mut host_res_id = 0u32;
+    let mut km_alloc_handle: D3DKMT_HANDLE = 0;
+    let mut km_resource_handle: D3DKMT_HANDLE = 0;
+    let mut kmd_owns_host_res = false;
+    let mut is_primary = false;
+    let mut target = PipeTextureTarget::Texture2d;
+    let mut pipe_format = PipeFormat::B8G8R8A8Unorm;
+    let mut dxgi_format = DxgiFormat::B8G8R8A8Unorm;
+    let mut width = 256u32;
+    let mut height = 256u32;
+    let mut depth = 1u32;
+    let mut row_pitch = width * 4;
+    let mut depth_pitch = row_pitch * height;
+    let mut byte_size = depth_pitch as usize;
+    let mut opened_from_priv_data = false;
+
+    if !args.is_null() {
+        let oa = &*args;
+        km_resource_handle = oa.hKMResource.handle;
+        if oa.NumAllocations >= 1 && !oa.pOpenAllocationInfo.is_null() {
+            // Element `[0]` has identical field offsets in `D3DDDI_OPENALLOCATIONINFO` and
+            // `D3DDDI_OPENALLOCATIONINFO2`.
+            let info0 = &*oa.pOpenAllocationInfo;
+            km_alloc_handle = info0.hAllocation;
+            if !info0.pPrivateDriverData.is_null()
+                && (info0.PrivateDriverDataSize as usize)
+                    >= size_of::<viogpu_abi::ViogpuAllocationPrivateData>()
+            {
+                let priv_data = core::ptr::read_unaligned(
+                    info0.pPrivateDriverData as *const viogpu_abi::ViogpuAllocationPrivateData,
+                );
+                if priv_data.magic == viogpu_abi::VIOGPU_ABI_MAGIC {
+                    opened_from_priv_data = true;
+                    host_res_id = priv_data.host_res_id;
+                    is_primary = priv_data.is_primary != 0;
+                    target = PipeTextureTarget::from_u32(priv_data.target);
+                    pipe_format =
+                        PipeFormat::from_u32(priv_data.pipe_format).unwrap_or(PipeFormat::B8G8R8A8Unorm);
+                    dxgi_format = pipe_format.to_dxgi_format();
+                    width = priv_data.width.max(1);
+                    height = priv_data.height.max(1);
+                    depth = priv_data.depth.max(1);
+                    let bpp = pipe_format.bytes_per_pixel().max(1);
+                    let (calc_rp, num_rows) = if target == PipeTextureTarget::Buffer {
+                        (width, 1u32)
+                    } else if pipe_format.is_block_compressed() {
+                        (
+                            width.div_ceil(4).max(1).saturating_mul(bpp),
+                            height.div_ceil(4).max(1),
+                        )
+                    } else {
+                        (width.saturating_mul(bpp), height)
+                    };
+                    row_pitch = if priv_data.pitch > 0 {
+                        priv_data.pitch
+                    } else {
+                        calc_rp
+                    };
+                    depth_pitch = row_pitch.saturating_mul(num_rows);
+                    byte_size = if priv_data.byte_size > 0 {
+                        priv_data.byte_size as usize
+                    } else {
+                        (depth_pitch as usize).saturating_mul(depth as usize).max(1)
+                    };
+                    kmd_owns_host_res = true;
+
+                    if host_res_id != 0 {
+                        if let Some(dev) = get_dev(h_dev) {
+                            if dev.ctx_id != 0 {
+                                let _ = escape_attach_resource(
+                                    dev.transport.as_mut(),
+                                    dev.ctx_id,
+                                    host_res_id,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !opened_from_priv_data {
+        host_res_id = if let Some(dev) = get_dev(h_dev) {
+            if dev.ctx_id != 0 {
+                escape_create_resource_3d(
+                    dev.transport.as_mut(),
+                    dev.ctx_id,
+                    PipeTextureTarget::Texture2d as u32,
+                    PipeFormat::B8G8R8A8Unorm as u32,
+                    PipeBindFlags::RENDER_TARGET
+                        | PipeBindFlags::SAMPLER_VIEW
+                        | PipeBindFlags::SHARED,
+                    width,
+                    height,
+                    1,
+                )
+                .unwrap_or(0)
+            } else {
+                0
+            }
         } else {
             0
+        };
+    }
+
+    let dimension = match target {
+        PipeTextureTarget::Buffer => D3D10DDIRESOURCE_BUFFER,
+        PipeTextureTarget::Texture1d | PipeTextureTarget::Texture1dArray => {
+            D3D10DDIRESOURCE_TEXTURE1D
         }
-    } else {
-        0
+        PipeTextureTarget::Texture3d => D3D10DDIRESOURCE_TEXTURE3D,
+        PipeTextureTarget::TextureCube | PipeTextureTarget::TextureCubeArray => {
+            D3D10DDIRESOURCE_TEXTURECUBE
+        }
+        _ => D3D10DDIRESOURCE_TEXTURE2D,
     };
+
     let res = Box::new(UmdResource {
         host_res_id,
-        dimension: D3D10DDIRESOURCE_TEXTURE2D,
-        target: PipeTextureTarget::Texture2d,
-        dxgi_format: DxgiFormat::B8G8R8A8Unorm,
-        pipe_format: PipeFormat::B8G8R8A8Unorm,
+        h_rt_res: h_rt_res.handle,
+        km_alloc_handle,
+        km_resource_handle,
+        kmd_owns_host_res,
+        is_primary,
+        dimension,
+        target,
+        dxgi_format,
+        pipe_format,
         width,
         height,
-        depth: 1,
+        depth,
         row_pitch,
         depth_pitch,
-        byte_size: depth_pitch as usize,
+        byte_size,
         shadow: Vec::new(),
         mapped_for_write: false,
     });
@@ -1170,10 +1493,45 @@ unsafe extern "system" fn umd_destroy_resource(
     if !ptr.is_null() {
         let res = Box::from_raw(ptr);
         *slot = core::ptr::null_mut();
-        if res.host_res_id != 0 {
-            if let Some(dev) = get_dev(h_dev) {
+        if let Some(dev) = get_dev(h_dev) {
+            if res.host_res_id != 0 {
                 let _ = dev.flush();
-                let _ = escape_destroy_resource(dev.transport.as_mut(), dev.ctx_id, res.host_res_id);
+                if res.kmd_owns_host_res {
+                    // Leave host resource alive for any other process holding the shared handle;
+                    // `dxgkrnl` will invoke `DxgkDdiDestroyAllocation` once the last reference closes.
+                    if dev.ctx_id != 0 {
+                        let _ = escape_detach_resource(
+                            dev.transport.as_mut(),
+                            dev.ctx_id,
+                            res.host_res_id,
+                        );
+                    }
+                } else {
+                    let _ =
+                        escape_destroy_resource(dev.transport.as_mut(), dev.ctx_id, res.host_res_id);
+                }
+            }
+            if res.km_alloc_handle != 0
+                && !dev.kt_callbacks.is_null()
+                && !dev.h_rt_device.is_null()
+            {
+                if let Some(dealloc_cb_fn) = (*dev.kt_callbacks).pfnDeallocateCb {
+                    let handle_list = [res.km_alloc_handle];
+                    let dealloc = if !res.h_rt_res.is_null() {
+                        D3DDDICB_DEALLOCATE {
+                            hResource: res.h_rt_res,
+                            NumAllocations: 0,
+                            HandleList: core::ptr::null(),
+                        }
+                    } else {
+                        D3DDDICB_DEALLOCATE {
+                            hResource: core::ptr::null_mut(),
+                            NumAllocations: 1,
+                            HandleList: handle_list.as_ptr(),
+                        }
+                    };
+                    let _ = dealloc_cb_fn(dev.h_rt_device, &dealloc);
+                }
             }
         }
     }

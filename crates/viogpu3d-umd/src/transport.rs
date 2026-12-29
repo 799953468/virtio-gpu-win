@@ -352,6 +352,50 @@ pub fn escape_destroy_resource(
     transport.escape(slice)
 }
 
+pub fn escape_attach_resource(
+    transport: &mut dyn EscapeTransport,
+    ctx_id: u32,
+    res_id: u32,
+) -> Result<(), ViogpuStatus> {
+    let mut req = ViogpuEscapeResourceOp {
+        header: ViogpuEscapeHeader::new(
+            ViogpuEscapeOpcode::AttachResource,
+            size_of::<ViogpuEscapeResourceOp>() as u32,
+        ),
+        ctx_id,
+        res_id,
+    };
+    let slice = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut req as *mut ViogpuEscapeResourceOp) as *mut u8,
+            size_of::<ViogpuEscapeResourceOp>(),
+        )
+    };
+    transport.escape(slice)
+}
+
+pub fn escape_detach_resource(
+    transport: &mut dyn EscapeTransport,
+    ctx_id: u32,
+    res_id: u32,
+) -> Result<(), ViogpuStatus> {
+    let mut req = ViogpuEscapeResourceOp {
+        header: ViogpuEscapeHeader::new(
+            ViogpuEscapeOpcode::DetachResource,
+            size_of::<ViogpuEscapeResourceOp>() as u32,
+        ),
+        ctx_id,
+        res_id,
+    };
+    let slice = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut req as *mut ViogpuEscapeResourceOp) as *mut u8,
+            size_of::<ViogpuEscapeResourceOp>(),
+        )
+    };
+    transport.escape(slice)
+}
+
 pub fn escape_submit_3d(
     transport: &mut dyn EscapeTransport,
     ctx_id: u32,

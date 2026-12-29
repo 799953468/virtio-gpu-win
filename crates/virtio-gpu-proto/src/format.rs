@@ -161,6 +161,7 @@ impl PipeFormat {
             6 => Some(Self::B4G4R4A4Unorm),
             7 => Some(Self::B5G6R5Unorm),
             8 => Some(Self::R10G10B10A2Unorm),
+            10 => Some(Self::A8Unorm),
             16 => Some(Self::Z16Unorm),
             18 => Some(Self::Z32Float),
             19 => Some(Self::Z24UnormS8Uint),
@@ -203,6 +204,55 @@ impl PipeFormat {
             255 => Some(Self::BptcRgbaUnorm),
             256 => Some(Self::BptcSrgba),
             _ => None,
+        }
+    }
+
+    pub const fn to_dxgi_format(self) -> DxgiFormat {
+        match self {
+            Self::B8G8R8A8Unorm => DxgiFormat::B8G8R8A8Unorm,
+            Self::B8G8R8X8Unorm => DxgiFormat::B8G8R8X8Unorm,
+            Self::B8G8R8A8Srgb => DxgiFormat::B8G8R8A8UnormSrgb,
+            Self::B8G8R8X8Srgb => DxgiFormat::B8G8R8X8UnormSrgb,
+            Self::R8G8B8A8Unorm => DxgiFormat::R8G8B8A8Unorm,
+            Self::R8G8B8A8Srgb => DxgiFormat::R8G8B8A8UnormSrgb,
+            Self::R8G8B8A8Uint => DxgiFormat::R8G8B8A8Uint,
+            Self::R16G16B16A16Float => DxgiFormat::R16G16B16A16Float,
+            Self::R16G16B16A16Uint => DxgiFormat::R16G16B16A16Uint,
+            Self::R32G32B32A32Float => DxgiFormat::R32G32B32A32Float,
+            Self::R32G32B32A32Uint => DxgiFormat::R32G32B32A32Uint,
+            Self::R32G32B32A32Sint => DxgiFormat::R32G32B32A32Sint,
+            Self::R32G32B32Float => DxgiFormat::R32G32B32Float,
+            Self::R32G32B32Uint => DxgiFormat::R32G32B32Uint,
+            Self::R32G32B32Sint => DxgiFormat::R32G32B32Sint,
+            Self::R32G32Float => DxgiFormat::R32G32Float,
+            Self::R32G32Uint => DxgiFormat::R32G32Uint,
+            Self::R32G32Sint => DxgiFormat::R32G32Sint,
+            Self::R32Float => DxgiFormat::R32Float,
+            Self::R32Uint => DxgiFormat::R32Uint,
+            Self::R32Sint => DxgiFormat::R32Sint,
+            Self::R16G16Float => DxgiFormat::R16G16Float,
+            Self::R16G16Uint => DxgiFormat::R16G16Uint,
+            Self::R16Float => DxgiFormat::R16Float,
+            Self::R16Uint => DxgiFormat::R16Uint,
+            Self::R8G8Unorm => DxgiFormat::R8G8Unorm,
+            Self::R8G8Uint => DxgiFormat::R8G8Uint,
+            Self::R8Unorm => DxgiFormat::R8Unorm,
+            Self::R8Uint => DxgiFormat::R8Uint,
+            Self::A8Unorm => DxgiFormat::A8Unorm,
+            Self::R10G10B10A2Unorm => DxgiFormat::R10G10B10A2Unorm,
+            Self::R11G11B10Float => DxgiFormat::R11G11B10Float,
+            Self::B5G6R5Unorm => DxgiFormat::B5G6R5Unorm,
+            Self::B5G5R5A1Unorm => DxgiFormat::B5G5R5A1Unorm,
+            Self::Z16Unorm => DxgiFormat::D16Unorm,
+            Self::Z32Float => DxgiFormat::D32Float,
+            Self::Z24UnormS8Uint => DxgiFormat::D24UnormS8Uint,
+            Self::Z32FloatS8X24Uint => DxgiFormat::D32FloatS8X24Uint,
+            Self::Dxt1Rgb | Self::Dxt1Rgba => DxgiFormat::Bc1Unorm,
+            Self::Dxt3Rgba => DxgiFormat::Bc2Unorm,
+            Self::Dxt5Rgba => DxgiFormat::Bc3Unorm,
+            Self::BptcRgbaUnorm => DxgiFormat::Bc7Unorm,
+            Self::BptcSrgba => DxgiFormat::Bc7UnormSrgb,
+            _ => DxgiFormat::B8G8R8A8Unorm,
         }
     }
 }
@@ -370,6 +420,23 @@ pub enum PipeTextureTarget {
     Texture1dArray = 6,
     Texture2dArray = 7,
     TextureCubeArray = 8,
+}
+
+impl PipeTextureTarget {
+    pub const fn from_u32(val: u32) -> Self {
+        match val {
+            0 => Self::Buffer,
+            1 => Self::Texture1d,
+            2 => Self::Texture2d,
+            3 => Self::Texture3d,
+            4 => Self::TextureCube,
+            5 => Self::TextureRect,
+            6 => Self::Texture1dArray,
+            7 => Self::Texture2dArray,
+            8 => Self::TextureCubeArray,
+            _ => Self::Texture2d,
+        }
+    }
 }
 
 /// Gallium3D / VirGL resource bind flags (`VIRGL_BIND_*` / `PIPE_BIND_*`).

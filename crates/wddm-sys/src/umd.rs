@@ -48,6 +48,17 @@ pub const D3D10_DDI_BIND_DEPTH_STENCIL: u32 = 0x0000_0040;
 pub const D3D10_DDI_BIND_PRESENT: u32 = 0x0000_0080;
 pub const D3D11_DDI_BIND_UNORDERED_ACCESS: u32 = 0x0000_0100;
 
+// `D3D10_DDI_RESOURCE_MISC_FLAG` values (from `d3d10umddi.h`)
+pub const D3D10_DDI_RESOURCE_MISC_SHARED: u32 = 0x0000_0002;
+pub const D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT: u32 = 0x0000_0008;
+pub const D3D11_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX: u32 = 0x0000_0100;
+pub const D3D11_DDI_RESOURCE_MISC_GDI_COMPATIBLE: u32 = 0x0000_0200;
+pub const D3D10_DDI_RESOURCE_MISC_REMOTE: u32 = 0x0000_0400;
+pub const D3DWDDM1_3DDI_RESOURCE_MISC_CROSS_ADAPTER: u32 = 0x0000_2000;
+pub const D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE: u32 = 0x0002_0000;
+
+pub const D3DDDI_MAX_BROADCAST_CONTEXT: usize = 64;
+
 // `D3D10_DDI_MAP` values
 pub const D3D10_DDI_MAP_READ: u32 = 1;
 pub const D3D10_DDI_MAP_WRITE: u32 = 2;
@@ -430,6 +441,145 @@ pub struct DXGI_DDI_ARG_QUERYRESOURCERESIDENCY {
     pub Resources: SIZE_T,
 }
 
+/// `DXGI_DDI_ARG_RESOLVESHAREDRESOURCE` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DXGI_DDI_ARG_RESOLVESHAREDRESOURCE {
+    pub hDevice: DXGI_DDI_HDEVICE,
+    pub hResource: DXGI_DDI_HRESOURCE,
+}
+
+/// `DXGIDDICB_PRESENT` (592 bytes on WDK 10.0.26100).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DXGIDDICB_PRESENT {
+    pub hSrcAllocation: D3DKMT_HANDLE,
+    pub hDstAllocation: D3DKMT_HANDLE,
+    pub pDXGIContext: PVOID,
+    pub hContext: HANDLE,
+    pub BroadcastContextCount: UINT,
+    pub BroadcastContext: [HANDLE; D3DDDI_MAX_BROADCAST_CONTEXT],
+    pub BroadcastSrcAllocation: *mut D3DKMT_HANDLE,
+    pub BroadcastDstAllocation: *mut D3DKMT_HANDLE,
+    pub PrivateDriverDataSize: UINT,
+    pub pPrivateDriverData: PVOID,
+    pub bOptimizeForComposition: BOOLEAN,
+    pub SyncIntervalOverrideValid: BOOL,
+    pub SyncIntervalOverride: UINT,
+}
+
+/// `DXGI_DDI_BASE_CALLBACKS` (40 bytes on WDK 10.0.26100).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DXGI_DDI_BASE_CALLBACKS {
+    pub pfnPresentCb:
+        Option<unsafe extern "system" fn(HANDLE, *mut DXGIDDICB_PRESENT) -> HRESULT>,
+    pub pfnPresentMultiplaneOverlayCb: PVOID,
+    pub pfnPresentMultiplaneOverlay1Cb: PVOID,
+    pub pfnSubmitPresentBltToHwQueueCb: PVOID,
+    pub pfnSubmitPresentToHwQueueCb: PVOID,
+}
+
+/// `D3D10DDI_HKMRESOURCE` (4 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HKMRESOURCE {
+    pub handle: D3DKMT_HANDLE,
+}
+
+/// `D3DDDI_ALLOCATIONINFO` (40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDI_ALLOCATIONINFO {
+    pub hAllocation: D3DKMT_HANDLE,
+    pub pSystemMem: PCVOID,
+    pub pPrivateDriverData: PVOID,
+    pub PrivateDriverDataSize: UINT,
+    pub VidPnSourceId: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+    pub Flags: UINT,
+}
+
+/// `D3DDDI_ALLOCATIONINFO2` (96 bytes; prefix 0..40 is binary-identical to `D3DDDI_ALLOCATIONINFO`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDI_ALLOCATIONINFO2 {
+    pub hAllocation: D3DKMT_HANDLE,
+    pub pSystemMem: PCVOID,
+    pub pPrivateDriverData: PVOID,
+    pub PrivateDriverDataSize: UINT,
+    pub VidPnSourceId: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+    pub Flags: UINT,
+    pub GpuVirtualAddress: u64,
+    pub Reserved: [usize; 6],
+}
+
+/// `D3DDDICB_ALLOCATE` (40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_ALLOCATE {
+    pub pPrivateDriverData: PCVOID,
+    pub PrivateDriverDataSize: UINT,
+    pub hResource: HANDLE,
+    pub hKMResource: D3DKMT_HANDLE,
+    pub NumAllocations: UINT,
+    pub pAllocationInfo: *mut D3DDDI_ALLOCATIONINFO,
+}
+
+/// `D3DDDICB_DEALLOCATE` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_DEALLOCATE {
+    pub hResource: HANDLE,
+    pub NumAllocations: UINT,
+    pub HandleList: *const D3DKMT_HANDLE,
+}
+
+/// `D3DDDI_OPENALLOCATIONINFO` (24 bytes; prefix matches `D3DDDI_OPENALLOCATIONINFO2` for element `[0]`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDI_OPENALLOCATIONINFO {
+    pub hAllocation: D3DKMT_HANDLE,
+    pub pPrivateDriverData: PCVOID,
+    pub PrivateDriverDataSize: UINT,
+}
+
+/// `D3D10DDIARG_OPENRESOURCE` (40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3D10DDIARG_OPENRESOURCE {
+    pub NumAllocations: UINT,
+    pub pOpenAllocationInfo: *const D3DDDI_OPENALLOCATIONINFO,
+    pub hKMResource: D3D10DDI_HKMRESOURCE,
+    pub pPrivateDriverData: PVOID,
+    pub PrivateDriverDataSize: UINT,
+}
+
+/// `D3DDDICB_CREATECONTEXT` (96 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_CREATECONTEXT {
+    pub NodeOrdinal: UINT,
+    pub EngineAffinity: UINT,
+    pub Flags: UINT,
+    pub pPrivateDriverData: PVOID,
+    pub PrivateDriverDataSize: UINT,
+    pub hContext: HANDLE,
+    pub pCommandBuffer: PVOID,
+    pub CommandBufferSize: UINT,
+    pub pAllocationList: PVOID,
+    pub AllocationListSize: UINT,
+    pub pPatchLocationList: PVOID,
+    pub PatchLocationListSize: UINT,
+    pub CommandBuffer: u64,
+}
+
+/// `D3DDDICB_DESTROYCONTEXT` (8 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_DESTROYCONTEXT {
+    pub hContext: HANDLE,
+}
+
 /// `DXGI1_1_DDI_BASE_FUNCTIONS` (64 bytes, first 56 bytes match `DXGI_DDI_BASE_FUNCTIONS`).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -442,7 +592,8 @@ pub struct DXGI1_1_DDI_BASE_FUNCTIONS {
         Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_QUERYRESOURCERESIDENCY) -> HRESULT>,
     pub pfnRotateResourceIdentities: Option<unsafe extern "system" fn(PVOID) -> HRESULT>,
     pub pfnBlt: Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_BLT) -> HRESULT>,
-    pub pfnResolveSharedResource: Option<unsafe extern "system" fn(PVOID) -> HRESULT>,
+    pub pfnResolveSharedResource:
+        Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_RESOLVESHAREDRESOURCE) -> HRESULT>,
 }
 
 /// `D3DDDICB_QUERYADAPTERINFO` (16 bytes).
@@ -477,8 +628,10 @@ pub struct D3DDDICB_ESCAPE {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct D3DDDI_DEVICECALLBACKS {
-    pub pfnAllocateCb: PVOID,                                                   // 0
-    pub pfnDeallocateCb: PVOID,                                                 // 8
+    pub pfnAllocateCb:
+        Option<unsafe extern "system" fn(HANDLE, *mut D3DDDICB_ALLOCATE) -> HRESULT>, // 0
+    pub pfnDeallocateCb:
+        Option<unsafe extern "system" fn(HANDLE, *const D3DDDICB_DEALLOCATE) -> HRESULT>, // 8
     pub pfnSetPriorityCb: PVOID,                                                // 16
     pub pfnQueryResidencyCb: PVOID,                                             // 24
     pub pfnSetDisplayModeCb: PVOID,                                             // 32
@@ -487,7 +640,15 @@ pub struct D3DDDI_DEVICECALLBACKS {
     pub pfnLockCb: Option<unsafe extern "system" fn(HANDLE, PVOID) -> HRESULT>,    // 56
     pub pfnUnlockCb: Option<unsafe extern "system" fn(HANDLE, PVOID) -> HRESULT>,  // 64
     pub pfnEscapeCb: Option<unsafe extern "system" fn(HANDLE, *const D3DDDICB_ESCAPE) -> HRESULT>, // 72
-    pub ReservedRest: [PVOID; 55],                                              // 80..520
+    pub pfnCreateOverlayCb: PVOID,                                              // 80
+    pub pfnUpdateOverlayCb: PVOID,                                              // 88
+    pub pfnFlipOverlayCb: PVOID,                                                // 96
+    pub pfnDestroyOverlayCb: PVOID,                                             // 104
+    pub pfnCreateContextCb:
+        Option<unsafe extern "system" fn(HANDLE, *mut D3DDDICB_CREATECONTEXT) -> HRESULT>, // 112
+    pub pfnDestroyContextCb:
+        Option<unsafe extern "system" fn(HANDLE, *const D3DDDICB_DESTROYCONTEXT) -> HRESULT>, // 120
+    pub ReservedRest: [PVOID; 49],                                              // 128..520
 }
 
 /// `D3D10_2DDIARG_GETCAPS` (32 bytes).
@@ -513,7 +674,7 @@ pub struct D3D10DDIARG_CALCPRIVATEDEVICESIZE {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DXGI_DDI_BASE_ARGS {
-    pub pDXGIBaseCallbacks: PCVOID,
+    pub pDXGIBaseCallbacks: *const DXGI_DDI_BASE_CALLBACKS,
     pub pDXGIDDIBaseFunctions: *mut DXGI1_1_DDI_BASE_FUNCTIONS,
 }
 
@@ -846,10 +1007,40 @@ const _: () = {
     assert!(size_of::<D3DDDI_ADAPTERCALLBACKS>() == 24);
     assert!(size_of::<D3DDDI_DEVICECALLBACKS>() == 520);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnAllocateCb) == 0);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnDeallocateCb) == 8);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnPresentCb) == 40);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnRenderCb) == 48);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnLockCb) == 56);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnUnlockCb) == 64);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnEscapeCb) == 72);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnCreateContextCb) == 112);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnDestroyContextCb) == 120);
     assert!(size_of::<D3DDDICB_ESCAPE>() == 40);
+    assert!(size_of::<D3DDDI_ALLOCATIONINFO>() == 40);
+    assert!(size_of::<D3DDDI_ALLOCATIONINFO2>() == 96);
+    assert!(offset_of!(D3DDDI_ALLOCATIONINFO2, pPrivateDriverData) == 16);
+    assert!(offset_of!(D3DDDI_ALLOCATIONINFO2, Flags) == 32);
+    assert!(offset_of!(D3DDDI_ALLOCATIONINFO2, GpuVirtualAddress) == 40);
+    assert!(size_of::<D3DDDICB_ALLOCATE>() == 40);
+    assert!(offset_of!(D3DDDICB_ALLOCATE, hResource) == 16);
+    assert!(offset_of!(D3DDDICB_ALLOCATE, hKMResource) == 24);
+    assert!(offset_of!(D3DDDICB_ALLOCATE, NumAllocations) == 28);
+    assert!(offset_of!(D3DDDICB_ALLOCATE, pAllocationInfo) == 32);
+    assert!(size_of::<D3DDDICB_DEALLOCATE>() == 24);
+    assert!(offset_of!(D3DDDICB_DEALLOCATE, HandleList) == 16);
+    assert!(size_of::<D3DDDI_OPENALLOCATIONINFO>() == 24);
+    assert!(size_of::<D3D10DDIARG_OPENRESOURCE>() == 40);
+    assert!(offset_of!(D3D10DDIARG_OPENRESOURCE, pOpenAllocationInfo) == 8);
+    assert!(offset_of!(D3D10DDIARG_OPENRESOURCE, hKMResource) == 16);
+    assert!(size_of::<D3DDDICB_CREATECONTEXT>() == 96);
+    assert!(offset_of!(D3DDDICB_CREATECONTEXT, hContext) == 32);
+    assert!(offset_of!(D3DDDICB_CREATECONTEXT, CommandBuffer) == 88);
+    assert!(size_of::<D3DDDICB_DESTROYCONTEXT>() == 8);
+    assert!(size_of::<DXGI_DDI_ARG_RESOLVESHAREDRESOURCE>() == 16);
+    assert!(size_of::<DXGIDDICB_PRESENT>() == 592);
+    assert!(offset_of!(DXGIDDICB_PRESENT, pDXGIContext) == 8);
+    assert!(offset_of!(DXGIDDICB_PRESENT, hContext) == 16);
+    assert!(offset_of!(DXGIDDICB_PRESENT, BroadcastContextCount) == 24);
+    assert!(offset_of!(DXGIDDICB_PRESENT, BroadcastContext) == 32);
+    assert!(size_of::<DXGI_DDI_BASE_CALLBACKS>() == 40);
 };
