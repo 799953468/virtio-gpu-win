@@ -1,0 +1,12 @@
+[package]
+name = "viogpu-emu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Software QEMU virtio-vga-gl (VirGL + Venus + Blob + EDID) PCI device emulator for automated E2E testing"
+
+[dependencies]
+virtio-gpu-proto = { workspace = true, features = ["std"] }
+viogpu-abi = { workspace = true, features = ["std"] }
+virtio-gpu-device = { workspace = true, features = ["std"] }
+viogpu3d-umd = { path = "../viogpu3d-umd" }

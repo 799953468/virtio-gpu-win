@@ -7,6 +7,8 @@ members = [
     "crates/virtio-gpu-device",
     "crates/viogpu3d-kmd",
     "crates/viogpu3d-umd",
+    "crates/viogpu-emu",
+    "crates/viogpu-ctl",
 ]
 default-members = [
     "crates/virtio-gpu-proto",
@@ -14,14 +16,14 @@ default-members = [
     "crates/wddm-sys",
     "crates/virtio-gpu-device",
     "crates/viogpu3d-umd",
+    "crates/viogpu-emu",
+    "crates/viogpu-ctl",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-authors = ["virtio-gpu-win developers"]
-repository = "https://github.com/virtio-gpu-win/virtio-gpu-win"
 
 [workspace.dependencies]
 virtio-gpu-proto = { path = "crates/virtio-gpu-proto", default-features = false }

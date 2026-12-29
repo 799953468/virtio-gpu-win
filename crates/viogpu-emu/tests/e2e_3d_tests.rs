@@ -1,0 +1,257 @@
+use viogpu_abi::{
+    adapter_cap_flags, ViogpuDmaOpcode, ViogpuDmaPacketHeader, ViogpuEscapeMapBlob,
+    ViogpuEscapeHeader, ViogpuEscapeOpcode, ViogpuStatus,
+};
+use viogpu_emu::{EmulatedKmdTransport, QemuVirtioGpuBus};
+use viogpu3d_umd::d3d11_umd::{default_render_target_bind_flags, UmdDevice};
+use viogpu3d_umd::dxbc_to_tgsi::{build_sample_color_ps_dxbc, build_sample_passthrough_vs_dxbc};
+use viogpu3d_umd::transport::{query_adapter_caps, EscapeTransport};
+use virtio_gpu_device::VirtioGpuDevice;
+use virtio_gpu_proto::format::{DxgiFormat, PipeBindFlags, PipeFormat};
+use virtio_gpu_proto::gpu::{blob_flags, blob_mem, capset, VirtioGpuBox};
+use virtio_gpu_proto::virgl::{
+    VirglBlendState, VirglDsaState, VirglEncoder, VirglRasterizerState, VirglVertexBuffer,
+    VirglVertexElement,
+};
+
+#[test]
+fn test_full_e2e_d3d11_umd_to_kmd_to_qemu_virgl_triangle() {
+    let (mut kmd_transport, emu_bus) = EmulatedKmdTransport::new();
+
+    // 1. Query adapter caps through Escape ABI
+    let caps = query_adapter_caps(&mut kmd_transport).expect("QueryAdapterCaps should succeed");
+    assert_ne!(caps.cap_flags & adapter_cap_flags::VIRGL_3D, 0);
+    assert_ne!(caps.cap_flags & adapter_cap_flags::EDID, 0);
+    assert_ne!(caps.cap_flags & adapter_cap_flags::RESOURCE_BLOB, 0);
+    assert_ne!(caps.cap_flags & adapter_cap_flags::CONTEXT_INIT, 0);
+    assert_ne!(caps.cap_flags & adapter_cap_flags::VENUS_VULKAN, 0);
+    assert_ne!(caps.cap_flags & adapter_cap_flags::HOST_VISIBLE_SHM, 0);
+    assert_eq!(caps.active_scanout_width, 1920);
+    assert_eq!(caps.active_scanout_height, 1080);
+    assert_eq!(caps.num_capsets, 3);
+
+    // 2. Create D3D11 UMD device -> creates VirGL2 3D context on emulated QEMU host
+    let mut umd = UmdDevice::new(Box::new(kmd_transport)).expect("UmdDevice creation");
+
+    // 3. Create 3D Render Target & Vertex Buffer (3 vertices: float4 pos + float4 color)
+    let rt_res = umd
+        .create_texture_2d(
+            1280,
+            720,
+            DxgiFormat::B8G8R8A8Unorm,
+            default_render_target_bind_flags(),
+        )
+        .expect("create RT");
+    let rtv = umd.create_render_target_view(rt_res, DxgiFormat::B8G8R8A8Unorm);
+
+    #[repr(C)]
+    struct Vertex {
+        pos: [f32; 4],
+        color: [f32; 4],
+    }
+    let triangle = [
+        Vertex {
+            pos: [0.0, 0.5, 0.0, 1.0],
+            color: [1.0, 0.0, 0.0, 1.0],
+        },
+        Vertex {
+            pos: [0.5, -0.5, 0.0, 1.0],
+            color: [0.0, 1.0, 0.0, 1.0],
+        },
+        Vertex {
+            pos: [-0.5, -0.5, 0.0, 1.0],
+            color: [0.0, 0.0, 1.0, 1.0],
+        },
+    ];
+    let vb_bytes = unsafe {
+        core::slice::from_raw_parts(
+            triangle.as_ptr() as *const u8,
+            core::mem::size_of_val(&triangle),
+        )
+    };
+    let vb_res = umd
+        .create_buffer(
+            vb_bytes.len() as u32,
+            PipeBindFlags::VERTEX_BUFFER,
+            Some(vb_bytes),
+        )
+        .expect("create VB");
+
+    // 4. Compile DXBC SM4.0 Vertex + Pixel shaders -> TGSI -> VirGL shader objects
+    let vs = umd
+        .create_shader_from_dxbc(&build_sample_passthrough_vs_dxbc())
+        .expect("compile VS");
+    let ps = umd
+        .create_shader_from_dxbc(&build_sample_color_ps_dxbc())
+        .expect("compile PS");
+
+    // 5. Create & bind pipeline state objects
+    let blend = umd.create_blend_state(&VirglBlendState::default());
+    let rs = umd.create_rasterizer_state(&VirglRasterizerState::default());
+    let dsa = umd.create_depth_stencil_state(&VirglDsaState::default());
+    let layout = umd.create_input_layout(&[
+        VirglVertexElement {
+            src_offset: 0,
+            instance_divisor: 0,
+            vertex_buffer_index: 0,
+            src_format: PipeFormat::R32G32B32A32Float,
+        },
+        VirglVertexElement {
+            src_offset: 16,
+            instance_divisor: 0,
+            vertex_buffer_index: 0,
+            src_format: PipeFormat::R32G32B32A32Float,
+        },
+    ]);
+
+    umd.bind_pipeline_states(blend, rs, dsa, layout, vs, ps);
+    umd.set_render_targets(&[rtv], 0);
+    umd.set_viewport(0.0, 0.0, 1280.0, 720.0);
+    umd.set_vertex_buffers(&[VirglVertexBuffer {
+        stride: core::mem::size_of::<Vertex>() as u32,
+        offset: 0,
+        res_handle: vb_res,
+    }]);
+    umd.set_topology(4); // D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+
+    // 6. Clear, Draw triangle, Dispatch compute, Flush & Wait for GPU fence
+    umd.clear_render_target([0.05, 0.1, 0.2, 1.0]);
+    umd.draw(3, 0);
+    umd.dispatch(8, 8, 1);
+
+    let signaled = umd.finish(1000).expect("GPU flush and fence wait");
+    assert!(signaled, "GPU fence must signal completion");
+
+    // 7. Verify what the emulated QEMU virtio-vga-gl VirGL host actually received & executed!
+    let stats = emu_bus.stats();
+    assert_eq!(stats.contexts_created, 1);
+    assert_eq!(stats.resources_created_3d, 2);
+    assert_eq!(stats.submit_3d_calls, 1);
+    assert_eq!(stats.virgl_shaders_created.len(), 2);
+    assert!(stats.virgl_shaders_created[0].starts_with("VERT\n"));
+    assert!(stats.virgl_shaders_created[1].starts_with("FRAG\n"));
+    assert_eq!(stats.virgl_clears.len(), 1);
+    assert_eq!(stats.virgl_clears[0], [0.05, 0.1, 0.2, 1.0]);
+    assert_eq!(stats.virgl_draws, 1);
+    assert_eq!(stats.virgl_dispatches, 1);
+    assert_eq!(stats.virgl_inline_writes, 1);
+    assert!(stats.last_fence_completed >= 1);
+}
+
+#[test]
+fn test_venus_blob_dma_transfer_and_wddm_submission_fence() {
+    let bus = QemuVirtioGpuBus::new();
+    let bus_obs = bus.clone();
+    let mut gpu = VirtioGpuDevice::init(bus).expect("device init");
+
+    // Verify EDID checksum was retrieved from host
+    assert_eq!(gpu.scanouts.len(), 1);
+    assert_eq!(gpu.scanouts[0].edid.len(), 128);
+    let checksum: u8 = gpu.scanouts[0]
+        .edid
+        .iter()
+        .fold(0u8, |acc, &b| acc.wrapping_add(b));
+    assert_eq!(checksum, 0);
+
+    // Create Venus Vulkan context & map a host-visible blob into SHM BAR
+    let venus_ctx = gpu.create_context(capset::VENUS, "venus-vk").expect("venus ctx");
+    let blob_id = gpu
+        .create_blob(
+            venus_ctx,
+            blob_mem::HOST3D,
+            blob_flags::USE_MAPPABLE | blob_flags::USE_SHAREABLE,
+            1,
+            65536,
+        )
+        .expect("create blob");
+    let (shm_off, cache) = gpu.map_blob(blob_id).expect("map blob");
+    assert_eq!(shm_off, 0);
+    assert_eq!(cache, virtio_gpu_proto::gpu::map_cache::WC);
+
+    // Test 3D resource upload + download round-trip via TRANSFER_TO_HOST_3D / TRANSFER_FROM_HOST_3D
+    let tex_id = gpu
+        .create_resource_3d(
+            venus_ctx,
+            0, // Buffer
+            PipeFormat::R8Unorm as u32,
+            PipeBindFlags::STAGING,
+            256,
+            1,
+            1,
+            1,
+            0,
+            0,
+            0,
+        )
+        .expect("create staging buf");
+    let pattern: Vec<u8> = (0u8..64u8).map(|x| x.wrapping_mul(3)).collect();
+    let box3d = VirtioGpuBox {
+        x: 0,
+        y: 0,
+        z: 0,
+        w: 64,
+        h: 1,
+        d: 1,
+    };
+    let tf = gpu
+        .transfer_to_host_3d(venus_ctx, tex_id, box3d, 0, 0, 64, 0, Some(&pattern))
+        .expect("upload");
+    assert!(gpu.wait_fence(tf, 100));
+
+    let mut readback = vec![0u8; 64];
+    gpu.transfer_from_host_3d(venus_ctx, tex_id, box3d, 0, 0, 64, 0, Some(&mut readback))
+        .expect("download");
+    assert_eq!(readback, pattern);
+
+    // Test WDDM DMA buffer submission with WDDM submission fence completion via DPC processing
+    let mut enc = VirglEncoder::new();
+    enc.push_nop();
+    let payload = enc.to_bytes();
+    let hdr = ViogpuDmaPacketHeader::new(
+        ViogpuDmaOpcode::SubmitVirgl3d,
+        venus_ctx,
+        0,
+        payload.len() as u32,
+    );
+    let mut dma_buf = Vec::new();
+    unsafe {
+        dma_buf.extend_from_slice(core::slice::from_raw_parts(
+            (&hdr as *const ViogpuDmaPacketHeader) as *const u8,
+            core::mem::size_of::<ViogpuDmaPacketHeader>(),
+        ));
+    }
+    dma_buf.extend_from_slice(&payload);
+
+    let f = gpu
+        .execute_dma_buffer(venus_ctx, &dma_buf, 777)
+        .expect("execute DMA buffer");
+    assert!(f.is_some());
+    let done = gpu.process_completed_queues();
+    assert!(done.iter().any(|c| c.wddm_submission_fence == Some(777)));
+    assert_eq!(gpu.last_completed_wddm_fence, 777);
+
+    // Test Escape UnmapBlob path
+    let mut unmap_req = ViogpuEscapeMapBlob {
+        header: ViogpuEscapeHeader::new(
+            ViogpuEscapeOpcode::UnmapBlob,
+            core::mem::size_of::<ViogpuEscapeMapBlob>() as u32,
+        ),
+        res_id: blob_id,
+        cache_type: 0,
+        shm_offset: 0,
+        mapped_size: 0,
+    };
+    let slice = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut unmap_req as *mut ViogpuEscapeMapBlob) as *mut u8,
+            core::mem::size_of::<ViogpuEscapeMapBlob>(),
+        )
+    };
+    assert_eq!(gpu.handle_escape(slice), ViogpuStatus::Ok);
+
+    // Cursor move via cursorq
+    gpu.move_or_update_cursor(false, 0, 0, 100, 200, 0, 0)
+        .expect("cursor move");
+    assert_eq!(bus_obs.stats().total_cursor_cmds, 1);
+    assert_eq!(bus_obs.stats().blobs_mapped, 1);
+}

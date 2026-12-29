@@ -1,0 +1,16 @@
+[package]
+name = "viogpu-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows diagnostic, VirGL disassembler, DXBC-to-TGSI compiler, and 3D acceleration test CLI for virtio-gpu-win"
+
+[[bin]]
+name = "viogpu-ctl"
+path = "src/main.rs"
+
+[dependencies]
+virtio-gpu-proto = { workspace = true, features = ["std"] }
+viogpu-abi = { workspace = true, features = ["std"] }
+viogpu3d-umd = { path = "../viogpu3d-umd" }
+viogpu-emu = { workspace = true }
