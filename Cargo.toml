@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/virtio-gpu-proto",
+    "crates/viogpu-abi",
+    "crates/wddm-sys",
+    "crates/virtio-gpu-device",
+    "crates/viogpu3d-kmd",
+    "crates/viogpu3d-umd",
+    "crates/viogpu-emu",
+    "crates/viogpu-ctl",
+]
+default-members = [
+    "crates/virtio-gpu-proto",
+    "crates/viogpu-abi",
+    "crates/wddm-sys",
+    "crates/virtio-gpu-device",
+    "crates/viogpu3d-umd",
+    "crates/viogpu-emu",
+    "crates/viogpu-ctl",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["virtio-gpu-win developers"]
+repository = "https://github.com/virtio-gpu-win/virtio-gpu-win"
+
+[workspace.dependencies]
+virtio-gpu-proto = { path = "crates/virtio-gpu-proto" }
+viogpu-abi = { path = "crates/viogpu-abi" }
+wddm-sys = { path = "crates/wddm-sys" }
+virtio-gpu-device = { path = "crates/virtio-gpu-device" }
+viogpu-emu = { path = "crates/viogpu-emu" }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = false
+
+[profile.dev]
+opt-level = 0
+debug = true

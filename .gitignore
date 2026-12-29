@@ -1,0 +1,23 @@
+# Build artifacts
+/target/
+/dist/
+**/*.pdb
+**/*.exp
+**/*.ilk
+**/*.obj
+**/*.cat
+**/*.cer
+**/*.pfx
+**/*.pvk
+**/*.spc
+
+# Downloaded local WDK NuGet cache (recreated by scripts/setup-wdk.ps1)
+/.wdk/
+
+# IDE & OS files
+/.idea/
+/.vscode/
+*.swp
+*.swo
+Thumbs.db
+Desktop.ini
