@@ -4,12 +4,12 @@ use viogpu3d_umd::dxbc_to_tgsi::{
 use viogpu3d_umd::vulkan_icd::{
     vk_icdGetInstanceProcAddr, vk_icdNegotiateLoaderICDInterfaceVersion, VK_SUCCESS,
 };
-use viogpu3d_umd::OpenAdapter10_2;
+use viogpu3d_umd::{OpenAdapter, OpenAdapter10_2};
 use virtio_gpu_proto::format::PipeShaderType;
-use wddm_sys::nt::S_OK;
+use wddm_sys::nt::{DXGI_ERROR_UNSUPPORTED, E_NOTIMPL, S_OK};
 use wddm_sys::umd::{
     D3D10DDIARG_OPENADAPTER, D3D10DDI_HADAPTER, D3D10DDI_HRTADAPTER, D3D10_2DDI_ADAPTERFUNCS,
-    D3D11_0_DDI_INTERFACE_VERSION, D3D11_0_DDI_SUPPORTED,
+    D3D11_0_DDI_INTERFACE_VERSION, D3D11_0_DDI_SUPPORTED, D3DDDI_ADAPTERCALLBACKS,
 };
 
 #[test]
@@ -81,4 +81,21 @@ fn test_vulkan_icd_negotiation_and_dispatch() {
         vk_icdGetInstanceProcAddr(core::ptr::null_mut(), b"vkCreateInstance\0".as_ptr() as *const i8)
     };
     assert!(!pfn.is_null());
+}
+
+#[test]
+fn test_d3d9_returns_notimpl_and_live_d3d11_falls_back_safely_for_dwm_rdp() {
+    assert_eq!(unsafe { OpenAdapter(core::ptr::null_mut()) }, E_NOTIMPL);
+
+    let dummy_cbs: D3DDDI_ADAPTERCALLBACKS = unsafe { core::mem::zeroed() };
+    let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
+    let mut open_args = D3D10DDIARG_OPENADAPTER {
+        hRTAdapter: D3D10DDI_HRTADAPTER::default(),
+        hAdapter: D3D10DDI_HADAPTER::default(),
+        Interface: D3D11_0_DDI_INTERFACE_VERSION,
+        Version: 4,
+        pAdapterCallbacks: &dummy_cbs,
+        pAdapterFuncs_2: &mut adapter_funcs,
+    };
+    assert_eq!(unsafe { OpenAdapter10_2(&mut open_args) }, DXGI_ERROR_UNSUPPORTED);
 }

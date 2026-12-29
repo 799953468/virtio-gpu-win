@@ -12,14 +12,14 @@ use virtio_gpu_proto::virgl::{
     VirglBlendState, VirglDrawVbo, VirglDsaState, VirglEncoder, VirglObjectType,
     VirglRasterizerState, VirglScissor, VirglVertexBuffer, VirglVertexElement, VirglViewport,
 };
-use wddm_sys::nt::{E_INVALIDARG, HRESULT, PVOID, RECT, SIZE_T, S_OK, UINT};
+use wddm_sys::nt::{DXGI_ERROR_UNSUPPORTED, E_INVALIDARG, HRESULT, PVOID, RECT, SIZE_T, S_OK, UINT};
 use wddm_sys::umd::*;
 
 use crate::dxbc_to_tgsi::{translate_dxbc_to_tgsi, ShaderTranslateError};
 use crate::transport::{
     escape_create_context, escape_create_resource_3d, escape_destroy_context,
-    escape_destroy_resource, escape_submit_3d, escape_wait_fence, EscapeTransport,
-    WddmCallbackTransport,
+    escape_destroy_resource, escape_submit_3d, escape_wait_fence, D3dkmtTransport,
+    EscapeTransport, WddmCallbackTransport,
 };
 
 /// UMD Adapter state created in `OpenAdapter10_2`.
@@ -333,6 +333,27 @@ pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
         return E_INVALIDARG;
     }
 
+    // When invoked by the real Windows D3D11/DXGI runtime (`pAdapterCallbacks != NULL`),
+    // verify that:
+    //   1. The host VirtIO-GPU actually exposes 3D VirGL (`VIRTIO_GPU_F_VIRGL`), and
+    //   2. Experimental D3D11 desktop composition is explicitly enabled (`VIOGPU_ENABLE_D3D11_UMD=1`).
+    // Otherwise return `DXGI_ERROR_UNSUPPORTED` so `dwm.exe`, `LogonUI.exe`, and RDP cleanly
+    // fall back to WARP instead of failing desktop composition (black screen).
+    if !(*args).pAdapterCallbacks.is_null() {
+        let opt_in = std::env::var("VIOGPU_ENABLE_D3D11_UMD")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if !opt_in {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        let has_virgl = D3dkmtTransport::open_first_viogpu()
+            .map(|(_, caps)| (caps.cap_flags & viogpu_abi::adapter_cap_flags::VIRGL_3D) != 0)
+            .unwrap_or(false);
+        if !has_virgl {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+    }
+
     let adapter = Box::new(UmdAdapter {
         h_rt_adapter: (*args).hRTAdapter,
         interface_version: (*args).Interface,
@@ -442,6 +463,30 @@ unsafe extern "system" fn umd_create_device(
     *slot = Box::into_raw(dev);
 
     let f = &mut *(*args).p11DeviceFuncs;
+    // Populate every slot with a safe no-op default first so CFG / d3d11.dll never dereferences NULL.
+    let slots = core::slice::from_raw_parts_mut(
+        (f as *mut D3D11DDI_DEVICEFUNCS) as *mut PVOID,
+        size_of::<D3D11DDI_DEVICEFUNCS>() / size_of::<PVOID>(),
+    );
+    for slot in slots.iter_mut() {
+        *slot = umd_noop_void as PVOID;
+    }
+    f.pfnCalcPrivateResourceSize = umd_calc_small_size as PVOID;
+    f.pfnCalcPrivateOpenedResourceSize = umd_calc_small_size as PVOID;
+    f.pfnCalcPrivateShaderResourceViewSize = umd_calc_small_size as PVOID;
+    f.pfnCalcPrivateRenderTargetViewSize = umd_calc_small_size as PVOID;
+    f.pfnCalcPrivateDepthStencilViewSize = umd_calc_small_size as PVOID;
+    f.pfnCalcPrivateElementLayoutSize = umd_calc_small_size as PVOID;
+    f.pfnCalcPrivateBlendStateSize = umd_calc_small_size as PVOID;
+    f.pfnCalcPrivateDepthStencilStateSize = umd_calc_small_size as PVOID;
+    f.pfnCalcPrivateRasterizerStateSize = umd_calc_small_size as PVOID;
+    f.pfnCalcPrivateShaderSize = umd_calc_small_size as PVOID;
+    f.pfnCalcPrivateGeometryShaderWithStreamOutput = umd_calc_small_size as PVOID;
+    f.pfnCalcPrivateSamplerSize = umd_calc_small_size as PVOID;
+    f.pfnCalcPrivateQuerySize = umd_calc_small_size as PVOID;
+    f.pfnCheckFormatSupport = umd_check_format_support as PVOID;
+    f.pfnCheckMultisampleQualityLevels = umd_check_msaa_levels as PVOID;
+
     f.pfnPsSetShader = Some(umd_ps_set_shader);
     f.pfnVsSetShader = Some(umd_vs_set_shader);
     f.pfnDrawIndexed = Some(umd_draw_indexed);
@@ -729,6 +774,33 @@ unsafe extern "system" fn umd_dispatch(
 ) {
     if let Some(dev) = get_dev(h_dev) {
         dev.dispatch(x, y, z);
+    }
+}
+
+unsafe extern "system" fn umd_noop_void() {}
+
+unsafe extern "system" fn umd_calc_small_size(_h_dev: D3D10DDI_HDEVICE, _arg: PVOID) -> SIZE_T {
+    size_of::<u64>()
+}
+
+unsafe extern "system" fn umd_check_format_support(
+    _h_dev: D3D10DDI_HDEVICE,
+    _format: UINT,
+    p_caps: *mut UINT,
+) {
+    if !p_caps.is_null() {
+        *p_caps = 0;
+    }
+}
+
+unsafe extern "system" fn umd_check_msaa_levels(
+    _h_dev: D3D10DDI_HDEVICE,
+    _format: UINT,
+    _sample_count: UINT,
+    p_levels: *mut UINT,
+) {
+    if !p_levels.is_null() {
+        *p_levels = 0;
     }
 }
 
