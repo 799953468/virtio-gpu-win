@@ -1,0 +1,122 @@
+VirtIO-GPU-Win Non-Commercial Attribution License 1.0 (NC-BY-1.0)
+
+Copyright (c) 2026 799953468
+Project Repository: https://github.com/799953468/virtio-gpu-win
+
+================================================================================
+1. DEFINITIONS
+================================================================================
+
+- "Software" means the source code, compiled binaries, scripts, packaging files,
+  and documentation of the virtio-gpu-win project distributed under this License.
+- "Licensor" means the copyright holder (799953468).
+- "Non-Commercial" means not primarily intended for or directed toward
+  commercial advantage or monetary compensation.
+- "Derivative Work" means any modified version, fork, port, adaptation,
+  compilation, or secondary development based on or incorporating all or any
+  substantial portion of the Software.
+
+================================================================================
+2. GRANT OF RIGHTS (NON-COMMERCIAL USE ONLY)
+================================================================================
+
+Subject to the terms and conditions of this License, the Licensor hereby grants
+you a worldwide, royalty-free, non-exclusive, revocable license to use, copy,
+study, modify, merge, publish, and distribute the Software and Derivative Works
+SOLELY for personal, educational, academic, research, and other Non-Commercial
+purposes.
+
+================================================================================
+3. COMMERCIAL USE PROHIBITED (不可商用)
+================================================================================
+
+You may NOT use the Software, in whole or in part, for any commercial purpose
+without prior explicit written authorization from the Licensor. Prohibited
+commercial activities include, without limitation:
+
+  a) Selling, licensing, renting, or sublicensing the Software or any
+     Derivative Work;
+  b) Bundling, embedding, or integrating the Software into any commercial
+     product, paid software, hardware appliance, VDI/cloud desktop platform,
+     or commercial virtualization service;
+  c) Providing paid hosting, SaaS, cloud gaming, or paid technical support
+     services built upon the Software;
+  d) Using the Software in commercial production environments for direct or
+     indirect financial gain.
+
+To inquire about commercial licensing, please contact the Licensor via the
+project repository: https://github.com/799953468/virtio-gpu-win.
+
+================================================================================
+4. MANDATORY ATTRIBUTION FOR DERIVATIVE WORKS (二次开发必须标注)
+================================================================================
+
+If you redistribute the Software or create, publish, or distribute any
+Derivative Work (secondary development / 二次开发), you MUST satisfy ALL of the
+following conditions:
+
+  a) Retain all original copyright notices, author credits, and a complete copy
+     of this LICENSE file in every copy or substantial portion of the Software
+     and Derivative Works;
+  b) Prominently state the original project name, author, and repository link
+     in your project README, documentation, release notes, and (if applicable)
+     About/Credits screen, for example:
+       "Based on virtio-gpu-win by 799953468
+        (https://github.com/799953468/virtio-gpu-win)"
+  c) Clearly indicate that changes were made and describe the modifications
+     relative to the original Software;
+  d) Not remove or obscure any copyright or attribution notices in source files,
+     driver INF metadata, or binary strings without preserving equivalent
+     attribution;
+  e) Distribute any Derivative Work under terms that preserve the Non-Commercial
+     restriction and attribution obligations of this License.
+
+================================================================================
+5. NO ENDORSEMENT
+================================================================================
+
+Nothing in this License grants you permission to use the Licensor's name,
+handle, or project trademarks to endorse or promote your Derivative Work without
+prior written consent, except as required for reasonable attribution under
+Section 4.
+
+================================================================================
+6. TERMINATION
+================================================================================
+
+Any breach of the conditions of this License — including unauthorized commercial
+use or failure to provide proper attribution — automatically terminates your
+rights under this License.
+
+================================================================================
+7. DISCLAIMER OF WARRANTY & LIMITATION OF LIABILITY
+================================================================================
+
+THE SOFTWARE (INCLUDING RING 0 WINDOWS KERNEL-MODE DRIVERS) IS PROVIDED "AS IS",
+WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO
+THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, STABILITY,
+AND NONINFRINGEMENT. IN NO EVENT SHALL THE LICENSOR OR CONTRIBUTORS BE LIABLE
+FOR ANY CLAIM, DAMAGES, SYSTEM CRASH (BSOD), DATA LOSS, OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+================================================================================
+中文摘要说明（仅供参考，如与英文条款存在歧义，以英文正文为准）
+================================================================================
+
+1. 仅限非商业用途（不可商用）：
+   允许个人学习、学术研究、技术验证等非商业场景免费使用、复制、修改和分发本项
+   目；未经作者书面授权，禁止将本项目或其衍生作品用于任何商业用途（包括但不限于
+   直接售卖、集成到商业软件/云桌面/虚拟化产品或付费服务中、商业生产部署等）。
+
+2. 二次开发必须标注出处（强制署名）：
+   任何分发、Fork、修改或二次开发项目，均必须：
+   - 保留原始版权声明与本 LICENSE 文件；
+   - 在项目 README、文档、发布说明或关于页面中醒目标注原作者与原项目地址：
+     `基于 799953468 的 virtio-gpu-win (https://github.com/799953468/virtio-gpu-win)`；
+   - 明确说明所做的修改内容，且不得去除非商用与署名限制。
+
+3. 免责声明：
+   本项目包含 Windows Ring 0 内核态驱动代码，按“现状”提供，不附带任何明示或暗示
+   的担保。因使用或测试本驱动导致的蓝屏（BSOD）、数据丢失或其他损失，作者不承担
+   任何责任。

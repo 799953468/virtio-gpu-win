@@ -2,7 +2,10 @@
 name = "wddm-sys"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
 description = "no_std Windows NT Kernel and WDDM 2.0 KMD / D3D11 UMD FFI bindings verified against WDK 10.0.26100"
 
 [features]

@@ -2,7 +2,10 @@
 name = "virtio-gpu-proto"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
 description = "no_std VirtIO 1.2 PCI transport, split virtqueue, VirtIO-GPU 2D/3D/Blob, VirGL, and Venus wire protocol definitions"
 
 [features]

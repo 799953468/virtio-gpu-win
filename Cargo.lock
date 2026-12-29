@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "viogpu-abi"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "virtio-gpu-proto",
 ]
 
 [[package]]
 name = "viogpu-ctl"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "viogpu-abi",
  "viogpu-emu",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "viogpu-emu"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "viogpu-abi",
  "viogpu3d-umd",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "viogpu3d-kmd"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "viogpu-abi",
  "virtio-gpu-device",
@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "viogpu3d-umd"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "viogpu-abi",
  "virtio-gpu-proto",
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "virtio-gpu-device"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "viogpu-abi",
  "virtio-gpu-proto",
@@ -58,8 +58,8 @@ dependencies = [
 
 [[package]]
 name = "virtio-gpu-proto"
-version = "0.1.0"
+version = "0.1.5"
 
 [[package]]
 name = "wddm-sys"
-version = "0.1.0"
+version = "0.1.5"

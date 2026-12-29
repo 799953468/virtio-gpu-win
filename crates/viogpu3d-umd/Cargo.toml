@@ -2,7 +2,10 @@
 name = "viogpu3d-umd"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
 description = "Windows WDDM D3D11 User-Mode Display Driver, DXBC-to-TGSI translator, and Venus Vulkan ICD (viogpu3d_umd.dll)"
 
 [lib]

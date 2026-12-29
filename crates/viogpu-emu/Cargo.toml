@@ -2,7 +2,10 @@
 name = "viogpu-emu"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
 description = "Software QEMU virtio-vga-gl (VirGL + Venus + Blob + EDID) PCI device emulator for automated E2E testing"
 
 [dependencies]

@@ -1,0 +1,60 @@
+name: Build & ABI Check
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-verify:
+    name: Windows x64 WDK ABI, Tests & Driver Audit
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Cache local WDK NuGet package
+        uses: actions/cache@v4
+        with:
+          path: .wdk
+          key: ${{ runner.os }}-wdk-10.0.26100.6584
+
+      - name: Build, verify WDDM ABI, run tests, and audit driver PE binaries
+        shell: pwsh
+        run: .\scripts\build-driver.ps1
+
+      - name: Validate INF (InfVerif) and package driver (Inf2Cat)
+        shell: pwsh
+        run: .\scripts\package-driver.ps1 -SkipBuild
+
+      - name: Run viogpu-ctl emulated smoke tests
+        shell: pwsh
+        run: |
+          .\dist\viogpu3d\viogpu-ctl.exe info --emu
+          .\dist\viogpu3d\viogpu-ctl.exe test-3d --emu
+          .\dist\viogpu3d\viogpu-ctl.exe dxbc-to-tgsi sample
+          .\dist\viogpu3d\viogpu-ctl.exe disasm-virgl

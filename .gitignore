@@ -14,10 +14,16 @@
 # Downloaded local WDK NuGet cache (recreated by scripts/setup-wdk.ps1)
 /.wdk/
 
+# Logs & crash dumps
+*.log
+*.dmp
+*.tmp
+
 # IDE & OS files
 /.idea/
 /.vscode/
 *.swp
 *.swo
+.DS_Store
 Thumbs.db
 Desktop.ini

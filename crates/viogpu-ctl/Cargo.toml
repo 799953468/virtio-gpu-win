@@ -2,7 +2,10 @@
 name = "viogpu-ctl"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
 description = "Windows diagnostic, VirGL disassembler, DXBC-to-TGSI compiler, and 3D acceleration test CLI for virtio-gpu-win"
 
 [[bin]]

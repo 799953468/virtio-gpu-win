@@ -21,9 +21,12 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.5"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+authors = ["799953468"]
+license-file = "LICENSE"
+repository = "https://github.com/799953468/virtio-gpu-win"
+readme = "README.md"
 
 [workspace.dependencies]
 virtio-gpu-proto = { path = "crates/virtio-gpu-proto", default-features = false }

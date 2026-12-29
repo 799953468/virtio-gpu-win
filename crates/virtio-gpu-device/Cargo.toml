@@ -2,7 +2,10 @@
 name = "virtio-gpu-device"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
 description = "Hardware-agnostic no_std VirtIO-GPU 3D (VirGL/Venus/Blob) driver engine shared by viogpu3d.sys and tests"
 
 [features]
