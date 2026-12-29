@@ -31,6 +31,10 @@ pub struct ViogpuAdapter {
     pub vsync_dpc: KDPC,
     pub vsync_active: AtomicBool,
     pub vsync_enabled: AtomicBool,
+    pub pending_vsync_dirty: AtomicBool,
+    pub pending_fence_dirty: AtomicBool,
+    pub pending_fence_id: AtomicU32,
+    pub last_completed_fence: AtomicU32,
     pub last_primary_address: AtomicU64,
     pub last_submitted_fence: AtomicU32,
     /// Lock-free pending scanout update queued from DIRQL (`DxgkDdiSetVidPnSourceAddress` /
@@ -318,6 +322,10 @@ unsafe extern "system" fn ddi_add_device(
         vsync_dpc: KDPC::default(),
         vsync_active: AtomicBool::new(false),
         vsync_enabled: AtomicBool::new(false),
+        pending_vsync_dirty: AtomicBool::new(false),
+        pending_fence_dirty: AtomicBool::new(false),
+        pending_fence_id: AtomicU32::new(0),
+        last_completed_fence: AtomicU32::new(0),
         last_primary_address: AtomicU64::new(0),
         last_submitted_fence: AtomicU32::new(0),
         pending_scanout_dirty: AtomicBool::new(false),
@@ -607,9 +615,9 @@ unsafe extern "system" fn vsync_dpc_routine(
         return;
     }
     if adapter.vsync_enabled.load(Ordering::Acquire) {
-        notify_vsync_at_dirql(adapter, 0);
-        if let Some(notify_dpc) = adapter.dxgk_interface.DxgkCbNotifyDpc {
-            notify_dpc(adapter.dxgk_interface.DeviceHandle);
+        adapter.pending_vsync_dirty.store(true, Ordering::Release);
+        if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
+            queue_dpc(adapter.dxgk_interface.DeviceHandle);
         }
     }
 }
@@ -653,7 +661,26 @@ unsafe extern "system" fn ddi_dpc_routine(miniport_device_context: PVOID) {
     let mut notified_any = false;
     for item in &completed {
         if let Some(wddm_fence) = item.wddm_submission_fence {
+            adapter
+                .last_completed_fence
+                .store(wddm_fence, Ordering::Release);
             notify_dma_completed_at_dirql(adapter, wddm_fence, 0, 0);
+            notified_any = true;
+        }
+    }
+
+    if adapter.pending_fence_dirty.swap(false, Ordering::AcqRel) {
+        let fence_id = adapter.pending_fence_id.load(Ordering::Acquire);
+        adapter
+            .last_completed_fence
+            .store(fence_id, Ordering::Release);
+        notify_dma_completed_at_dirql(adapter, fence_id, 0, 0);
+        notified_any = true;
+    }
+
+    if adapter.pending_vsync_dirty.swap(false, Ordering::AcqRel) {
+        if adapter.vsync_enabled.load(Ordering::Acquire) {
+            notify_vsync_at_dirql(adapter, 0);
             notified_any = true;
         }
     }
@@ -1557,17 +1584,15 @@ unsafe extern "system" fn ddi_submit_command(
     }
 
     // If this submission was a paging/no-op DMA packet with no VirtIO command emitted,
-    // immediately signal WDDM completion (at DIRQL via DxgkCbSynchronizeExecution) so the
-    // scheduler advances without stalling.
+    // defer completion to `DxgkDdiDpcRoutine` via `DxgkCbQueueDpc` — NEVER call
+    // `DxgkCbNotifyDpc` synchronously inside `DxgkDdiSubmitCommand` (deadlocks `VidSch` lock).
     if !dispatched_to_hw {
-        notify_dma_completed_at_dirql(
-            adapter,
-            sub.SubmissionFenceId,
-            sub.NodeOrdinal,
-            sub.EngineOrdinal,
-        );
-        if let Some(notify_dpc) = adapter.dxgk_interface.DxgkCbNotifyDpc {
-            notify_dpc(adapter.dxgk_interface.DeviceHandle);
+        adapter
+            .pending_fence_id
+            .store(sub.SubmissionFenceId, Ordering::Release);
+        adapter.pending_fence_dirty.store(true, Ordering::Release);
+        if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
+            queue_dpc(adapter.dxgk_interface.DeviceHandle);
         }
     }
 
@@ -1605,16 +1630,14 @@ unsafe extern "system" fn ddi_submit_command_virtual(
         .last_submitted_fence
         .store(sub.SubmissionFenceId, Ordering::Release);
 
-    // Virtual paging / no-op DMA packets do not carry guest physical VirtIO buffers;
-    // complete the WDDM submission fence immediately at DIRQL so dxgmms2 advances cleanly.
-    notify_dma_completed_at_dirql(
-        adapter,
-        sub.SubmissionFenceId,
-        sub.NodeOrdinal,
-        sub.EngineOrdinal,
-    );
-    if let Some(notify_dpc) = adapter.dxgk_interface.DxgkCbNotifyDpc {
-        notify_dpc(adapter.dxgk_interface.DeviceHandle);
+    // Defer virtual paging / no-op DMA completion to `DxgkDdiDpcRoutine` via `DxgkCbQueueDpc`
+    // so `DxgkCbNotifyDpc` is NEVER invoked re-entrantly while `dxgmms2`/`VidSch` holds its lock.
+    adapter
+        .pending_fence_id
+        .store(sub.SubmissionFenceId, Ordering::Release);
+    adapter.pending_fence_dirty.store(true, Ordering::Release);
+    if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
+        queue_dpc(adapter.dxgk_interface.DeviceHandle);
     }
     STATUS_SUCCESS
 }
@@ -1675,10 +1698,12 @@ unsafe extern "system" fn ddi_query_current_fence(
         return STATUS_INVALID_PARAMETER;
     }
     let adapter = &*(h_adapter as *const ViogpuAdapter);
-    *current_fence = adapter
+    let gpu_fence = adapter
         .gpu
         .as_ref()
         .map_or(0, |g| g.last_completed_wddm_fence);
+    let synth_fence = adapter.last_completed_fence.load(Ordering::Acquire);
+    *current_fence = gpu_fence.max(synth_fence);
     STATUS_SUCCESS
 }
 
