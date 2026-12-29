@@ -334,6 +334,37 @@ fn test_full_d3d11_umd_ddi_device_resource_map_view_shader_and_dxgi_callbacks() 
     unsafe { *(mapped.pData as *mut u32) = 0x1122_3344 };
     unsafe { unmap_res(h_dev, h_res, 0) };
 
+    // 4b. Verify sub-box UpdateSubresourceUP does not over-read a small source buffer
+    let update_subres: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        D3D10DDI_HRESOURCE,
+        UINT,
+        *const D3D10_DDI_BOX,
+        PVOID,
+        UINT,
+        UINT,
+    ) = unsafe { core::mem::transmute(dev_funcs.pfnResourceUpdateSubresourceUP) };
+    let patch_pixels: [u32; 4] = [0xAABB_CCDD; 4]; // 2x2 sub-rect (16 bytes total)
+    let sub_box = D3D10_DDI_BOX {
+        left: 2,
+        top: 2,
+        front: 0,
+        right: 4,
+        bottom: 4,
+        back: 1,
+    };
+    unsafe {
+        update_subres(
+            h_dev,
+            h_res,
+            0,
+            &sub_box,
+            patch_pixels.as_ptr() as PVOID,
+            8,
+            16,
+        );
+    }
+
     // 5. DXGI QueryResourceResidency & Present
     let mut res_status = 0u32;
     let dxgi_res_handle = h_res.pDrvPrivate as usize;

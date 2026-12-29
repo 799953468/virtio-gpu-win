@@ -79,6 +79,19 @@ pub enum PipeFormat {
 }
 
 impl PipeFormat {
+    /// Returns `true` for 4x4 block-compressed texture formats (`BC1`/`BC2`/`BC3`/`BC7`).
+    pub const fn is_block_compressed(self) -> bool {
+        matches!(
+            self,
+            Self::Dxt1Rgb
+                | Self::Dxt1Rgba
+                | Self::Dxt3Rgba
+                | Self::Dxt5Rgba
+                | Self::BptcRgbaUnorm
+                | Self::BptcSrgba
+        )
+    }
+
     /// Bytes per pixel (or per 4x4 block for block-compressed formats).
     pub const fn bytes_per_pixel(self) -> u32 {
         match self {

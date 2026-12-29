@@ -513,6 +513,19 @@ fn umd_trace_enabled() -> bool {
         .unwrap_or(false)
 }
 
+#[inline]
+fn is_desktop_compositor_shell_process() -> bool {
+    if let Ok(path) = std::env::current_exe() {
+        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+            return name.eq_ignore_ascii_case("dwm.exe")
+                || name.eq_ignore_ascii_case("logonui.exe")
+                || name.eq_ignore_ascii_case("winlogon.exe")
+                || name.eq_ignore_ascii_case("csrss.exe");
+        }
+    }
+    false
+}
+
 pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
     if args.is_null() || (*args).pAdapterFuncs_2.is_null() {
         return E_INVALIDARG;
@@ -528,15 +541,26 @@ pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
     }
 
     // When invoked by the real Windows D3D11/DXGI runtime (`pAdapterCallbacks != NULL`),
-    // enable hardware D3D11-over-VirGL acceleration by default for all applications unless:
+    // enable hardware D3D11-over-VirGL acceleration by default for all user applications unless:
     //   1. Explicitly disabled via emergency kill switch `VIOGPU_DISABLE_D3D11_UMD=1`.
-    //   2. The host VirtIO-GPU does not advertise 3D VirGL (`VIRTIO_GPU_F_VIRGL`).
+    //   2. Running inside Windows desktop compositor shells (`dwm.exe`/`LogonUI.exe`), which
+    //      require cross-process WDDM shared-surface / IddCx swapchain interop (override with
+    //      `VIOGPU_ENABLE_DWM_UMD=1` for testing).
+    //   3. The host VirtIO-GPU does not advertise 3D VirGL (`VIRTIO_GPU_F_VIRGL`).
     if !(*args).pAdapterCallbacks.is_null() {
         let disabled = std::env::var("VIOGPU_DISABLE_D3D11_UMD")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         if disabled {
             return DXGI_ERROR_UNSUPPORTED;
+        }
+        if is_desktop_compositor_shell_process() {
+            let allow_dwm = std::env::var("VIOGPU_ENABLE_DWM_UMD")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if !allow_dwm {
+                return DXGI_ERROR_UNSUPPORTED;
+            }
         }
         // Prefer the runtime's own `pfnQueryAdapterInfoCb` (sandbox/DWM/AppContainer safe and fast),
         // falling back to D3DKMT only if the callback pointer is absent.
@@ -999,13 +1023,15 @@ unsafe extern "system" fn umd_create_resource(
         }
     };
     let bpp = pipe_fmt.bytes_per_pixel().max(1);
-    let row_pitch = if target == PipeTextureTarget::Buffer {
-        width
+    let (row_pitch, num_rows) = if target == PipeTextureTarget::Buffer {
+        (width, 1u32)
+    } else if pipe_fmt.is_block_compressed() {
+        (width.div_ceil(4).max(1).saturating_mul(bpp), height.div_ceil(4).max(1))
     } else {
-        width.saturating_mul(bpp)
+        (width.saturating_mul(bpp), height)
     };
-    let depth_pitch = row_pitch.saturating_mul(height);
-    let total_bytes = (depth_pitch as usize).saturating_mul(depth as usize).max(16);
+    let depth_pitch = row_pitch.saturating_mul(num_rows);
+    let total_bytes = (depth_pitch as usize).saturating_mul(depth as usize).max(1);
     let pipe_bind = map_d3d11_bind_flags(desc.BindFlags, desc.ResourceDimension);
 
     let host_res_id = if dev.ctx_id != 0 {
@@ -1031,15 +1057,23 @@ unsafe extern "system" fn umd_create_resource(
             shadow.resize(total_bytes.clamp(16, 128 * 1024 * 1024), 0);
             let src_ptr = init.pSysMem as *const u8;
             if target == PipeTextureTarget::Buffer {
-                let copy_len = shadow.len();
-                core::ptr::copy_nonoverlapping(src_ptr, shadow.as_mut_ptr(), copy_len);
+                // Never read past `width` bytes even when `shadow` is padded to 16 bytes.
+                let copy_len = (width as usize).min(shadow.len());
+                if copy_len > 0 {
+                    core::ptr::copy_nonoverlapping(src_ptr, shadow.as_mut_ptr(), copy_len);
+                }
             } else {
-                let src_pitch = (init.SysMemPitch as usize).max(row_pitch as usize);
-                let copy_row = (row_pitch as usize).min(src_pitch);
-                for y in 0..(height as usize) {
-                    let dst_off = y * (row_pitch as usize);
+                let rp = row_pitch as usize;
+                let src_pitch = if init.SysMemPitch > 0 {
+                    init.SysMemPitch as usize
+                } else {
+                    rp
+                };
+                let copy_row = rp.min(src_pitch);
+                for y in 0..(num_rows as usize) {
+                    let dst_off = y * rp;
                     let src_off = y * src_pitch;
-                    if dst_off + copy_row <= shadow.len() {
+                    if copy_row > 0 && dst_off + copy_row <= shadow.len() {
                         core::ptr::copy_nonoverlapping(
                             src_ptr.add(src_off),
                             shadow.as_mut_ptr().add(dst_off),
@@ -1224,7 +1258,7 @@ unsafe extern "system" fn umd_resource_is_staging_busy(
 unsafe extern "system" fn umd_resource_update_subresource_up(
     h_dev: D3D10DDI_HDEVICE,
     h_dst_res: D3D10DDI_HRESOURCE,
-    _dst_subresource: UINT,
+    dst_subresource: UINT,
     dst_box: *const D3D10_DDI_BOX,
     src_data: PVOID,
     src_row_pitch: UINT,
@@ -1236,33 +1270,76 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
     let Some(res) = get_res(h_dst_res) else {
         return;
     };
+    // Only subresource 0 is backed by `res.shadow`; higher mip levels/slices have smaller
+    // dimensions than `res.width x res.height`, so never over-read `src_data` for them.
+    if dst_subresource != 0 {
+        return;
+    }
     res.ensure_shadow();
     let src_ptr = src_data as *const u8;
     if res.target == PipeTextureTarget::Buffer {
+        let buf_limit = (res.width as usize).min(res.shadow.len());
         let (start, len) = if !dst_box.is_null() {
             let b = &*dst_box;
-            let s = b.left.max(0) as usize;
-            let e = (b.right.max(b.left) as usize).min(res.shadow.len());
+            let s = (b.left.max(0) as usize).min(buf_limit);
+            let e = (b.right.max(b.left) as usize).min(buf_limit);
             (s, e.saturating_sub(s))
         } else {
-            (0, res.shadow.len())
+            (0, buf_limit)
         };
-        if start + len <= res.shadow.len() {
+        if len > 0 && start + len <= res.shadow.len() {
             core::ptr::copy_nonoverlapping(src_ptr, res.shadow.as_mut_ptr().add(start), len);
         }
     } else {
+        let bpp = res.pipe_format.bytes_per_pixel().max(1) as usize;
+        let is_bc = res.pipe_format.is_block_compressed();
         let row_p = res.row_pitch as usize;
-        let src_p = (src_row_pitch as usize).max(row_p);
-        let copy_row = row_p.min(src_p);
-        for y in 0..(res.height as usize) {
-            let dst_off = y * row_p;
-            let src_off = y * src_p;
-            if dst_off + copy_row <= res.shadow.len() {
-                core::ptr::copy_nonoverlapping(
-                    src_ptr.add(src_off),
-                    res.shadow.as_mut_ptr().add(dst_off),
-                    copy_row,
-                );
+        let total_rows = if is_bc {
+            res.height.div_ceil(4).max(1) as usize
+        } else {
+            res.height.max(1) as usize
+        };
+
+        let (bx_bytes, by_rows, copy_bytes, copy_rows) = if !dst_box.is_null() {
+            let b = &*dst_box;
+            let x0 = b.left.max(0) as usize;
+            let y0 = b.top.max(0) as usize;
+            let x1 = (b.right.max(b.left) as usize).min(res.width as usize);
+            let y1 = (b.bottom.max(b.top) as usize).min(res.height as usize);
+            if is_bc {
+                let bx0 = x0 / 4;
+                let by0 = y0 / 4;
+                let bw = x1.saturating_sub(x0).div_ceil(4);
+                let bh = y1.saturating_sub(y0).div_ceil(4);
+                (bx0 * bpp, by0, bw * bpp, bh)
+            } else {
+                (x0 * bpp, y0, x1.saturating_sub(x0) * bpp, y1.saturating_sub(y0))
+            }
+        } else {
+            (0, 0, row_p, total_rows)
+        };
+
+        let src_p = if src_row_pitch > 0 {
+            src_row_pitch as usize
+        } else {
+            copy_bytes
+        };
+        let safe_row_bytes = copy_bytes
+            .min(src_p)
+            .min(row_p.saturating_sub(bx_bytes));
+        let safe_rows = copy_rows.min(total_rows.saturating_sub(by_rows));
+
+        if safe_row_bytes > 0 && safe_rows > 0 {
+            for y in 0..safe_rows {
+                let dst_off = (by_rows + y) * row_p + bx_bytes;
+                let src_off = y * src_p;
+                if dst_off + safe_row_bytes <= res.shadow.len() {
+                    core::ptr::copy_nonoverlapping(
+                        src_ptr.add(src_off),
+                        res.shadow.as_mut_ptr().add(dst_off),
+                        safe_row_bytes,
+                    );
+                }
             }
         }
     }
