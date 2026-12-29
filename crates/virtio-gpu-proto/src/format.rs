@@ -1,0 +1,539 @@
+//! VirtIO-GPU 2D formats, Gallium3D/VirGL pipe formats & state enums, and DXGI format mapping.
+
+/// VirtIO-GPU 2D scanout formats (`enum virtio_gpu_formats`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtioGpuFormat {
+    B8G8R8A8Unorm = 1,
+    B8G8R8X8Unorm = 2,
+    A8R8G8B8Unorm = 3,
+    X8R8G8B8Unorm = 4,
+    R8G8B8A8Unorm = 67,
+    X8B8G8R8Unorm = 68,
+    A8B8G8R8Unorm = 121,
+    R8G8B8X8Unorm = 134,
+}
+
+/// Gallium3D `pipe_format` values (matching Mesa `virgl_hw.h` / `p_format.h`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeFormat {
+    None = 0,
+    B8G8R8A8Unorm = 1,
+    B8G8R8X8Unorm = 2,
+    A8R8G8B8Unorm = 3,
+    X8R8G8B8Unorm = 4,
+    B5G5R5A1Unorm = 5,
+    B4G4R4A4Unorm = 6,
+    B5G6R5Unorm = 7,
+    R10G10B10A2Unorm = 8,
+    L8Unorm = 9,
+    A8Unorm = 10,
+    I8Unorm = 11,
+    L8A8Unorm = 12,
+    L16Unorm = 13,
+    Z16Unorm = 16,
+    Z32Unorm = 17,
+    Z32Float = 18,
+    Z24UnormS8Uint = 19,
+    S8UintZ24Unorm = 20,
+    Z24X8Unorm = 21,
+    R32Float = 28,
+    R32G32Float = 29,
+    R32G32B32Float = 30,
+    R32G32B32A32Float = 31,
+    R16Float = 91,
+    R16G16Float = 92,
+    R16G16B16Float = 93,
+    R16G16B16A16Float = 94,
+    R8Unorm = 64,
+    R8G8Unorm = 65,
+    R8G8B8Unorm = 66,
+    R8G8B8A8Unorm = 67,
+    R8G8B8X8Unorm = 134,
+    R8G8B8A8Srgb = 97,
+    B8G8R8A8Srgb = 100,
+    B8G8R8X8Srgb = 101,
+    Dxt1Rgb = 105,
+    Dxt1Rgba = 106,
+    Dxt3Rgba = 107,
+    Dxt5Rgba = 108,
+    R32Uint = 191,
+    R32G32Uint = 192,
+    R32G32B32Uint = 193,
+    R32G32B32A32Uint = 194,
+    R32Sint = 203,
+    R32G32Sint = 204,
+    R32G32B32Sint = 205,
+    R32G32B32A32Sint = 206,
+    R16Uint = 185,
+    R16G16Uint = 186,
+    R16G16B16A16Uint = 188,
+    R8Uint = 179,
+    R8G8Uint = 180,
+    R8G8B8A8Uint = 182,
+    Z32FloatS8X24Uint = 152,
+    R11G11B10Float = 156,
+    BptcRgbaUnorm = 255,
+    BptcSrgba = 256,
+}
+
+impl PipeFormat {
+    /// Bytes per pixel (or per 4x4 block for block-compressed formats).
+    pub const fn bytes_per_pixel(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::L8Unorm | Self::A8Unorm | Self::I8Unorm | Self::R8Unorm | Self::R8Uint => 1,
+            Self::B5G5R5A1Unorm
+            | Self::B4G4R4A4Unorm
+            | Self::B5G6R5Unorm
+            | Self::L8A8Unorm
+            | Self::L16Unorm
+            | Self::Z16Unorm
+            | Self::R16Float
+            | Self::R8G8Unorm
+            | Self::R16Uint
+            | Self::R8G8Uint => 2,
+            Self::R8G8B8Unorm => 3,
+            Self::B8G8R8A8Unorm
+            | Self::B8G8R8X8Unorm
+            | Self::A8R8G8B8Unorm
+            | Self::X8R8G8B8Unorm
+            | Self::R10G10B10A2Unorm
+            | Self::Z32Unorm
+            | Self::Z32Float
+            | Self::Z24UnormS8Uint
+            | Self::S8UintZ24Unorm
+            | Self::Z24X8Unorm
+            | Self::R32Float
+            | Self::R16G16Float
+            | Self::R8G8B8A8Unorm
+            | Self::R8G8B8X8Unorm
+            | Self::R8G8B8A8Srgb
+            | Self::B8G8R8A8Srgb
+            | Self::B8G8R8X8Srgb
+            | Self::R32Uint
+            | Self::R32Sint
+            | Self::R16G16Uint
+            | Self::R8G8B8A8Uint
+            | Self::R11G11B10Float => 4,
+            Self::R16G16B16Float => 6,
+            Self::R32G32Float
+            | Self::R16G16B16A16Float
+            | Self::R32G32Uint
+            | Self::R32G32Sint
+            | Self::R16G16B16A16Uint
+            | Self::Z32FloatS8X24Uint
+            | Self::Dxt1Rgb
+            | Self::Dxt1Rgba => 8,
+            Self::R32G32B32Float | Self::R32G32B32Uint | Self::R32G32B32Sint => 12,
+            Self::R32G32B32A32Float
+            | Self::R32G32B32A32Uint
+            | Self::R32G32B32A32Sint
+            | Self::Dxt3Rgba
+            | Self::Dxt5Rgba
+            | Self::BptcRgbaUnorm
+            | Self::BptcSrgba => 16,
+        }
+    }
+
+    pub fn from_u32(val: u32) -> Option<Self> {
+        match val {
+            0 => Some(Self::None),
+            1 => Some(Self::B8G8R8A8Unorm),
+            2 => Some(Self::B8G8R8X8Unorm),
+            3 => Some(Self::A8R8G8B8Unorm),
+            4 => Some(Self::X8R8G8B8Unorm),
+            5 => Some(Self::B5G5R5A1Unorm),
+            6 => Some(Self::B4G4R4A4Unorm),
+            7 => Some(Self::B5G6R5Unorm),
+            8 => Some(Self::R10G10B10A2Unorm),
+            16 => Some(Self::Z16Unorm),
+            18 => Some(Self::Z32Float),
+            19 => Some(Self::Z24UnormS8Uint),
+            20 => Some(Self::S8UintZ24Unorm),
+            28 => Some(Self::R32Float),
+            29 => Some(Self::R32G32Float),
+            30 => Some(Self::R32G32B32Float),
+            31 => Some(Self::R32G32B32A32Float),
+            64 => Some(Self::R8Unorm),
+            65 => Some(Self::R8G8Unorm),
+            66 => Some(Self::R8G8B8Unorm),
+            67 => Some(Self::R8G8B8A8Unorm),
+            91 => Some(Self::R16Float),
+            92 => Some(Self::R16G16Float),
+            94 => Some(Self::R16G16B16A16Float),
+            97 => Some(Self::R8G8B8A8Srgb),
+            100 => Some(Self::B8G8R8A8Srgb),
+            101 => Some(Self::B8G8R8X8Srgb),
+            105 => Some(Self::Dxt1Rgb),
+            106 => Some(Self::Dxt1Rgba),
+            107 => Some(Self::Dxt3Rgba),
+            108 => Some(Self::Dxt5Rgba),
+            134 => Some(Self::R8G8B8X8Unorm),
+            152 => Some(Self::Z32FloatS8X24Uint),
+            156 => Some(Self::R11G11B10Float),
+            179 => Some(Self::R8Uint),
+            180 => Some(Self::R8G8Uint),
+            182 => Some(Self::R8G8B8A8Uint),
+            185 => Some(Self::R16Uint),
+            186 => Some(Self::R16G16Uint),
+            188 => Some(Self::R16G16B16A16Uint),
+            191 => Some(Self::R32Uint),
+            192 => Some(Self::R32G32Uint),
+            193 => Some(Self::R32G32B32Uint),
+            194 => Some(Self::R32G32B32A32Uint),
+            203 => Some(Self::R32Sint),
+            204 => Some(Self::R32G32Sint),
+            205 => Some(Self::R32G32B32Sint),
+            206 => Some(Self::R32G32B32A32Sint),
+            255 => Some(Self::BptcRgbaUnorm),
+            256 => Some(Self::BptcSrgba),
+            _ => None,
+        }
+    }
+}
+
+/// Subset of Windows `DXGI_FORMAT` values used across WDDM KMD and D3D11 UMD.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DxgiFormat {
+    Unknown = 0,
+    R32G32B32A32Float = 2,
+    R32G32B32A32Uint = 3,
+    R32G32B32A32Sint = 4,
+    R32G32B32Float = 6,
+    R32G32B32Uint = 7,
+    R32G32B32Sint = 8,
+    R16G16B16A16Float = 10,
+    R16G16B16A16Uint = 12,
+    R32G32Float = 16,
+    R32G32Uint = 17,
+    R32G32Sint = 18,
+    D32FloatS8X24Uint = 20,
+    R10G10B10A2Unorm = 24,
+    R11G11B10Float = 26,
+    R8G8B8A8Unorm = 28,
+    R8G8B8A8UnormSrgb = 29,
+    R8G8B8A8Uint = 30,
+    R16G16Float = 34,
+    R16G16Uint = 36,
+    D32Float = 40,
+    R32Float = 41,
+    R32Uint = 42,
+    R32Sint = 43,
+    D24UnormS8Uint = 45,
+    R8G8Unorm = 49,
+    R8G8Uint = 50,
+    R16Float = 54,
+    D16Unorm = 55,
+    R16Uint = 57,
+    R8Unorm = 61,
+    R8Uint = 62,
+    A8Unorm = 65,
+    Bc1Unorm = 71,
+    Bc2Unorm = 74,
+    Bc3Unorm = 77,
+    B5G6R5Unorm = 85,
+    B5G5R5A1Unorm = 86,
+    B8G8R8A8Unorm = 87,
+    B8G8R8X8Unorm = 88,
+    B8G8R8A8UnormSrgb = 91,
+    B8G8R8X8UnormSrgb = 93,
+    Bc7Unorm = 98,
+    Bc7UnormSrgb = 99,
+}
+
+impl DxgiFormat {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            2 => Self::R32G32B32A32Float,
+            3 => Self::R32G32B32A32Uint,
+            4 => Self::R32G32B32A32Sint,
+            6 => Self::R32G32B32Float,
+            7 => Self::R32G32B32Uint,
+            8 => Self::R32G32B32Sint,
+            10 => Self::R16G16B16A16Float,
+            12 => Self::R16G16B16A16Uint,
+            16 => Self::R32G32Float,
+            17 => Self::R32G32Uint,
+            18 => Self::R32G32Sint,
+            20 => Self::D32FloatS8X24Uint,
+            24 => Self::R10G10B10A2Unorm,
+            26 => Self::R11G11B10Float,
+            28 => Self::R8G8B8A8Unorm,
+            29 => Self::R8G8B8A8UnormSrgb,
+            30 => Self::R8G8B8A8Uint,
+            34 => Self::R16G16Float,
+            36 => Self::R16G16Uint,
+            40 => Self::D32Float,
+            41 => Self::R32Float,
+            42 => Self::R32Uint,
+            43 => Self::R32Sint,
+            45 => Self::D24UnormS8Uint,
+            49 => Self::R8G8Unorm,
+            50 => Self::R8G8Uint,
+            54 => Self::R16Float,
+            55 => Self::D16Unorm,
+            57 => Self::R16Uint,
+            61 => Self::R8Unorm,
+            62 => Self::R8Uint,
+            65 => Self::A8Unorm,
+            71 => Self::Bc1Unorm,
+            74 => Self::Bc2Unorm,
+            77 => Self::Bc3Unorm,
+            85 => Self::B5G6R5Unorm,
+            86 => Self::B5G5R5A1Unorm,
+            87 => Self::B8G8R8A8Unorm,
+            88 => Self::B8G8R8X8Unorm,
+            91 => Self::B8G8R8A8UnormSrgb,
+            93 => Self::B8G8R8X8UnormSrgb,
+            98 => Self::Bc7Unorm,
+            99 => Self::Bc7UnormSrgb,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub const fn to_pipe_format(self) -> PipeFormat {
+        match self {
+            Self::Unknown => PipeFormat::None,
+            Self::R32G32B32A32Float => PipeFormat::R32G32B32A32Float,
+            Self::R32G32B32A32Uint => PipeFormat::R32G32B32A32Uint,
+            Self::R32G32B32A32Sint => PipeFormat::R32G32B32A32Sint,
+            Self::R32G32B32Float => PipeFormat::R32G32B32Float,
+            Self::R32G32B32Uint => PipeFormat::R32G32B32Uint,
+            Self::R32G32B32Sint => PipeFormat::R32G32B32Sint,
+            Self::R16G16B16A16Float => PipeFormat::R16G16B16A16Float,
+            Self::R16G16B16A16Uint => PipeFormat::R16G16B16A16Uint,
+            Self::R32G32Float => PipeFormat::R32G32Float,
+            Self::R32G32Uint => PipeFormat::R32G32Uint,
+            Self::R32G32Sint => PipeFormat::R32G32Sint,
+            Self::D32FloatS8X24Uint => PipeFormat::Z32FloatS8X24Uint,
+            Self::R10G10B10A2Unorm => PipeFormat::R10G10B10A2Unorm,
+            Self::R11G11B10Float => PipeFormat::R11G11B10Float,
+            Self::R8G8B8A8Unorm => PipeFormat::R8G8B8A8Unorm,
+            Self::R8G8B8A8UnormSrgb => PipeFormat::R8G8B8A8Srgb,
+            Self::R8G8B8A8Uint => PipeFormat::R8G8B8A8Uint,
+            Self::R16G16Float => PipeFormat::R16G16Float,
+            Self::R16G16Uint => PipeFormat::R16G16Uint,
+            Self::D32Float => PipeFormat::Z32Float,
+            Self::R32Float => PipeFormat::R32Float,
+            Self::R32Uint => PipeFormat::R32Uint,
+            Self::R32Sint => PipeFormat::R32Sint,
+            Self::D24UnormS8Uint => PipeFormat::Z24UnormS8Uint,
+            Self::R8G8Unorm => PipeFormat::R8G8Unorm,
+            Self::R8G8Uint => PipeFormat::R8G8Uint,
+            Self::R16Float => PipeFormat::R16Float,
+            Self::D16Unorm => PipeFormat::Z16Unorm,
+            Self::R16Uint => PipeFormat::R16Uint,
+            Self::R8Unorm => PipeFormat::R8Unorm,
+            Self::R8Uint => PipeFormat::R8Uint,
+            Self::A8Unorm => PipeFormat::A8Unorm,
+            Self::Bc1Unorm => PipeFormat::Dxt1Rgba,
+            Self::Bc2Unorm => PipeFormat::Dxt3Rgba,
+            Self::Bc3Unorm => PipeFormat::Dxt5Rgba,
+            Self::B5G6R5Unorm => PipeFormat::B5G6R5Unorm,
+            Self::B5G5R5A1Unorm => PipeFormat::B5G5R5A1Unorm,
+            Self::B8G8R8A8Unorm => PipeFormat::B8G8R8A8Unorm,
+            Self::B8G8R8X8Unorm => PipeFormat::B8G8R8X8Unorm,
+            Self::B8G8R8A8UnormSrgb => PipeFormat::B8G8R8A8Srgb,
+            Self::B8G8R8X8UnormSrgb => PipeFormat::B8G8R8X8Srgb,
+            Self::Bc7Unorm => PipeFormat::BptcRgbaUnorm,
+            Self::Bc7UnormSrgb => PipeFormat::BptcSrgba,
+        }
+    }
+}
+
+/// Gallium3D `pipe_texture_target`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeTextureTarget {
+    Buffer = 0,
+    Texture1d = 1,
+    Texture2d = 2,
+    Texture3d = 3,
+    TextureCube = 4,
+    TextureRect = 5,
+    Texture1dArray = 6,
+    Texture2dArray = 7,
+    TextureCubeArray = 8,
+}
+
+/// Gallium3D / VirGL resource bind flags (`VIRGL_BIND_*` / `PIPE_BIND_*`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PipeBindFlags(pub u32);
+
+impl PipeBindFlags {
+    pub const DEPTH_STENCIL: u32 = 1 << 0;
+    pub const RENDER_TARGET: u32 = 1 << 1;
+    pub const SAMPLER_VIEW: u32 = 1 << 3;
+    pub const VERTEX_BUFFER: u32 = 1 << 4;
+    pub const INDEX_BUFFER: u32 = 1 << 5;
+    pub const CONSTANT_BUFFER: u32 = 1 << 6;
+    pub const DISPLAY_TARGET: u32 = 1 << 7;
+    pub const COMMAND_ARGS: u32 = 1 << 8;
+    pub const STREAM_OUTPUT: u32 = 1 << 11;
+    pub const SHADER_BUFFER: u32 = 1 << 14;
+    pub const QUERY_BUFFER: u32 = 1 << 15;
+    pub const CURSOR: u32 = 1 << 16;
+    pub const CUSTOM: u32 = 1 << 17;
+    pub const SCANOUT: u32 = 1 << 18;
+    pub const STAGING: u32 = 1 << 19;
+    pub const SHARED: u32 = 1 << 20;
+    pub const LINEAR: u32 = 1 << 22;
+}
+
+/// Gallium3D `pipe_prim_type`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipePrimType {
+    Points = 0,
+    Lines = 1,
+    LineLoop = 2,
+    LineStrip = 3,
+    Triangles = 4,
+    TriangleStrip = 5,
+    TriangleFan = 6,
+    Quads = 7,
+    QuadStrip = 8,
+    Polygon = 9,
+    LinesAdjacency = 10,
+    LineStripAdjacency = 11,
+    TrianglesAdjacency = 12,
+    TriangleStripAdjacency = 13,
+    Patches = 14,
+}
+
+/// Gallium3D `pipe_shader_type`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeShaderType {
+    Vertex = 0,
+    Fragment = 1,
+    Geometry = 2,
+    TessCtrl = 3,
+    TessEval = 4,
+    Compute = 5,
+}
+
+/// Gallium3D `PIPE_CLEAR_*` bitflags.
+pub struct PipeClearFlags;
+impl PipeClearFlags {
+    pub const DEPTH: u32 = 1 << 0;
+    pub const STENCIL: u32 = 1 << 1;
+    pub const COLOR0: u32 = 1 << 2;
+    pub const COLOR1: u32 = 1 << 3;
+    pub const COLOR2: u32 = 1 << 4;
+    pub const COLOR3: u32 = 1 << 5;
+    pub const COLOR_ALL: u32 = 0xff << 2;
+}
+
+/// Gallium3D `pipe_compare_func`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeCompareFunc {
+    Never = 0,
+    Less = 1,
+    Equal = 2,
+    Lequal = 3,
+    Greater = 4,
+    Notequal = 5,
+    Gequal = 6,
+    Always = 7,
+}
+
+/// Gallium3D `pipe_blendfactor`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeBlendFactor {
+    One = 1,
+    SrcColor = 2,
+    SrcAlpha = 3,
+    DstAlpha = 4,
+    DstColor = 5,
+    SrcAlphaSaturate = 6,
+    ConstColor = 7,
+    ConstAlpha = 8,
+    Zero = 0x11,
+    InvSrcColor = 0x12,
+    InvSrcAlpha = 0x13,
+    InvDstAlpha = 0x14,
+    InvDstColor = 0x15,
+    InvConstColor = 0x17,
+    InvConstAlpha = 0x18,
+}
+
+/// Gallium3D `pipe_blend_func`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeBlendFunc {
+    Add = 0,
+    Subtract = 1,
+    ReverseSubtract = 2,
+    Min = 3,
+    Max = 4,
+}
+
+/// Gallium3D `pipe_stencil_op`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeStencilOp {
+    Keep = 0,
+    Zero = 1,
+    Replace = 2,
+    Incr = 3,
+    Decr = 4,
+    IncrWrap = 5,
+    DecrWrap = 6,
+    Invert = 7,
+}
+
+/// Gallium3D `pipe_polygon_mode`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipePolygonMode {
+    Fill = 0,
+    Line = 1,
+    Point = 2,
+}
+
+/// Gallium3D `PIPE_FACE_*`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeCullFace {
+    None = 0,
+    Front = 1,
+    Back = 2,
+    FrontAndBack = 3,
+}
+
+/// Gallium3D `PIPE_TEX_WRAP_*`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeTexWrap {
+    Repeat = 0,
+    Clamp = 1,
+    ClampToEdge = 2,
+    ClampToBorder = 3,
+    MirrorRepeat = 4,
+    MirrorClamp = 5,
+    MirrorClampToEdge = 6,
+    MirrorClampToBorder = 7,
+}
+
+/// Gallium3D `PIPE_TEX_FILTER_*`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeTexFilter {
+    Nearest = 0,
+    Linear = 1,
+}
+
+/// Gallium3D `PIPE_TEX_MIPFILTER_*`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeTexMipFilter {
+    Nearest = 0,
+    Linear = 1,
+    None = 2,
+}
