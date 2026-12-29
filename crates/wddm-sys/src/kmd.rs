@@ -957,7 +957,15 @@ pub struct DXGKRNL_INTERFACE {
     pub DxgkCbQueueDpc: Option<unsafe extern "system" fn(HANDLE) -> BOOLEAN>,       // 48
     pub DxgkCbQueryServices: PVOID,                                                 // 56
     pub DxgkCbReadDeviceSpace: Option<unsafe extern "system" fn(HANDLE, ULONG, PVOID, ULONG, ULONG, *mut ULONG) -> NTSTATUS>, // 64
-    pub DxgkCbSynchronizeExecution: PVOID,                                          // 72
+    pub DxgkCbSynchronizeExecution: Option<
+        unsafe extern "system" fn(
+            HANDLE,
+            unsafe extern "system" fn(PVOID) -> BOOLEAN,
+            PVOID,
+            ULONG,
+            *mut BOOLEAN,
+        ) -> NTSTATUS,
+    >, // 72
     pub DxgkCbUnmapMemory: Option<unsafe extern "system" fn(HANDLE, PVOID) -> NTSTATUS>, // 80
     pub DxgkCbWriteDeviceSpace: Option<unsafe extern "system" fn(HANDLE, ULONG, PVOID, ULONG, ULONG, *mut ULONG) -> NTSTATUS>, // 88
     pub DxgkCbIsDevicePresent: PVOID,                                               // 96

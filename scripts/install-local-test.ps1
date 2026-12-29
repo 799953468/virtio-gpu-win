@@ -63,14 +63,25 @@ if ($Install) {
         throw "Driver package not found at $InfPath. Run .\scripts\package-driver.ps1 first."
     }
 
-    Write-Host "[1/3] Installing viogpu3d.inf via pnputil..." -ForegroundColor Cyan
+    Write-Host "[1/4] Purging any older viogpu3d.inf packages from DriverStore..." -ForegroundColor Cyan
+    $enumOut = pnputil /enum-drivers | Out-String
+    $blocks = $enumOut -split "\r?\n\r?\n"
+    foreach ($blk in $blocks) {
+        if ($blk -match "viogpu3d\.inf" -and $blk -match "(oem\d+\.inf)") {
+            $oldOem = $Matches[1]
+            Write-Host "  Removing previous package $oldOem..." -ForegroundColor Yellow
+            pnputil /delete-driver $oldOem /uninstall /force | Out-Null
+        }
+    }
+
+    Write-Host "`n[2/4] Installing latest viogpu3d.inf via pnputil..." -ForegroundColor Cyan
     pnputil /add-driver "$InfPath" /install
 
-    Write-Host "`n[2/3] Checking VirtIO-GPU PnP device status..." -ForegroundColor Cyan
+    Write-Host "`n[3/4] Checking VirtIO-GPU PnP device status..." -ForegroundColor Cyan
     Get-PnpDevice | Where-Object { $_.InstanceId -match "VEN_1AF4&DEV_1050" } |
         Format-Table Status, Problem, FriendlyName, InstanceId -AutoSize
 
-    Write-Host "`n[3/3] Querying live viogpu3d.sys via viogpu-ctl..." -ForegroundColor Cyan
+    Write-Host "`n[4/4] Querying live viogpu3d.sys via viogpu-ctl..." -ForegroundColor Cyan
     & $CtlPath info
     & $CtlPath test-3d
     exit 0

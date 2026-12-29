@@ -36,7 +36,10 @@ pub struct EmuStats {
     pub virgl_dispatches: u32,
     pub virgl_inline_writes: u32,
     pub scanout_flushes: u32,
+    pub set_scanout_calls: u32,
     pub last_fence_completed: u64,
+    pub dma_alloc_count: u64,
+    pub dma_free_count: u64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -79,6 +82,9 @@ struct EmuInner {
     dma_regions: BTreeMap<u64, Vec<u8>>,
     next_dma_pa: u64,
     stats: EmuStats,
+    virgl_only_host: bool,
+    short_device_cfg: bool,
+    strict_virgl_validation: bool,
 }
 
 /// Emulated QEMU `virtio-vga-gl` PCI bus implementing `VirtioHardwareBus`.
@@ -158,11 +164,31 @@ impl QemuVirtioGpuBus {
             dma_regions: BTreeMap::new(),
             next_dma_pa: 0x1000_0000,
             stats: EmuStats::default(),
+            virgl_only_host: false,
+            short_device_cfg: false,
+            strict_virgl_validation: true,
         };
 
         Self {
             inner: Rc::new(RefCell::new(inner)),
         }
+    }
+
+    /// Creates an emulated host with real-world QEMU/virglrenderer quirks:
+    /// - Only `VIRGL` capset (no `VIRGL2` or `VENUS`), plus a zero-size capset entry
+    /// - Short 16-byte `DEVICE_CFG` capability (no `blob_alignment` register)
+    /// - Strict `virglrenderer` validation rejecting `nr_samples == 1` or `bind == 0`
+    pub fn new_virgl_only_quirky() -> Self {
+        let bus = Self::new();
+        {
+            let mut inner = bus.inner.borrow_mut();
+            inner.virgl_only_host = true;
+            inner.short_device_cfg = true;
+            inner.strict_virgl_validation = true;
+            // Shrink DEVICE_CFG length at PCI cap 0x74 from 0x1000 to 16 bytes
+            inner.pci_cfg[0x74 + 12..0x74 + 16].copy_from_slice(&16u32.to_le_bytes());
+        }
+        bus
     }
 
     pub fn stats(&self) -> EmuStats {
@@ -359,11 +385,19 @@ impl EmuInner {
             }
             Some(VirtioGpuCtrlType::CmdGetCapsetInfo) => {
                 let cmd = unsafe { core::ptr::read_unaligned(req.as_ptr() as *const VirtioGpuGetCapsetInfo) };
-                let (cid, ver, sz) = match cmd.capset_index {
-                    0 => (capset::VIRGL, 1, 64),
-                    1 => (capset::VIRGL2, 2, 128),
-                    2 => (capset::VENUS, 0, size_of::<VenusCapset>() as u32),
-                    _ => return make_hdr_resp(VirtioGpuCtrlType::RespErrInvalidParameter, hdr.flags, fence_id),
+                let (cid, ver, sz) = if self.virgl_only_host {
+                    match cmd.capset_index {
+                        0 => (capset::VIRGL, 1, 64),
+                        1 => (capset::DRM, 0, 0), // zero-size capset quirk
+                        _ => return make_hdr_resp(VirtioGpuCtrlType::RespErrInvalidParameter, hdr.flags, fence_id),
+                    }
+                } else {
+                    match cmd.capset_index {
+                        0 => (capset::VIRGL, 1, 64),
+                        1 => (capset::VIRGL2, 2, 128),
+                        2 => (capset::VENUS, 0, size_of::<VenusCapset>() as u32),
+                        _ => return make_hdr_resp(VirtioGpuCtrlType::RespErrInvalidParameter, hdr.flags, fence_id),
+                    }
                 };
                 let resp = VirtioGpuRespCapsetInfo {
                     hdr: VirtioGpuCtrlHdr::new(VirtioGpuCtrlType::RespOkCapsetInfo),
@@ -376,6 +410,10 @@ impl EmuInner {
             }
             Some(VirtioGpuCtrlType::CmdGetCapset) => {
                 let cmd = unsafe { core::ptr::read_unaligned(req.as_ptr() as *const VirtioGpuGetCapset) };
+                // On quirky host, require version 0 fallback for VIRGL
+                if self.virgl_only_host && cmd.capset_version != 0 {
+                    return make_hdr_resp(VirtioGpuCtrlType::RespErrInvalidParameter, hdr.flags, fence_id);
+                }
                 let mut out = struct_to_vec(&VirtioGpuCtrlHdr::new(VirtioGpuCtrlType::RespOkCapset));
                 match cmd.capset_id {
                     capset::VIRGL => out.extend_from_slice(&[0u8; 64]),
@@ -399,6 +437,9 @@ impl EmuInner {
             }
             Some(VirtioGpuCtrlType::CmdCtxCreate) => {
                 let cmd = unsafe { core::ptr::read_unaligned(req.as_ptr() as *const VirtioGpuCtxCreate) };
+                if self.virgl_only_host && cmd.context_init != 0 && cmd.context_init != capset::VIRGL {
+                    return make_hdr_resp(VirtioGpuCtrlType::RespErrInvalidParameter, hdr.flags, fence_id);
+                }
                 self.contexts.insert(cmd.hdr.ctx_id, cmd.context_init);
                 self.stats.contexts_created += 1;
                 make_hdr_resp(VirtioGpuCtrlType::RespOkNodata, hdr.flags, fence_id)
@@ -429,6 +470,9 @@ impl EmuInner {
             }
             Some(VirtioGpuCtrlType::CmdResourceCreate3d) => {
                 let cmd = unsafe { core::ptr::read_unaligned(req.as_ptr() as *const VirtioGpuResourceCreate3d) };
+                if self.strict_virgl_validation && (cmd.nr_samples == 1 || cmd.bind == 0) {
+                    return make_hdr_resp(VirtioGpuCtrlType::RespErrInvalidParameter, hdr.flags, fence_id);
+                }
                 let sz = if cmd.target == 0 {
                     cmd.width as usize
                 } else {
@@ -549,6 +593,7 @@ impl EmuInner {
                 make_hdr_resp(VirtioGpuCtrlType::RespOkNodata, hdr.flags, fence_id)
             }
             Some(VirtioGpuCtrlType::CmdSetScanout) => {
+                self.stats.set_scanout_calls += 1;
                 make_hdr_resp(VirtioGpuCtrlType::RespOkNodata, hdr.flags, fence_id)
             }
             Some(VirtioGpuCtrlType::CmdResourceFlush) => {
@@ -689,8 +734,14 @@ impl VirtioHardwareBus for QemuVirtioGpuBus {
             0x3000 => Ok(0),       // events_read
             0x3004 => Ok(0),       // events_clear
             0x3008 => Ok(1),       // num_scanouts
-            0x300C => Ok(3),       // num_capsets (VIRGL, VIRGL2, VENUS)
-            0x3010 => Ok(4096),    // blob_alignment
+            0x300C => Ok(if inner.virgl_only_host { 2 } else { 3 }), // num_capsets
+            0x3010 => {
+                if inner.short_device_cfg {
+                    Err(VirtioBusError::OutOfBoundsAccess)
+                } else {
+                    Ok(4096) // blob_alignment
+                }
+            }
             _ => Ok(0),
         }
     }
@@ -789,6 +840,7 @@ impl VirtioHardwareBus for QemuVirtioGpuBus {
         let mut buf = vec![0u8; aligned];
         let va = buf.as_mut_ptr();
         inner.dma_regions.insert(pa, buf);
+        inner.stats.dma_alloc_count += 1;
         Ok(DmaAllocation {
             va,
             pa,
@@ -797,7 +849,10 @@ impl VirtioHardwareBus for QemuVirtioGpuBus {
     }
 
     fn free_dma(&mut self, alloc: DmaAllocation) {
-        self.inner.borrow_mut().dma_regions.remove(&alloc.pa);
+        let mut inner = self.inner.borrow_mut();
+        if inner.dma_regions.remove(&alloc.pa).is_some() {
+            inner.stats.dma_free_count += 1;
+        }
     }
 
     fn stall_us(&self, _us: u32) {}

@@ -111,77 +111,88 @@ impl KernelPciBus {
             return bus;
         }
 
-        let full_desc = &(*dev_info.TranslatedResourceList).List[0];
-        let partial_count = full_desc.PartialResourceList.Count;
-        let base_ptr = full_desc.PartialResourceList.PartialDescriptors.as_ptr();
-
+        let mut full_desc_ptr =
+            (*dev_info.TranslatedResourceList).List.as_ptr() as *const u8;
         let mut fallback_slot = 0usize;
-        for i in 0..(partial_count as usize) {
-            let desc = core::ptr::read_unaligned(base_ptr.add(i));
-            if desc.Type != CM_RESOURCE_TYPE_MEMORY && desc.Type != CM_RESOURCE_TYPE_MEMORY_LARGE {
-                continue;
-            }
 
-            let mem = desc.u.Memory;
-            let pa = mem.Start as u64;
-            let len: u64 = if desc.Type == CM_RESOURCE_TYPE_MEMORY_LARGE {
-                if (desc.Flags & CM_RESOURCE_MEMORY_LARGE_40) != 0 {
-                    (mem.Length as u64) << 8
-                } else if (desc.Flags & CM_RESOURCE_MEMORY_LARGE_48) != 0 {
-                    (mem.Length as u64) << 16
-                } else if (desc.Flags & CM_RESOURCE_MEMORY_LARGE_64) != 0 {
-                    (mem.Length as u64) << 32
+        for _ in 0..(list_count as usize) {
+            let full_desc =
+                &*(full_desc_ptr as *const wddm_sys::nt::CM_FULL_RESOURCE_DESCRIPTOR);
+            let partial_count = full_desc.PartialResourceList.Count as usize;
+            let base_ptr = full_desc.PartialResourceList.PartialDescriptors.as_ptr();
+
+            for i in 0..partial_count {
+                let desc = core::ptr::read_unaligned(base_ptr.add(i));
+                if desc.Type != CM_RESOURCE_TYPE_MEMORY && desc.Type != CM_RESOURCE_TYPE_MEMORY_LARGE
+                {
+                    continue;
+                }
+
+                let mem = desc.u.Memory;
+                let pa = mem.Start as u64;
+                let len: u64 = if desc.Type == CM_RESOURCE_TYPE_MEMORY_LARGE {
+                    if (desc.Flags & CM_RESOURCE_MEMORY_LARGE_40) != 0 {
+                        (mem.Length as u64) << 8
+                    } else if (desc.Flags & CM_RESOURCE_MEMORY_LARGE_48) != 0 {
+                        (mem.Length as u64) << 16
+                    } else if (desc.Flags & CM_RESOURCE_MEMORY_LARGE_64) != 0 {
+                        (mem.Length as u64) << 32
+                    } else {
+                        mem.Length as u64
+                    }
                 } else {
                     mem.Length as u64
-                }
-            } else {
-                mem.Length as u64
-            };
+                };
 
-            if len == 0 {
-                continue;
-            }
-
-            // Match translated physical start address to its exact PCI BAR index (0..5)
-            let mut target_bar = None;
-            for (slot, maybe_base) in pci_bar_bases.iter().enumerate() {
-                if *maybe_base == Some(pa) && bus.bars[slot].length == 0 {
-                    target_bar = Some(slot);
-                    break;
+                if len == 0 {
+                    continue;
                 }
-            }
-            let slot = match target_bar {
-                Some(s) => s,
-                None => {
-                    while fallback_slot < 6 && bus.bars[fallback_slot].length != 0 {
+
+                // Match translated physical start address to its exact PCI BAR index (0..5)
+                let mut target_bar = None;
+                for (slot, maybe_base) in pci_bar_bases.iter().enumerate() {
+                    if *maybe_base == Some(pa) && bus.bars[slot].length == 0 {
+                        target_bar = Some(slot);
+                        break;
+                    }
+                }
+                let slot = match target_bar {
+                    Some(s) => s,
+                    None => {
+                        while fallback_slot < 6 && bus.bars[fallback_slot].length != 0 {
+                            fallback_slot += 1;
+                        }
+                        if fallback_slot >= 6 {
+                            continue;
+                        }
+                        let s = fallback_slot;
                         fallback_slot += 1;
+                        s
                     }
-                    if fallback_slot >= 6 {
-                        continue;
-                    }
-                    let s = fallback_slot;
-                    fallback_slot += 1;
-                    s
-                }
-            };
+                };
 
-            // Map small register MMIO BARs directly; record large VRAM/SHM BARs without PTE pressure
-            if len <= MAX_KERNEL_MAPPED_BAR_BYTES {
-                let va = MmMapIoSpaceEx(mem.Start, len as usize, PAGE_READWRITE | PAGE_NOCACHE);
-                bus.bars[slot] = MappedBar {
-                    phys_addr: pa,
-                    virt_addr: va as *mut u8,
-                    length: len,
-                    mapped: !va.is_null(),
-                };
-            } else {
-                bus.bars[slot] = MappedBar {
-                    phys_addr: pa,
-                    virt_addr: core::ptr::null_mut(),
-                    length: len,
-                    mapped: false,
-                };
+                // Map small register MMIO BARs directly; record large VRAM/SHM BARs without PTE pressure
+                if len <= MAX_KERNEL_MAPPED_BAR_BYTES {
+                    let va = MmMapIoSpaceEx(mem.Start, len as usize, PAGE_READWRITE | PAGE_NOCACHE);
+                    bus.bars[slot] = MappedBar {
+                        phys_addr: pa,
+                        virt_addr: va as *mut u8,
+                        length: len,
+                        mapped: !va.is_null(),
+                    };
+                } else {
+                    bus.bars[slot] = MappedBar {
+                        phys_addr: pa,
+                        virt_addr: core::ptr::null_mut(),
+                        length: len,
+                        mapped: false,
+                    };
+                }
             }
+
+            // Advance to next variable-length CM_FULL_RESOURCE_DESCRIPTOR (16-byte header + N * 20-byte partials)
+            full_desc_ptr = full_desc_ptr
+                .add(16 + partial_count * core::mem::size_of::<wddm_sys::nt::CM_PARTIAL_RESOURCE_DESCRIPTOR>());
         }
 
         bus

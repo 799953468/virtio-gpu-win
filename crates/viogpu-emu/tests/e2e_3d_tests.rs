@@ -260,3 +260,87 @@ fn test_venus_blob_dma_transfer_and_wddm_submission_fence() {
     assert_eq!(bus_obs.stats().total_cursor_cmds, 1);
     assert_eq!(bus_obs.stats().blobs_mapped, 1);
 }
+
+#[test]
+fn test_3d_boot_quirks_zero_runtime_sync_dma_and_async_scanout() {
+    // 1. Default standard/primary WDDM allocation must default to 2D scanout-safe & nr_samples = 0
+    let default_alloc = viogpu_abi::ViogpuAllocationPrivateData::default();
+    assert_eq!(default_alloc.is_3d, 0);
+    assert_eq!(default_alloc.sample_count, 0);
+    assert_ne!(default_alloc.bind_flags, 0);
+
+    // 2. Host with VIRGL-only (no VIRGL2), zero-size capset entry, version-0 fallback, and short 16-byte DEVICE_CFG
+    let bus = QemuVirtioGpuBus::new_virgl_only_quirky();
+    let bus_obs = bus.clone();
+    let mut gpu = VirtioGpuDevice::init(bus).expect("quirky 3D host init must succeed");
+
+    assert_eq!(gpu.config.blob_alignment, 4096);
+    assert_eq!(gpu.capsets.len(), 2);
+    assert_eq!(gpu.capsets[0].capset_id, capset::VIRGL);
+    assert_eq!(gpu.capsets[0].data.len(), 64);
+    assert_eq!(gpu.capsets[1].capset_id, capset::DRM);
+    assert_eq!(gpu.capsets[1].data.len(), 0);
+    assert_eq!(gpu.preferred_3d_capset(), capset::VIRGL);
+
+    // 3. Snapshot DMA allocation counter after init: all normal sync commands + cursor must do ZERO dynamic DMA allocs!
+    let allocs_after_init = bus_obs.stats().dma_alloc_count;
+
+    // Requesting VIRGL2 on a VIRGL-only host falls back cleanly to VIRGL
+    let ctx_id = gpu
+        .create_context(capset::VIRGL2, "fallback-ctx")
+        .expect("VIRGL2 request must fall back to advertised VIRGL capset");
+    assert_eq!(gpu.contexts[&ctx_id].capset_id, capset::VIRGL);
+
+    // Strict virglrenderer validation rejects nr_samples == 1 or bind == 0; create_resource_3d normalizes both
+    let res_3d = gpu
+        .create_resource_3d(
+            ctx_id,
+            2, // Texture2d
+            PipeFormat::B8G8R8A8Unorm as u32,
+            0, // bind = 0 -> normalized to SAMPLER_VIEW | RENDER_TARGET
+            1280,
+            720,
+            1,
+            1,
+            0,
+            1, // nr_samples = 1 -> normalized to 0
+            0,
+        )
+        .expect("create_resource_3d must normalize nr_samples=1 and bind=0");
+    assert_ne!(gpu.resources[&res_3d].bind, 0);
+
+    let res_2d = gpu
+        .create_resource_2d(1, 1280, 720)
+        .expect("2D scanout resource");
+
+    gpu.move_or_update_cursor(false, 0, 0, 64, 64, 0, 0)
+        .expect("cursor move using pre-allocated DMA");
+
+    assert_eq!(
+        bus_obs.stats().dma_alloc_count,
+        allocs_after_init,
+        "Synchronous control & cursor commands must reuse pre-allocated DMA buffers with zero runtime allocations"
+    );
+
+    // 4. Non-blocking async scanout update (used by DPC after DIRQL SetVidPnSourceAddress)
+    let rect = virtio_gpu_proto::gpu::VirtioGpuRect {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 720,
+    };
+    let fence = gpu
+        .set_scanout_async(0, res_2d, rect)
+        .expect("async set_scanout must succeed");
+    assert!(fence >= 1);
+    let _ = gpu.process_completed_queues();
+    assert!(bus_obs.stats().set_scanout_calls >= 1);
+
+    // Skipping an already-destroyed resource ID in set_scanout_async must return NotFound cleanly
+    assert!(gpu.set_scanout_async(0, 999_999, rect).is_err());
+
+    // Cleanup
+    gpu.destroy_resource(res_3d).expect("destroy 3d");
+    gpu.destroy_resource(res_2d).expect("destroy 2d");
+    gpu.destroy_context(ctx_id).expect("destroy ctx");
+}

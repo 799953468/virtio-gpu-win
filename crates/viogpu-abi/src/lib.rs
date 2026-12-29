@@ -340,16 +340,16 @@ impl Default for ViogpuAllocationPrivateData {
             flags: 0,
             target: 2, // Texture2d
             pipe_format: 1, // B8G8R8A8_UNORM
-            bind_flags: 0,
+            bind_flags: (1 << 1) | (1 << 3) | (1 << 18), // RENDER_TARGET | SAMPLER_VIEW | SCANOUT
             width: 0,
             height: 0,
             depth: 1,
             array_size: 1,
             mip_levels: 1,
-            sample_count: 1,
+            sample_count: 0,
             pitch: 0,
             is_primary: 0,
-            is_3d: 1,
+            is_3d: 0,
             is_blob: 0,
             blob_mem: 0,
             blob_flags: 0,

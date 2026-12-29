@@ -9,7 +9,7 @@ use viogpu_abi::{
     ViogpuEscapeHeader, ViogpuEscapeOpcode, ViogpuStatus, VIOGPU_ABI_MAGIC,
 };
 use virtio_gpu_device::VirtioGpuDevice;
-use virtio_gpu_proto::gpu::{capset, VirtioGpuRect};
+use virtio_gpu_proto::gpu::VirtioGpuRect;
 use virtio_gpu_proto::pci::isr_status;
 use wddm_sys::kmd::*;
 use wddm_sys::nt::*;
@@ -29,6 +29,13 @@ pub struct ViogpuAdapter {
     pub lock: KSPIN_LOCK,
     pub vsync_enabled: AtomicBool,
     pub last_submitted_fence: AtomicU32,
+    /// Lock-free pending scanout update queued from DIRQL (`DxgkDdiSetVidPnSourceAddress` /
+    /// `DxgkDdiSetVidPnSourceVisibility`) and drained safely at `DISPATCH_LEVEL` in `DxgkDdiDpcRoutine`.
+    pub pending_scanout_dirty: AtomicBool,
+    pub pending_scanout_id: AtomicU32,
+    pub pending_scanout_res_id: AtomicU32,
+    pub pending_scanout_width: AtomicU32,
+    pub pending_scanout_height: AtomicU32,
     pub cursor_res_id: u32,
     pub cursor_visible: bool,
 }
@@ -195,6 +202,11 @@ unsafe extern "system" fn ddi_add_device(
         lock: 0,
         vsync_enabled: AtomicBool::new(false),
         last_submitted_fence: AtomicU32::new(0),
+        pending_scanout_dirty: AtomicBool::new(false),
+        pending_scanout_id: AtomicU32::new(0),
+        pending_scanout_res_id: AtomicU32::new(0),
+        pending_scanout_width: AtomicU32::new(0),
+        pending_scanout_height: AtomicU32::new(0),
         cursor_res_id: 0,
         cursor_visible: false,
     });
@@ -322,6 +334,54 @@ unsafe extern "system" fn ddi_interrupt_routine(
     0
 }
 
+struct NotifyInterruptCtx {
+    dxgk_interface: *const DXGKRNL_INTERFACE,
+    data: DXGKARGCB_NOTIFY_INTERRUPT_DATA,
+}
+
+unsafe extern "system" fn sync_notify_interrupt_cb(context: PVOID) -> BOOLEAN {
+    let ctx = &*(context as *const NotifyInterruptCtx);
+    let iface = &*ctx.dxgk_interface;
+    if let Some(notify_int) = iface.DxgkCbNotifyInterrupt {
+        notify_int(iface.DeviceHandle, &ctx.data);
+    }
+    1
+}
+
+/// Safely invokes `DxgkCbNotifyInterrupt` at DIRQL via `DxgkCbSynchronizeExecution` as required
+/// by the WDK SAL contract (`_IRQL_requires_(HIGH_LEVEL)`).
+unsafe fn notify_dma_completed_at_dirql(
+    adapter: &ViogpuAdapter,
+    submission_fence_id: u32,
+    node_ordinal: u32,
+    engine_ordinal: u32,
+) {
+    let mut data: DXGKARGCB_NOTIFY_INTERRUPT_DATA = core::mem::zeroed();
+    data.InterruptType = interrupt_type::DMA_COMPLETED;
+    data.u.DmaCompleted = DXGK_INTERRUPT_DMA_COMPLETED {
+        SubmissionFenceId: submission_fence_id,
+        NodeOrdinal: node_ordinal,
+        EngineOrdinal: engine_ordinal,
+    };
+
+    if let Some(sync_exec) = adapter.dxgk_interface.DxgkCbSynchronizeExecution {
+        let mut ctx = NotifyInterruptCtx {
+            dxgk_interface: &adapter.dxgk_interface,
+            data,
+        };
+        let mut ret: BOOLEAN = 0;
+        let _ = sync_exec(
+            adapter.dxgk_interface.DeviceHandle,
+            sync_notify_interrupt_cb,
+            (&mut ctx as *mut NotifyInterruptCtx) as PVOID,
+            0,
+            &mut ret,
+        );
+    } else if let Some(notify_int) = adapter.dxgk_interface.DxgkCbNotifyInterrupt {
+        notify_int(adapter.dxgk_interface.DeviceHandle, &data);
+    }
+}
+
 unsafe extern "system" fn ddi_dpc_routine(miniport_device_context: PVOID) {
     if miniport_device_context.is_null() {
         return;
@@ -330,27 +390,43 @@ unsafe extern "system" fn ddi_dpc_routine(miniport_device_context: PVOID) {
     let completed = {
         let _guard = SpinLockGuard::acquire(&mut adapter.lock);
         match adapter.gpu.as_mut() {
-            Some(gpu) => gpu.process_completed_queues(),
+            Some(gpu) => {
+                let done = gpu.process_completed_queues();
+
+                // Drain any deferred scanout flip / visibility change queued from DIRQL
+                // using asynchronous fenced commands (zero busy-wait at DISPATCH_LEVEL).
+                if adapter.pending_scanout_dirty.swap(false, Ordering::AcqRel) {
+                    let scanout_id = adapter.pending_scanout_id.load(Ordering::Acquire);
+                    let res_id = adapter.pending_scanout_res_id.load(Ordering::Acquire);
+                    let width = adapter.pending_scanout_width.load(Ordering::Acquire);
+                    let height = adapter.pending_scanout_height.load(Ordering::Acquire);
+                    let rect = VirtioGpuRect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    };
+                    let _ = gpu.set_scanout_async(scanout_id, res_id, rect);
+                    if res_id != 0 && width > 0 && height > 0 {
+                        let _ = gpu.resource_flush(res_id, rect);
+                    }
+                }
+
+                done
+            }
             None => return,
         }
     };
 
-    if let Some(notify_int) = adapter.dxgk_interface.DxgkCbNotifyInterrupt {
-        for item in &completed {
-            if let Some(wddm_fence) = item.wddm_submission_fence {
-                let mut data: DXGKARGCB_NOTIFY_INTERRUPT_DATA = core::mem::zeroed();
-                data.InterruptType = interrupt_type::DMA_COMPLETED;
-                data.u.DmaCompleted = DXGK_INTERRUPT_DMA_COMPLETED {
-                    SubmissionFenceId: wddm_fence,
-                    NodeOrdinal: 0,
-                    EngineOrdinal: 0,
-                };
-                notify_int(adapter.dxgk_interface.DeviceHandle, &data);
-            }
+    let mut notified_any = false;
+    for item in &completed {
+        if let Some(wddm_fence) = item.wddm_submission_fence {
+            notify_dma_completed_at_dirql(adapter, wddm_fence, 0, 0);
+            notified_any = true;
         }
     }
 
-    if !completed.is_empty() {
+    if notified_any {
         if let Some(notify_dpc) = adapter.dxgk_interface.DxgkCbNotifyDpc {
             notify_dpc(adapter.dxgk_interface.DeviceHandle);
         }
@@ -536,8 +612,8 @@ unsafe extern "system" fn ddi_query_adapter_info(
             caps.MaxPointerWidth = 64;
             caps.MaxPointerHeight = 64;
             caps.PointerCaps = 0x3; // Color | MaskedColor
-            caps.MaxQueuedFlipOnVSync = 1;
-            caps.FlipCaps = 0x5; // FlipOnVSyncWithNoWait | FlipInterval
+            caps.MaxQueuedFlipOnVSync = 0;
+            caps.FlipCaps = 0x8; // FlipImmediateMmIo (no hardware CRTC VSync IRQ stall)
             caps.SchedulingCaps = 0x1; // MultiEngineAware
             caps.MemoryManagementCaps[0] = 0x0;
             caps.GpuEngineTopology.NbAsymetricProcessingNodes = 1;
@@ -646,20 +722,13 @@ unsafe extern "system" fn ddi_create_device(
         return STATUS_INVALID_PARAMETER;
     }
     let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
-    let virtio_ctx_id = {
-        let _guard = SpinLockGuard::acquire(&mut adapter.lock);
-        match adapter.gpu.as_mut() {
-            Some(gpu) if gpu.supports_virgl() => {
-                gpu.create_context(capset::VIRGL2, "wddm-device").unwrap_or(0)
-            }
-            _ => 0,
-        }
-    };
 
+    // Do not eagerly create a host VirGL context for every GDI/CSRSS/DWM WDDM device during boot;
+    // 3D contexts are created lazily via `DxgkDdiCreateContext` (with VIOGPU_ABI_MAGIC) or Escape.
     let dev = Box::new(ViogpuDeviceHandle {
         adapter: adapter as *mut ViogpuAdapter,
         dxgk_device: (*args).hDevice,
-        virtio_ctx_id,
+        virtio_ctx_id: 0,
     });
     (*args).hDevice = Box::into_raw(dev) as HANDLE;
     STATUS_SUCCESS
@@ -691,7 +760,8 @@ unsafe extern "system" fn ddi_create_context(
     let adapter = &mut *dev.adapter;
     let create = &mut *args;
 
-    let mut capset_id = capset::VIRGL2;
+    let mut requested_3d_ctx = false;
+    let mut capset_id = 0u32;
     let mut name_buf = [0u8; 32];
     let mut name_len = 0usize;
     if !create.pPrivateDriverData.is_null()
@@ -700,21 +770,30 @@ unsafe extern "system" fn ddi_create_context(
         let priv_data =
             core::ptr::read_unaligned(create.pPrivateDriverData as *const ViogpuContextPrivateData);
         if priv_data.magic == VIOGPU_ABI_MAGIC {
+            requested_3d_ctx = true;
             capset_id = priv_data.capset_id;
             name_buf = priv_data.debug_name;
             name_len = name_buf.iter().position(|&b| b == 0).unwrap_or(32);
         }
     }
 
-    let ctx_name = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("wddm-ctx");
-    let virtio_ctx_id = {
+    let virtio_ctx_id = if requested_3d_ctx {
+        let ctx_name = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("wddm-ctx");
         let _guard = SpinLockGuard::acquire(&mut adapter.lock);
         match adapter.gpu.as_mut() {
             Some(gpu) if gpu.supports_virgl() => {
-                gpu.create_context(capset_id, ctx_name).unwrap_or(dev.virtio_ctx_id)
+                let effective = if capset_id == 0 {
+                    gpu.preferred_3d_capset()
+                } else {
+                    capset_id
+                };
+                gpu.create_context(effective, ctx_name)
+                    .unwrap_or(dev.virtio_ctx_id)
             }
             _ => dev.virtio_ctx_id,
         }
+    } else {
+        dev.virtio_ctx_id
     };
 
     create.ContextInfo.DmaBufferSize = 64 * 1024;
@@ -784,21 +863,28 @@ unsafe extern "system" fn ddi_create_allocation(
             (width as usize) * (height as usize) * 4
         };
 
-        let host_res_id = {
+        let (host_res_id, actual_is_3d, actual_is_blob) = {
             let _guard = SpinLockGuard::acquire(&mut adapter.lock);
             match adapter.gpu.as_mut() {
                 Some(gpu) => {
+                    let mut created_id = 0u32;
+                    let mut used_3d = false;
+                    let mut used_blob = false;
+
                     if priv_data.is_blob != 0 && gpu.supports_blob() {
-                        gpu.create_blob(
+                        if let Ok(id) = gpu.create_blob(
                             priv_data.ctx_id,
                             priv_data.blob_mem,
                             priv_data.blob_flags,
                             priv_data.blob_id,
                             byte_size as u64,
-                        )
-                        .unwrap_or(0)
+                        ) {
+                            created_id = id;
+                            used_blob = true;
+                            used_3d = true;
+                        }
                     } else if priv_data.is_3d != 0 && gpu.supports_virgl() {
-                        gpu.create_resource_3d(
+                        if let Ok(id) = gpu.create_resource_3d(
                             priv_data.ctx_id,
                             priv_data.target,
                             priv_data.pipe_format,
@@ -810,12 +896,25 @@ unsafe extern "system" fn ddi_create_allocation(
                             priv_data.mip_levels.saturating_sub(1),
                             priv_data.sample_count,
                             priv_data.flags,
-                        )
-                        .unwrap_or(0)
-                    } else {
-                        gpu.create_resource_2d(priv_data.pipe_format.max(1), width, height)
-                            .unwrap_or(0)
+                        ) {
+                            created_id = id;
+                            used_3d = true;
+                        }
                     }
+
+                    // Always fall back to a standard 2D scanout resource if 3D/blob creation was
+                    // not requested or was rejected by the host renderer, so primary/GDI/boot
+                    // allocations never fail with STATUS_GRAPHICS_NO_VIDEO_MEMORY.
+                    if created_id == 0 {
+                        let fmt_2d = if priv_data.pipe_format == 0 || priv_data.pipe_format > 4 {
+                            1 // B8G8R8A8_UNORM
+                        } else {
+                            priv_data.pipe_format
+                        };
+                        created_id = gpu.create_resource_2d(fmt_2d, width, height).unwrap_or(0);
+                    }
+
+                    (created_id, used_3d, used_blob)
                 }
                 None => return STATUS_DEVICE_REMOVED,
             }
@@ -826,6 +925,8 @@ unsafe extern "system" fn ddi_create_allocation(
         }
 
         priv_data.host_res_id = host_res_id;
+        priv_data.is_3d = u32::from(actual_is_3d);
+        priv_data.is_blob = u32::from(actual_is_blob);
         if !info.pPrivateDriverData.is_null()
             && (info.PrivateDriverDataSize as usize) >= size_of::<ViogpuAllocationPrivateData>()
         {
@@ -853,8 +954,8 @@ unsafe extern "system" fn ddi_create_allocation(
             pitch: priv_data.pitch.max(width * 4),
             byte_size: info.Size,
             is_primary: priv_data.is_primary != 0,
-            is_3d: priv_data.is_3d != 0,
-            is_blob: priv_data.is_blob != 0,
+            is_3d: actual_is_3d,
+            is_blob: actual_is_blob,
         });
         info.hAllocation = Box::into_raw(alloc) as HANDLE;
     }
@@ -1046,18 +1147,15 @@ unsafe extern "system" fn ddi_submit_command(
     }
 
     // If this submission was a paging/no-op DMA packet with no VirtIO command emitted,
-    // immediately signal WDDM completion so the scheduler advances without stalling.
+    // immediately signal WDDM completion (at DIRQL via DxgkCbSynchronizeExecution) so the
+    // scheduler advances without stalling.
     if !dispatched_to_hw {
-        if let Some(notify_int) = adapter.dxgk_interface.DxgkCbNotifyInterrupt {
-            let mut data: DXGKARGCB_NOTIFY_INTERRUPT_DATA = core::mem::zeroed();
-            data.InterruptType = interrupt_type::DMA_COMPLETED;
-            data.u.DmaCompleted = DXGK_INTERRUPT_DMA_COMPLETED {
-                SubmissionFenceId: sub.SubmissionFenceId,
-                NodeOrdinal: sub.NodeOrdinal,
-                EngineOrdinal: sub.EngineOrdinal,
-            };
-            notify_int(adapter.dxgk_interface.DeviceHandle, &data);
-        }
+        notify_dma_completed_at_dirql(
+            adapter,
+            sub.SubmissionFenceId,
+            sub.NodeOrdinal,
+            sub.EngineOrdinal,
+        );
         if let Some(notify_dpc) = adapter.dxgk_interface.DxgkCbNotifyDpc {
             notify_dpc(adapter.dxgk_interface.DeviceHandle);
         }
@@ -1136,23 +1234,31 @@ unsafe extern "system" fn ddi_set_vidpn_source_address(
     if h_adapter.is_null() || args.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
+    let adapter = &*(h_adapter as *const ViogpuAdapter);
     let sa = &*args;
     if sa.hAllocation.is_null() {
         return STATUS_SUCCESS;
     }
+    // DxgkDdiSetVidPnSourceAddress may be called at DIRQL (_IRQL_requires_max_(PROFILE_LEVEL - 1)).
+    // Never acquire DISPATCH_LEVEL spinlocks, allocate memory, or stall here; record the target
+    // scanout atomically and defer the VirtIO-GPU scanout update to DxgkDdiDpcRoutine.
     let alloc = &*(sa.hAllocation as *const ViogpuAllocationHandle);
-    let rect = VirtioGpuRect {
-        x: 0,
-        y: 0,
-        width: alloc.width,
-        height: alloc.height,
-    };
+    adapter
+        .pending_scanout_id
+        .store(sa.VidPnSourceId, Ordering::Relaxed);
+    adapter
+        .pending_scanout_res_id
+        .store(alloc.host_res_id, Ordering::Relaxed);
+    adapter
+        .pending_scanout_width
+        .store(alloc.width, Ordering::Relaxed);
+    adapter
+        .pending_scanout_height
+        .store(alloc.height, Ordering::Relaxed);
+    adapter.pending_scanout_dirty.store(true, Ordering::Release);
 
-    let _guard = SpinLockGuard::acquire(&mut adapter.lock);
-    if let Some(gpu) = adapter.gpu.as_mut() {
-        let _ = gpu.set_scanout(sa.VidPnSourceId, alloc.host_res_id, rect);
-        let _ = gpu.resource_flush(alloc.host_res_id, rect);
+    if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
+        queue_dpc(adapter.dxgk_interface.DeviceHandle);
     }
     STATUS_SUCCESS
 }
@@ -1164,12 +1270,18 @@ unsafe extern "system" fn ddi_set_vidpn_source_visibility(
     if h_adapter.is_null() || args.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
+    let adapter = &*(h_adapter as *const ViogpuAdapter);
     let vis = &*args;
     if vis.Visible == 0 {
-        let _guard = SpinLockGuard::acquire(&mut adapter.lock);
-        if let Some(gpu) = adapter.gpu.as_mut() {
-            let _ = gpu.set_scanout(vis.VidPnSourceId, 0, VirtioGpuRect::default());
+        adapter
+            .pending_scanout_id
+            .store(vis.VidPnSourceId, Ordering::Relaxed);
+        adapter.pending_scanout_res_id.store(0, Ordering::Relaxed);
+        adapter.pending_scanout_width.store(0, Ordering::Relaxed);
+        adapter.pending_scanout_height.store(0, Ordering::Relaxed);
+        adapter.pending_scanout_dirty.store(true, Ordering::Release);
+        if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
+            queue_dpc(adapter.dxgk_interface.DeviceHandle);
         }
     }
     STATUS_SUCCESS
