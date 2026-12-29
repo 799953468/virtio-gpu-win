@@ -612,8 +612,8 @@ unsafe extern "system" fn ddi_query_adapter_info(
             caps.MaxPointerWidth = 64;
             caps.MaxPointerHeight = 64;
             caps.PointerCaps = 0x3; // Color | MaskedColor
-            caps.MaxQueuedFlipOnVSync = 0;
-            caps.FlipCaps = 0x8; // FlipImmediateMmIo (no hardware CRTC VSync IRQ stall)
+            caps.MaxQueuedFlipOnVSync = 1;
+            caps.FlipCaps = 0x5; // FlipOnVSyncWithNoWait | FlipInterval (required by WDDM 1.3 dxgkrnl)
             caps.SchedulingCaps = 0x1; // MultiEngineAware
             caps.MemoryManagementCaps[0] = 0x0;
             caps.GpuEngineTopology.NbAsymetricProcessingNodes = 1;
