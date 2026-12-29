@@ -38,6 +38,8 @@ pub struct ViogpuAdapter {
     pub pending_scanout_height: AtomicU32,
     pub cursor_res_id: u32,
     pub cursor_visible: bool,
+    /// Bitmask of `DXGK_QUERYADAPTERINFOTYPE` values queried by `dxgkrnl.sys` (telemetry).
+    pub qai_mask: AtomicU32,
 }
 
 /// Per-process KMD state (`DxgkDdiCreateProcess`).
@@ -178,13 +180,13 @@ pub unsafe fn driver_entry(
         return STATUS_INVALID_PARAMETER;
     }
 
-    klog_info(b"[viogpu3d] DriverEntry: initializing Rust WDDM 1.3 VirtIO-GPU 3D driver\n\0");
+    klog_info(b"[viogpu3d] DriverEntry: initializing Rust WDDM 2.0 VirtIO-GPU 3D driver\n\0");
     kdiag_u32(&DIAG_STAGE, 1);
     kdiag_u32(&DIAG_INIT_ERR, 0);
     kdiag_u32(&DIAG_QAI, 0);
 
     let mut init = Box::new(DRIVER_INITIALIZATION_DATA::default());
-    init.Version = DXGKDDI_INTERFACE_VERSION_WDDM1_3;
+    init.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
 
     // Lifecycle & PnP
     init.DxgkDdiAddDevice = Some(ddi_add_device);
@@ -209,6 +211,8 @@ pub unsafe fn driver_entry(
     // Adapter, Process, Device, Context & Allocations
     init.DxgkDdiQueryAdapterInfo = Some(ddi_query_adapter_info);
     init.DxgkDdiGetNodeMetadata = Some(ddi_get_node_metadata);
+    init.DxgkDdiCalibrateGpuClock = Some(ddi_calibrate_gpu_clock);
+    init.DxgkDdiSetStablePowerState = Some(ddi_set_stable_power_state);
     init.DxgkDdiCreateProcess = Some(ddi_create_process);
     init.DxgkDdiDestroyProcess = Some(ddi_destroy_process);
     init.DxgkDdiCreateDevice = Some(ddi_create_device);
@@ -287,6 +291,7 @@ unsafe extern "system" fn ddi_add_device(
         pending_scanout_height: AtomicU32::new(0),
         cursor_res_id: 0,
         cursor_visible: false,
+        qai_mask: AtomicU32::new(0),
     });
     KeInitializeSpinLock(&mut adapter.lock);
 
@@ -314,7 +319,7 @@ unsafe extern "system" fn ddi_start_device(
     let adapter = &mut *(miniport_device_context as *mut ViogpuAdapter);
     adapter.start_info = *dxgk_start_info;
 
-    // Safely copy only `dxgk_interface->Size` bytes (264 bytes on WDDM 1.3) to avoid
+    // Safely copy only `dxgk_interface->Size` bytes (312 bytes on WDDM 2.0) to avoid
     // reading past the end of `dxgkrnl`'s allocation into an unmapped guard page.
     core::ptr::write_bytes(
         (&mut adapter.dxgk_interface as *mut DXGKRNL_INTERFACE) as *mut u8,
@@ -675,7 +680,11 @@ unsafe extern "system" fn ddi_query_adapter_info(
     }
     let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
     let q = &*args;
-    kdiag_u32(&DIAG_QAI, q.Type);
+    let bit = if q.Type < 32 { 1u32 << q.Type } else { 0x8000_0000 };
+    let prev_mask = adapter.qai_mask.fetch_or(bit, Ordering::AcqRel);
+    if (prev_mask & bit) == 0 {
+        kdiag_u32(&DIAG_QAI, prev_mask | bit);
+    }
 
     match q.Type {
         query_adapter_info::UMDRIVERPRIVATE => {
@@ -712,16 +721,16 @@ unsafe extern "system" fn ddi_query_adapter_info(
             let caps = &mut *(q.pOutputData as *mut DXGK_DRIVERCAPS_WDDM2_0);
             caps.HighestAcceptableAddress = 0x0000_FFFF_FFFF_FFFFi64;
             caps.MaxAllocationListSlotId = 32;
-            caps.ApertureSegmentCommitLimit = 256 * 1024 * 1024;
+            caps.ApertureSegmentCommitLimit = 512 * 1024 * 1024;
             caps.MaxPointerWidth = 64;
             caps.MaxPointerHeight = 64;
             caps.PointerCaps = 0x3; // Color | MaskedColor
             caps.MaxQueuedFlipOnVSync = 1;
-            caps.FlipCaps = 0x5; // FlipOnVSyncWithNoWait | FlipInterval (required by WDDM 1.3 dxgkrnl)
+            caps.FlipCaps = 0x5; // FlipOnVSyncWithNoWait | FlipInterval (required by dxgkrnl)
             caps.SchedulingCaps = 0x1; // MultiEngineAware
-            caps.MemoryManagementCaps[0] = 0x0;
+            caps.MemoryManagementCaps = [0, 0]; // Physical segment addressing (VirtualAddressingSupported = 0)
             caps.GpuEngineTopology.NbAsymetricProcessingNodes = 1;
-            caps.WDDMVersion = DXGKDDI_WDDMv1_3;
+            caps.WDDMVersion = DXGKDDI_WDDMv2;
             caps.PreemptionCaps = [
                 D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY,
                 D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY,
@@ -729,6 +738,9 @@ unsafe extern "system" fn ddi_query_adapter_info(
             caps.SupportNonVGA = 1;
             caps.SupportPerEngineTDR = 1;
             caps.SupportSurpriseRemovalInHibernation = 1;
+            if (q.OutputDataSize as usize) >= size_of::<DXGK_DRIVERCAPS_WDDM2_0>() {
+                caps.SupportSurpriseRemoval = 1;
+            }
             STATUS_SUCCESS
         }
         query_adapter_info::NUMPOWERCOMPONENTS => {
@@ -745,30 +757,101 @@ unsafe extern "system" fn ddi_query_adapter_info(
                 return STATUS_BUFFER_TOO_SMALL;
             }
             let out = &mut *(q.pOutputData as *mut DXGK_QUERYSEGMENTOUT3);
+            out.NbSegment = 1;
+            out.PagingBufferSegmentId = 1;
+            out.PagingBufferSize = 64 * 1024;
+            out.PagingBufferPrivateDataSize = 256;
             if out.pSegmentDescriptor.is_null() {
-                out.NbSegment = 1;
                 return STATUS_SUCCESS;
             }
 
-            // Segment 1: 256 MiB cache-coherent Aperture segment backed by Windows system RAM MDLs.
+            // Segment 1: 512 MiB cache-coherent Aperture segment backed by Windows system RAM MDLs.
             // Note: CpuVisible MUST be 0 when CpuTranslatedAddress is 0 so dxgmms2 never maps PA 0.
             let seg0 = &mut *out.pSegmentDescriptor.add(0);
             *seg0 = DXGK_SEGMENTDESCRIPTOR3::default();
             seg0.Flags = 0x1 | 0x10; // Aperture | CacheCoherent
             seg0.BaseAddress = 0x1000_0000;
             seg0.CpuTranslatedAddress = 0;
-            seg0.Size = 256 * 1024 * 1024;
-            seg0.CommitLimit = 256 * 1024 * 1024;
-
+            seg0.Size = 512 * 1024 * 1024;
+            seg0.CommitLimit = 512 * 1024 * 1024;
+            STATUS_SUCCESS
+        }
+        query_adapter_info::QUERYSEGMENT4 => {
+            if q.pOutputData.is_null()
+                || (q.OutputDataSize as usize) < size_of::<DXGK_QUERYSEGMENTOUT4>()
+            {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            let out = &mut *(q.pOutputData as *mut DXGK_QUERYSEGMENTOUT4);
             out.NbSegment = 1;
             out.PagingBufferSegmentId = 1;
             out.PagingBufferSize = 64 * 1024;
             out.PagingBufferPrivateDataSize = 256;
+            if out.pSegmentDescriptor.is_null() {
+                return STATUS_SUCCESS;
+            }
+
+            let stride = if out.SegmentDescriptorStride > 0 {
+                out.SegmentDescriptorStride
+            } else {
+                size_of::<DXGK_SEGMENTDESCRIPTOR4>()
+            };
+            if stride < size_of::<DXGK_SEGMENTDESCRIPTOR4>() {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            core::ptr::write_bytes(out.pSegmentDescriptor, 0, stride);
+            let seg0 = &mut *(out.pSegmentDescriptor as *mut DXGK_SEGMENTDESCRIPTOR4);
+            seg0.Flags = 0x1 | 0x10; // Aperture | CacheCoherent
+            seg0.BaseAddress = 0x1000_0000;
+            seg0.Size = 512 * 1024 * 1024;
+            seg0.CommitLimit = 512 * 1024 * 1024;
+            seg0.CpuTranslatedAddress = 0;
+            STATUS_SUCCESS
+        }
+        query_adapter_info::PHYSICALADAPTERCAPS => {
+            if q.pOutputData.is_null()
+                || (q.OutputDataSize as usize) < size_of::<DXGK_PHYSICALADAPTERCAPS>()
+            {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            core::ptr::write_bytes(q.pOutputData as *mut u8, 0, q.OutputDataSize as usize);
+            let out = &mut *(q.pOutputData as *mut DXGK_PHYSICALADAPTERCAPS);
+            out.NumExecutionNodes = 1;
+            out.PagingNodeIndex = 0;
+            out.DxgkPhysicalAdapterHandle = adapter.dxgk_interface.DeviceHandle;
+            out.Flags = 0; // Physical segment addressing (IoMmuSupported = 0, GpuMmuSupported = 0)
+            STATUS_SUCCESS
+        }
+        query_adapter_info::DISPLAY_DRIVERCAPS_EXTENSION => {
+            if q.pOutputData.is_null() || q.OutputDataSize < 4 {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            core::ptr::write_bytes(q.pOutputData as *mut u8, 0, q.OutputDataSize as usize);
             STATUS_SUCCESS
         }
         _ => STATUS_NOT_SUPPORTED,
     }
 }
+
+unsafe extern "system" fn ddi_calibrate_gpu_clock(
+    _h_adapter: HANDLE,
+    _node_ordinal: UINT,
+    _engine_ordinal: UINT,
+    clock_calibration: *mut DXGKARG_CALIBRATEGPUCLOCK,
+) -> NTSTATUS {
+    if clock_calibration.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut freq: LARGE_INTEGER = 0;
+    let now = KeQueryPerformanceCounter(&mut freq);
+    let out = &mut *clock_calibration;
+    out.GpuFrequency = if freq > 0 { freq as ULONGLONG } else { 10_000_000 };
+    out.GpuClockCounter = if now > 0 { now as ULONGLONG } else { 0 };
+    out.CpuClockCounter = if now > 0 { now as ULONGLONG } else { 0 };
+    STATUS_SUCCESS
+}
+
+unsafe extern "system" fn ddi_set_stable_power_state(_h_adapter: HANDLE, _args: PCVOID) {}
 
 unsafe extern "system" fn ddi_get_node_metadata(
     _h_adapter: HANDLE,

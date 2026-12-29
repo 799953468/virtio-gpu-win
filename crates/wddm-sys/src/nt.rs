@@ -232,6 +232,7 @@ extern "system" {
     pub fn KeAcquireSpinLockRaiseToDpc(SpinLock: *mut KSPIN_LOCK) -> KIRQL;
     pub fn KeReleaseSpinLock(SpinLock: *mut KSPIN_LOCK, NewIrql: KIRQL);
     pub fn KeStallExecutionProcessor(MicroSeconds: u32);
+    pub fn KeQueryPerformanceCounter(PerformanceFrequency: *mut LARGE_INTEGER) -> LARGE_INTEGER;
 
     pub fn MmMapIoSpaceEx(
         PhysicalAddress: PHYSICAL_ADDRESS,

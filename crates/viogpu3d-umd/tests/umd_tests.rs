@@ -84,20 +84,98 @@ fn test_vulkan_icd_negotiation_and_dispatch() {
 }
 
 #[test]
-fn test_d3d9_returns_notimpl_and_live_d3d11_falls_back_safely_for_dwm_rdp() {
+fn test_d3d9_returns_notimpl_and_live_d3d11_respects_virgl_caps_and_kill_switch() {
     assert_eq!(unsafe { OpenAdapter(core::ptr::null_mut()) }, E_NOTIMPL);
 
-    let dummy_cbs: D3DDDI_ADAPTERCALLBACKS = unsafe { core::mem::zeroed() };
+    unsafe extern "system" fn mock_query_adapter_virgl(
+        _h_adapter: wddm_sys::nt::HANDLE,
+        p_data: *mut wddm_sys::umd::D3DDDICB_QUERYADAPTERINFO,
+    ) -> wddm_sys::nt::HRESULT {
+        if p_data.is_null() || (*p_data).pPrivateDriverData.is_null() {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        let caps = &mut *((*p_data).pPrivateDriverData as *mut viogpu_abi::ViogpuEscapeAdapterCaps);
+        caps.cap_flags = viogpu_abi::adapter_cap_flags::VIRGL_3D;
+        S_OK
+    }
+
+    let cbs = D3DDDI_ADAPTERCALLBACKS {
+        pfnQueryAdapterInfoCb: Some(mock_query_adapter_virgl),
+        pfnGetMultisampleMethodListCb: core::ptr::null_mut(),
+        pfnQueryAdapterInfoCb2: core::ptr::null_mut(),
+    };
     let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
     let mut open_args = D3D10DDIARG_OPENADAPTER {
         hRTAdapter: D3D10DDI_HRTADAPTER::default(),
         hAdapter: D3D10DDI_HADAPTER::default(),
         Interface: D3D11_0_DDI_INTERFACE_VERSION,
         Version: 4,
-        pAdapterCallbacks: &dummy_cbs,
+        pAdapterCallbacks: &cbs,
         pAdapterFuncs_2: &mut adapter_funcs,
     };
+
+    // Enabled by default when host advertises VIRGL_3D
+    std::env::remove_var("VIOGPU_DISABLE_D3D11_UMD");
+    assert_eq!(unsafe { OpenAdapter10_2(&mut open_args) }, S_OK);
+    assert_eq!(
+        unsafe { (adapter_funcs.pfnCloseAdapter.unwrap())(open_args.hAdapter) },
+        S_OK
+    );
+
+    // Emergency kill switch disables D3D11 UMD cleanly
+    std::env::set_var("VIOGPU_DISABLE_D3D11_UMD", "1");
     assert_eq!(unsafe { OpenAdapter10_2(&mut open_args) }, DXGI_ERROR_UNSUPPORTED);
+    std::env::remove_var("VIOGPU_DISABLE_D3D11_UMD");
+}
+
+#[test]
+fn test_dxbc_to_tgsi_extended_sm4_opcodes_and_saturate() {
+    use viogpu3d_umd::dxbc_to_tgsi::{sm_opcode, sm_reg, wrap_sm_tokens_in_dxbc};
+
+    let op = |code: u32, len: u32, sat: bool| -> u32 {
+        (code & 0x7ff) | (if sat { 1 << 13 } else { 0 }) | ((len & 0x7f) << 24)
+    };
+    let dst = |reg: u32, mask: u32| -> u32 {
+        2 | ((mask & 0xf) << 4) | ((reg & 0xff) << 12) | (1 << 20)
+    };
+    let src = |reg: u32| -> u32 { 2 | (1 << 2) | (0xE4 << 4) | ((reg & 0xff) << 12) | (1 << 20) };
+
+    let mut toks = vec![
+        (0u32 << 16) | (4 << 4), // PROG_PIXEL SM4.0
+        0,
+        op(sm_opcode::DCL_TEMPS, 2, false),
+        2,
+        op(sm_opcode::DCL_INPUT_PS, 3, false),
+        dst(sm_reg::INPUT, 0xf),
+        0,
+        op(sm_opcode::DCL_OUTPUT, 3, false),
+        dst(sm_reg::OUTPUT, 0xf),
+        0,
+        op(sm_opcode::DIV, 7, true),
+        dst(sm_reg::TEMP, 0xf),
+        0,
+        src(sm_reg::INPUT),
+        0,
+        src(sm_reg::INPUT),
+        0,
+        op(sm_opcode::ITOF, 5, false),
+        dst(sm_reg::TEMP, 0xf),
+        1,
+        src(sm_reg::TEMP),
+        0,
+        op(sm_opcode::MOV, 5, true),
+        dst(sm_reg::OUTPUT, 0xf),
+        0,
+        src(sm_reg::TEMP),
+        1,
+        op(sm_opcode::RET, 1, false),
+    ];
+    toks[1] = toks.len() as u32;
+    let dxbc = wrap_sm_tokens_in_dxbc(&toks);
+    let translated = translate_dxbc_to_tgsi(&dxbc).expect("extended PS translation");
+    assert!(translated.tgsi_text.contains("DIV_SAT TEMP[0], IN[0], IN[0]"));
+    assert!(translated.tgsi_text.contains("I2F TEMP[1], TEMP[0]"));
+    assert!(translated.tgsi_text.contains("MOV_SAT OUT[0], TEMP[1]"));
 }
 
 #[test]
@@ -272,6 +350,29 @@ fn test_full_d3d11_umd_ddi_device_resource_map_view_shader_and_dxgi_callbacks() 
     assert_eq!(res_status, DXGI_DDI_RESIDENCY_FULLY_RESIDENT);
 
     unsafe { destroy_res(h_dev, h_res) };
+
+    // 6. Verify OpenResource initializes a valid resource handle safely (shared surfaces / DWM)
+    let open_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        PVOID,
+        D3D10DDI_HRESOURCE,
+        D3D10DDI_HRTRESOURCE,
+    ) = unsafe { core::mem::transmute(dev_funcs.pfnOpenResource) };
+    let mut opened_storage = vec![0u8; res_sz];
+    let h_opened = D3D10DDI_HRESOURCE {
+        pDrvPrivate: opened_storage.as_mut_ptr() as PVOID,
+    };
+    unsafe { open_res(h_dev, core::ptr::null_mut(), h_opened, D3D10DDI_HRTRESOURCE::default()) };
+    let mut opened_mapped = D3D10DDI_MAPPED_SUBRESOURCE {
+        pData: core::ptr::null_mut(),
+        RowPitch: 0,
+        DepthPitch: 0,
+    };
+    unsafe { map_res(h_dev, h_opened, 0, D3D10_DDI_MAP_WRITE, 0, &mut opened_mapped) };
+    assert!(!opened_mapped.pData.is_null());
+    unsafe { unmap_res(h_dev, h_opened, 0) };
+    unsafe { destroy_res(h_dev, h_opened) };
+
     unsafe { (dev_funcs.pfnDestroyDevice.unwrap())(h_dev) };
     assert_eq!(
         unsafe { (adapter_funcs.pfnCloseAdapter.unwrap())(open_args.hAdapter) },

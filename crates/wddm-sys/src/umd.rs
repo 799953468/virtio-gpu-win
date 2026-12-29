@@ -445,11 +445,19 @@ pub struct DXGI1_1_DDI_BASE_FUNCTIONS {
     pub pfnResolveSharedResource: Option<unsafe extern "system" fn(PVOID) -> HRESULT>,
 }
 
+/// `D3DDDICB_QUERYADAPTERINFO` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_QUERYADAPTERINFO {
+    pub pPrivateDriverData: PVOID,
+    pub PrivateDriverDataSize: UINT,
+}
+
 /// `D3DDDI_ADAPTERCALLBACKS` (24 bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct D3DDDI_ADAPTERCALLBACKS {
-    pub pfnQueryAdapterInfoCb: Option<unsafe extern "system" fn(HANDLE, PVOID) -> HRESULT>,
+    pub pfnQueryAdapterInfoCb: Option<unsafe extern "system" fn(HANDLE, *mut D3DDDICB_QUERYADAPTERINFO) -> HRESULT>,
     pub pfnGetMultisampleMethodListCb: PVOID,
     pub pfnQueryAdapterInfoCb2: PVOID,
 }
@@ -671,7 +679,34 @@ pub struct D3D11DDI_DEVICEFUNCS {
     // 101..150: D3D10.1 + D3D11.0 entries
     pub pfnResourceConvert: PVOID,                          // 101 (808)
     pub pfnResourceConvertRegion: PVOID,                    // 102 (816)
-    pub D3d11EntriesPreCs: [PVOID; 28],                     // 103..131 (824..1048)
+    pub pfnDrawIndexedInstancedIndirect: PVOID,             // 103 (824)
+    pub pfnDrawInstancedIndirect: PVOID,                    // 104 (832)
+    pub pfnCommandListExecute: PVOID,                       // 105 (840)
+    pub pfnHsSetShaderResources: PVOID,                     // 106 (848)
+    pub pfnHsSetShader: PVOID,                              // 107 (856)
+    pub pfnHsSetSamplers: PVOID,                            // 108 (864)
+    pub pfnHsSetConstantBuffers: PVOID,                     // 109 (872)
+    pub pfnDsSetShaderResources: PVOID,                     // 110 (880)
+    pub pfnDsSetShader: PVOID,                              // 111 (888)
+    pub pfnDsSetSamplers: PVOID,                            // 112 (896)
+    pub pfnDsSetConstantBuffers: PVOID,                     // 113 (904)
+    pub pfnCreateHullShader: PVOID,                         // 114 (912)
+    pub pfnCreateDomainShader: PVOID,                       // 115 (920)
+    pub pfnCheckDeferredContextHandleSizes: PVOID,          // 116 (928)
+    pub pfnCalcDeferredContextHandleSize: PVOID,            // 117 (936)
+    pub pfnCalcPrivateDeferredContextSize: PVOID,           // 118 (944)
+    pub pfnCreateDeferredContext: PVOID,                    // 119 (952)
+    pub pfnAbandonCommandList: PVOID,                       // 120 (960)
+    pub pfnCalcPrivateCommandListSize: PVOID,               // 121 (968)
+    pub pfnCreateCommandList: PVOID,                        // 122 (976)
+    pub pfnDestroyCommandList: PVOID,                       // 123 (984)
+    pub pfnCalcPrivateTessellationShaderSize: PVOID,        // 124 (992)
+    pub pfnPsSetShaderWithIfaces: PVOID,                    // 125 (1000)
+    pub pfnVsSetShaderWithIfaces: PVOID,                    // 126 (1008)
+    pub pfnGsSetShaderWithIfaces: PVOID,                    // 127 (1016)
+    pub pfnHsSetShaderWithIfaces: PVOID,                    // 128 (1024)
+    pub pfnDsSetShaderWithIfaces: PVOID,                    // 129 (1032)
+    pub pfnCsSetShaderWithIfaces: PVOID,                    // 130 (1040)
     pub pfnCreateComputeShader: PVOID,                      // 131 (1048)
     pub pfnCsSetShader: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HSHADER)>, // 132 (1056)
     pub pfnCsSetShaderResources: PVOID,                     // 133 (1064)
@@ -684,7 +719,13 @@ pub struct D3D11DDI_DEVICEFUNCS {
     pub pfnClearUnorderedAccessViewFloat: PVOID,            // 140 (1120)
     pub pfnCsSetUnorderedAccessViews: PVOID,                // 141 (1128)
     pub pfnDispatch: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT, UINT)>, // 142 (1136)
-    pub D3d11EntriesPostDispatch: [PVOID; 7],               // 143..150 (1144..1200)
+    pub pfnDispatchIndirect: PVOID,                         // 143 (1144)
+    pub pfnSetResourceMinLOD: PVOID,                        // 144 (1152)
+    pub pfnCopyStructureCount: PVOID,                       // 145 (1160)
+    pub pfnRecycleCommandList: PVOID,                       // 146 (1168)
+    pub pfnRecycleCreateCommandList: PVOID,                 // 147 (1176)
+    pub pfnRecycleCreateDeferredContext: PVOID,             // 148 (1184)
+    pub pfnRecycleDestroyCommandList: PVOID,                // 149 (1192)
 }
 
 impl Default for D3D11DDI_DEVICEFUNCS {
@@ -792,10 +833,16 @@ const _: () = {
     assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnCreateResource) == 464);
     assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnCreateVertexShader) == 664);
     assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnDestroyDevice) == 792);
+    assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnCreateHullShader) == 912);
+    assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnCalcPrivateTessellationShaderSize) == 992);
+    assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnPsSetShaderWithIfaces) == 1000);
+    assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnVsSetShaderWithIfaces) == 1008);
     assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnCreateComputeShader) == 1048);
     assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnCsSetShader) == 1056);
     assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnDispatch) == 1136);
+    assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnRecycleDestroyCommandList) == 1192);
 
+    assert!(size_of::<D3DDDICB_QUERYADAPTERINFO>() == 16);
     assert!(size_of::<D3DDDI_ADAPTERCALLBACKS>() == 24);
     assert!(size_of::<D3DDDI_DEVICECALLBACKS>() == 520);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnAllocateCb) == 0);

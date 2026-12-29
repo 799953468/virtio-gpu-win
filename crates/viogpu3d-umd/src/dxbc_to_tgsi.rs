@@ -40,6 +40,10 @@ pub mod sm_opcode {
     pub const ADD: u32 = 0;
     pub const AND: u32 = 1;
     pub const BREAK: u32 = 2;
+    pub const DERIV_RTX: u32 = 11;
+    pub const DERIV_RTY: u32 = 12;
+    pub const DISCARD: u32 = 13;
+    pub const DIV: u32 = 14;
     pub const DP2: u32 = 15;
     pub const DP3: u32 = 16;
     pub const DP4: u32 = 17;
@@ -49,8 +53,16 @@ pub mod sm_opcode {
     pub const EQ: u32 = 24;
     pub const EXP: u32 = 25;
     pub const FRC: u32 = 26;
+    pub const FTOI: u32 = 27;
+    pub const FTOU: u32 = 28;
     pub const GE: u32 = 29;
+    pub const IADD: u32 = 30;
     pub const IF: u32 = 31;
+    pub const IMUL: u32 = 38;
+    pub const ISHL: u32 = 41;
+    pub const ISHR: u32 = 42;
+    pub const ITOF: u32 = 43;
+    pub const LD: u32 = 45;
     pub const LOG: u32 = 47;
     pub const LOOP: u32 = 48;
     pub const LT: u32 = 49;
@@ -62,22 +74,30 @@ pub mod sm_opcode {
     pub const MUL: u32 = 56;
     pub const NE: u32 = 57;
     pub const NOP: u32 = 58;
+    pub const NOT: u32 = 59;
+    pub const OR: u32 = 60;
     pub const RET: u32 = 62;
     pub const ROUND_NE: u32 = 64;
     pub const RSQ: u32 = 68;
     pub const SAMPLE: u32 = 69;
+    pub const SAMPLE_L: u32 = 72;
+    pub const SAMPLE_B: u32 = 74;
     pub const SINCOS: u32 = 77;
     pub const SQRT: u32 = 79;
+    pub const USHR: u32 = 85;
+    pub const UTOF: u32 = 86;
+    pub const XOR: u32 = 87;
     pub const DCL_RESOURCE: u32 = 88;
     pub const DCL_CONSTANT_BUFFER: u32 = 89;
     pub const DCL_SAMPLER: u32 = 90;
+    pub const DCL_INPUT: u32 = 95;
+    pub const DCL_INPUT_PS: u32 = 98;
+    pub const DCL_INPUT_PS_SGV: u32 = 99;
+    pub const DCL_INPUT_PS_SIV: u32 = 100;
     pub const DCL_OUTPUT: u32 = 101;
     pub const DCL_OUTPUT_SGV: u32 = 102;
     pub const DCL_OUTPUT_SIV: u32 = 103;
     pub const DCL_TEMPS: u32 = 104;
-    pub const DCL_INPUT: u32 = 95;
-    pub const DCL_INPUT_PS: u32 = 98;
-    pub const DCL_INPUT_PS_SIV: u32 = 100;
     pub const DCL_GLOBAL_FLAGS: u32 = 106;
     pub const RCP: u32 = 173;
 }
@@ -182,6 +202,8 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
     while pos < limit {
         let op_tok = tokens[pos];
         let opcode = op_tok & 0x7ff;
+        let sat = (op_tok & (1 << 13)) != 0;
+        let sat_suffix = if sat { "_SAT" } else { "" };
         let inst_len = ((op_tok >> 24) & 0x7f) as usize;
         if inst_len == 0 || pos + inst_len > limit {
             break;
@@ -220,7 +242,7 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                     }
                 }
             }
-            sm_opcode::DCL_INPUT_PS_SIV => {
+            sm_opcode::DCL_INPUT_PS_SIV | sm_opcode::DCL_INPUT_PS_SGV => {
                 if let Some((op, _)) = decode_operand(inst, op_idx, &mut immediates) {
                     writeln!(&mut decls, "DCL IN[{}], POSITION, LINEAR", op.index).ok();
                 }
@@ -263,19 +285,19 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                 }
             }
             sm_opcode::MOV => {
-                emit_unary("MOV", inst, op_idx, &mut immediates, &mut body);
+                emit_unary(&format!("MOV{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
             sm_opcode::RCP => {
-                emit_unary("RCP", inst, op_idx, &mut immediates, &mut body);
+                emit_unary(&format!("RCP{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
             sm_opcode::RSQ => {
-                emit_unary("RSQ", inst, op_idx, &mut immediates, &mut body);
+                emit_unary(&format!("RSQ{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
             sm_opcode::SQRT => {
-                emit_unary("SQRT", inst, op_idx, &mut immediates, &mut body);
+                emit_unary(&format!("SQRT{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
             sm_opcode::FRC => {
@@ -283,43 +305,113 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                 emitted_ops += 1;
             }
             sm_opcode::EXP => {
-                emit_unary("EX2", inst, op_idx, &mut immediates, &mut body);
+                emit_unary(&format!("EX2{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
             sm_opcode::LOG => {
-                emit_unary("LG2", inst, op_idx, &mut immediates, &mut body);
+                emit_unary(&format!("LG2{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
             sm_opcode::ROUND_NE => {
                 emit_unary("ROUND", inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
+            sm_opcode::ITOF => {
+                emit_unary("I2F", inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::UTOF => {
+                emit_unary("U2F", inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::FTOI => {
+                emit_unary("F2I", inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::FTOU => {
+                emit_unary("F2U", inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::NOT => {
+                emit_unary("NOT", inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::DERIV_RTX => {
+                emit_unary("DDX", inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::DERIV_RTY => {
+                emit_unary("DDY", inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::DISCARD => {
+                if let Some((cond, _)) = decode_operand(inst, op_idx, &mut immediates) {
+                    writeln!(&mut body, "  0: KILL_IF -{}", cond.fmt_src()).ok();
+                    emitted_ops += 1;
+                }
+            }
             sm_opcode::ADD => {
-                emit_binary("ADD", inst, op_idx, &mut immediates, &mut body);
+                emit_binary(&format!("ADD{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
             sm_opcode::MUL => {
-                emit_binary("MUL", inst, op_idx, &mut immediates, &mut body);
+                emit_binary(&format!("MUL{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::DIV => {
+                emit_binary(&format!("DIV{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
             sm_opcode::DP2 => {
-                emit_binary("DP2", inst, op_idx, &mut immediates, &mut body);
+                emit_binary(&format!("DP2{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
             sm_opcode::DP3 => {
-                emit_binary("DP3", inst, op_idx, &mut immediates, &mut body);
+                emit_binary(&format!("DP3{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
             sm_opcode::DP4 => {
-                emit_binary("DP4", inst, op_idx, &mut immediates, &mut body);
+                emit_binary(&format!("DP4{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
             sm_opcode::MIN => {
-                emit_binary("MIN", inst, op_idx, &mut immediates, &mut body);
+                emit_binary(&format!("MIN{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
             sm_opcode::MAX => {
-                emit_binary("MAX", inst, op_idx, &mut immediates, &mut body);
+                emit_binary(&format!("MAX{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::IADD => {
+                emit_binary("UADD", inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::IMUL => {
+                emit_binary("UMUL", inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::AND => {
+                emit_binary("AND", inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::OR => {
+                emit_binary("OR", inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::XOR => {
+                emit_binary("XOR", inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::ISHL => {
+                emit_binary("SHL", inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::ISHR => {
+                emit_binary("ISHR", inst, op_idx, &mut immediates, &mut body);
+                emitted_ops += 1;
+            }
+            sm_opcode::USHR => {
+                emit_binary("USHR", inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
             sm_opcode::LT => {
@@ -339,22 +431,27 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                 emitted_ops += 1;
             }
             sm_opcode::MAD => {
-                emit_ternary("MAD", inst, op_idx, &mut immediates, &mut body);
+                emit_ternary(&format!("MAD{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
             sm_opcode::MOVC => {
                 emit_ternary("CMP", inst, op_idx, &mut immediates, &mut body);
                 emitted_ops += 1;
             }
-            sm_opcode::SAMPLE => {
-                // sample dst, coord, resource, sampler -> TEX dst, coord, SAMP[s], 2D
+            sm_opcode::SAMPLE | sm_opcode::SAMPLE_L | sm_opcode::SAMPLE_B => {
+                // sample dst, coord, resource, sampler -> TEX/TXL/TXB dst, coord, SAMP[s], 2D
+                let tgsi_tex = match opcode {
+                    sm_opcode::SAMPLE_L => "TXL",
+                    sm_opcode::SAMPLE_B => "TXB",
+                    _ => "TEX",
+                };
                 if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut immediates) {
                     if let Some((coord, n2)) = decode_operand(inst, n1, &mut immediates) {
                         if let Some((_res, n3)) = decode_operand(inst, n2, &mut immediates) {
                             if let Some((samp, _)) = decode_operand(inst, n3, &mut immediates) {
                                 writeln!(
                                     &mut body,
-                                    "  0: TEX {}, {}, {}, 2D",
+                                    "  0: {tgsi_tex} {}, {}, {}, 2D",
                                     dst.fmt_dst(),
                                     coord.fmt_src(),
                                     samp.fmt_src()
@@ -362,6 +459,24 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                                 .ok();
                                 emitted_ops += 1;
                             }
+                        }
+                    }
+                }
+            }
+            sm_opcode::LD => {
+                // ld dst, coord, resource -> TXF dst, coord, SVIEW[r], 2D
+                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut immediates) {
+                    if let Some((coord, n2)) = decode_operand(inst, n1, &mut immediates) {
+                        if let Some((res, _)) = decode_operand(inst, n2, &mut immediates) {
+                            writeln!(
+                                &mut body,
+                                "  0: TXF {}, {}, {}, 2D",
+                                dst.fmt_dst(),
+                                coord.fmt_src(),
+                                res.fmt_src()
+                            )
+                            .ok();
+                            emitted_ops += 1;
                         }
                     }
                 }

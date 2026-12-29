@@ -575,6 +575,63 @@ pub struct DXGK_QUERYSEGMENTOUT3 {
     pub PagingBufferPrivateDataSize: UINT,
 }
 
+/// `DXGK_SEGMENTDESCRIPTOR4` (96 bytes under WDDM 2.0).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DXGK_SEGMENTDESCRIPTOR4 {
+    pub Flags: UINT,
+    pub BaseAddress: PHYSICAL_ADDRESS,
+    pub Size: SIZE_T,
+    pub CommitLimit: SIZE_T,
+    pub SystemMemoryEndAddress: SIZE_T,
+    pub CpuTranslatedAddress: PHYSICAL_ADDRESS,
+    /// Second 8 bytes of the 16-byte `DXGK_CPUHOSTAPERTURE` union member (`SizeInPages` + pad).
+    pub CpuHostApertureTail: u64,
+    pub NumInvalidMemoryRanges: UINT,
+    pub VprRangeStartOffset: SIZE_T,
+    pub VprRangeSize: SIZE_T,
+    pub VprAlignment: UINT,
+    pub NumVprSupported: UINT,
+    pub VprReserveSize: UINT,
+}
+
+impl Default for DXGK_SEGMENTDESCRIPTOR4 {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+/// `DXGK_QUERYSEGMENTOUT4` (40 bytes under WDDM 2.0).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DXGK_QUERYSEGMENTOUT4 {
+    pub NbSegment: UINT,
+    pub pSegmentDescriptor: *mut u8,
+    pub PagingBufferSegmentId: UINT,
+    pub PagingBufferSize: UINT,
+    pub PagingBufferPrivateDataSize: UINT,
+    pub SegmentDescriptorStride: SIZE_T,
+}
+
+/// `DXGK_PHYSICALADAPTERCAPS` (24 bytes under WDDM 2.0).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGK_PHYSICALADAPTERCAPS {
+    pub NumExecutionNodes: u16,
+    pub PagingNodeIndex: u16,
+    pub DxgkPhysicalAdapterHandle: HANDLE,
+    pub Flags: UINT,
+}
+
+/// `DXGK_GPUCLOCKDATA` / `DXGKARG_CALIBRATEGPUCLOCK` (24 bytes under WDDM 2.0).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGKARG_CALIBRATEGPUCLOCK {
+    pub GpuFrequency: ULONGLONG,
+    pub GpuClockCounter: ULONGLONG,
+    pub CpuClockCounter: ULONGLONG,
+}
+
 /// `DXGKARG_CREATEPROCESS` (32 bytes for WDDM 2.0).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -1106,7 +1163,9 @@ pub struct DRIVER_INITIALIZATION_DATA {
     pub DxgkDdiSetPowerPState: PVOID, // 672
     pub DxgkDdiControlInterrupt2: PVOID, // 680
     pub DxgkDdiCheckMultiPlaneOverlaySupport: PVOID, // 688
-    pub DxgkDdiCalibrateGpuClock: PVOID, // 696
+    pub DxgkDdiCalibrateGpuClock: Option<
+        unsafe extern "system" fn(HANDLE, UINT, UINT, *mut DXGKARG_CALIBRATEGPUCLOCK) -> NTSTATUS,
+    >, // 696
     pub DxgkDdiFormatHistoryBuffer: PVOID, // 704
 
     // WDDM 2.0 DDIs (15 pointers: offsets 712..832)
@@ -1123,7 +1182,7 @@ pub struct DRIVER_INITIALIZATION_DATA {
     pub Reserved1: PVOID, // 792
     pub Reserved2: PVOID, // 800
     pub DxgkDdiPowerRuntimeSetDeviceHandle: PVOID, // 808
-    pub DxgkDdiSetStablePowerState: PVOID, // 816
+    pub DxgkDdiSetStablePowerState: Option<unsafe extern "system" fn(HANDLE, PCVOID)>, // 816
     pub DxgkDdiSetVideoProtectedRegion: PVOID, // 824
 }
 
@@ -1182,6 +1241,19 @@ const _: () = {
 
     assert!(size_of::<DXGK_SEGMENTDESCRIPTOR3>() == 72);
     assert!(size_of::<DXGK_QUERYSEGMENTOUT3>() == 32);
+    assert!(size_of::<DXGK_SEGMENTDESCRIPTOR4>() == 96);
+    assert!(offset_of!(DXGK_SEGMENTDESCRIPTOR4, Size) == 16);
+    assert!(offset_of!(DXGK_SEGMENTDESCRIPTOR4, CommitLimit) == 24);
+    assert!(offset_of!(DXGK_SEGMENTDESCRIPTOR4, CpuTranslatedAddress) == 40);
+    assert!(offset_of!(DXGK_SEGMENTDESCRIPTOR4, NumInvalidMemoryRanges) == 56);
+    assert!(offset_of!(DXGK_SEGMENTDESCRIPTOR4, VprRangeStartOffset) == 64);
+    assert!(offset_of!(DXGK_SEGMENTDESCRIPTOR4, VprReserveSize) == 88);
+    assert!(size_of::<DXGK_QUERYSEGMENTOUT4>() == 40);
+    assert!(offset_of!(DXGK_QUERYSEGMENTOUT4, SegmentDescriptorStride) == 32);
+    assert!(size_of::<DXGK_PHYSICALADAPTERCAPS>() == 24);
+    assert!(offset_of!(DXGK_PHYSICALADAPTERCAPS, DxgkPhysicalAdapterHandle) == 8);
+    assert!(offset_of!(DXGK_PHYSICALADAPTERCAPS, Flags) == 16);
+    assert!(size_of::<DXGKARG_CALIBRATEGPUCLOCK>() == 24);
     assert!(size_of::<DXGKARG_CREATEPROCESS>() == 32);
     assert!(size_of::<DXGKARG_CREATEDEVICE>() == 32);
     assert!(size_of::<DXGK_CONTEXTINFO>() == 32);

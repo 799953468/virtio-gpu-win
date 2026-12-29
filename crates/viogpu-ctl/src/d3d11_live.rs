@@ -1,6 +1,6 @@
 //! Real Windows Direct3D 11 (`dxgi.dll` + `d3d11.dll`) live hardware test for `viogpu3d_umd.dll`.
 //!
-//! Sets `VIOGPU_ENABLE_D3D11_UMD=1` strictly for the current process, enumerates DXGI adapters,
+//! Enumerates DXGI adapters with zero environment overrides (verifying default-on D3D11 acceleration),
 //! finds the VirtIO-GPU 3D hardware adapter (`VEN_1AF4&DEV_1050`), creates a genuine Windows
 //! `ID3D11Device` / `ID3D11DeviceContext` via `D3D11CreateDevice`, allocates a RenderTarget +
 //! Staging Texture + Vertex Buffer, clears the render target, copies to staging, flushes to the
@@ -93,9 +93,6 @@ unsafe fn com_release(obj: *mut c_void) {
 }
 
 pub fn run_live_d3d11_test() -> ExitCode {
-    // Opt into `viogpu3d_umd.dll` strictly for this test process (DWM/LogonUI/RDP stay untouched).
-    std::env::set_var("VIOGPU_ENABLE_D3D11_UMD", "1");
-
     unsafe {
         let dxgi = LoadLibraryA(b"dxgi.dll\0".as_ptr());
         let d3d11 = LoadLibraryA(b"d3d11.dll\0".as_ptr());
@@ -139,7 +136,7 @@ pub fn run_live_d3d11_test() -> ExitCode {
 
         let mut target_adapter: *mut c_void = core::ptr::null_mut();
         let mut idx = 0u32;
-        println!("=== Enumerating Windows DXGI Adapters (VIOGPU_ENABLE_D3D11_UMD=1) ===");
+        println!("=== Enumerating Windows DXGI Adapters (Default-On D3D11 UMD) ===");
         loop {
             let mut adapter: *mut c_void = core::ptr::null_mut();
             let ehr = enum_adapters1(factory, idx, &mut adapter);

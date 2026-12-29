@@ -247,48 +247,48 @@ pub enum DxgiFormat {
 impl DxgiFormat {
     pub fn from_u32(v: u32) -> Self {
         match v {
-            2 => Self::R32G32B32A32Float,
+            1 | 2 => Self::R32G32B32A32Float, // 1 = R32G32B32A32_TYPELESS
             3 => Self::R32G32B32A32Uint,
             4 => Self::R32G32B32A32Sint,
-            6 => Self::R32G32B32Float,
+            5 | 6 => Self::R32G32B32Float, // 5 = R32G32B32_TYPELESS
             7 => Self::R32G32B32Uint,
             8 => Self::R32G32B32Sint,
-            10 => Self::R16G16B16A16Float,
+            9 | 10 => Self::R16G16B16A16Float, // 9 = R16G16B16A16_TYPELESS
             12 => Self::R16G16B16A16Uint,
-            16 => Self::R32G32Float,
+            15 | 16 => Self::R32G32Float, // 15 = R32G32_TYPELESS
             17 => Self::R32G32Uint,
             18 => Self::R32G32Sint,
-            20 => Self::D32FloatS8X24Uint,
-            24 => Self::R10G10B10A2Unorm,
+            19 | 20 => Self::D32FloatS8X24Uint, // 19 = R32G8X24_TYPELESS
+            23 | 24 => Self::R10G10B10A2Unorm, // 23 = R10G10B10A2_TYPELESS
             26 => Self::R11G11B10Float,
-            28 => Self::R8G8B8A8Unorm,
+            27 | 28 => Self::R8G8B8A8Unorm, // 27 = R8G8B8A8_TYPELESS
             29 => Self::R8G8B8A8UnormSrgb,
             30 => Self::R8G8B8A8Uint,
-            34 => Self::R16G16Float,
+            33 | 34 => Self::R16G16Float, // 33 = R16G16_TYPELESS
             36 => Self::R16G16Uint,
+            39 | 41 => Self::R32Float, // 39 = R32_TYPELESS
             40 => Self::D32Float,
-            41 => Self::R32Float,
             42 => Self::R32Uint,
             43 => Self::R32Sint,
-            45 => Self::D24UnormS8Uint,
-            49 => Self::R8G8Unorm,
+            44 | 45 => Self::D24UnormS8Uint, // 44 = R24G8_TYPELESS
+            48 | 49 => Self::R8G8Unorm, // 48 = R8G8_TYPELESS
             50 => Self::R8G8Uint,
-            54 => Self::R16Float,
+            53 | 54 => Self::R16Float, // 53 = R16_TYPELESS
             55 => Self::D16Unorm,
             57 => Self::R16Uint,
-            61 => Self::R8Unorm,
+            60 | 61 => Self::R8Unorm, // 60 = R8_TYPELESS
             62 => Self::R8Uint,
             65 => Self::A8Unorm,
-            71 => Self::Bc1Unorm,
-            74 => Self::Bc2Unorm,
-            77 => Self::Bc3Unorm,
+            70 | 71 | 72 => Self::Bc1Unorm, // BC1_TYPELESS / UNORM / UNORM_SRGB
+            73 | 74 | 75 => Self::Bc2Unorm,
+            76 | 77 | 78 => Self::Bc3Unorm,
             85 => Self::B5G6R5Unorm,
             86 => Self::B5G5R5A1Unorm,
-            87 => Self::B8G8R8A8Unorm,
-            88 => Self::B8G8R8X8Unorm,
+            87 | 90 => Self::B8G8R8A8Unorm, // 90 = B8G8R8A8_TYPELESS
+            88 | 92 => Self::B8G8R8X8Unorm, // 92 = B8G8R8X8_TYPELESS
             91 => Self::B8G8R8A8UnormSrgb,
             93 => Self::B8G8R8X8UnormSrgb,
-            98 => Self::Bc7Unorm,
+            97 | 98 => Self::Bc7Unorm, // 97 = BC7_TYPELESS
             99 => Self::Bc7UnormSrgb,
             _ => Self::Unknown,
         }

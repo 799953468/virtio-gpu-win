@@ -34,7 +34,7 @@ pub struct UmdAdapter {
     pub callbacks: *const D3DDDI_ADAPTERCALLBACKS,
 }
 
-/// Per-resource UMD metadata + CPU shadow backing (for Map/Unmap, UpdateSubresource, Staging readback).
+/// Per-resource UMD metadata + lazily-allocated CPU shadow backing (for Map/Unmap, UpdateSubresource, Staging readback).
 pub struct UmdResource {
     pub host_res_id: u32,
     pub dimension: u32,
@@ -46,8 +46,19 @@ pub struct UmdResource {
     pub depth: u32,
     pub row_pitch: u32,
     pub depth_pitch: u32,
+    pub byte_size: usize,
     pub shadow: Vec<u8>,
     pub mapped_for_write: bool,
+}
+
+impl UmdResource {
+    /// Ensures the CPU shadow buffer is allocated before CPU reads/writes (`Map` / `UpdateSubresourceUP`).
+    fn ensure_shadow(&mut self) {
+        if self.shadow.is_empty() {
+            let cap = self.byte_size.clamp(16, 128 * 1024 * 1024);
+            self.shadow.resize(cap, 0);
+        }
+    }
 }
 
 /// D3D11 Device context translating D3D11 commands into VirGL command streams.
@@ -517,20 +528,34 @@ pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
     }
 
     // When invoked by the real Windows D3D11/DXGI runtime (`pAdapterCallbacks != NULL`),
-    // verify that:
-    //   1. Experimental per-process D3D11 UMD is explicitly opted in (`VIOGPU_ENABLE_D3D11_UMD=1`),
-    //      keeping `dwm.exe`, `LogonUI.exe`, and RDP desktop sessions safely on WARP.
-    //   2. The host VirtIO-GPU actually exposes 3D VirGL (`VIRTIO_GPU_F_VIRGL`).
+    // enable hardware D3D11-over-VirGL acceleration by default for all applications unless:
+    //   1. Explicitly disabled via emergency kill switch `VIOGPU_DISABLE_D3D11_UMD=1`.
+    //   2. The host VirtIO-GPU does not advertise 3D VirGL (`VIRTIO_GPU_F_VIRGL`).
     if !(*args).pAdapterCallbacks.is_null() {
-        let opt_in = std::env::var("VIOGPU_ENABLE_D3D11_UMD")
+        let disabled = std::env::var("VIOGPU_DISABLE_D3D11_UMD")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        if !opt_in {
+        if disabled {
             return DXGI_ERROR_UNSUPPORTED;
         }
-        let has_virgl = D3dkmtTransport::open_first_viogpu()
-            .map(|(_, caps)| (caps.cap_flags & viogpu_abi::adapter_cap_flags::VIRGL_3D) != 0)
-            .unwrap_or(false);
+        // Prefer the runtime's own `pfnQueryAdapterInfoCb` (sandbox/DWM/AppContainer safe and fast),
+        // falling back to D3DKMT only if the callback pointer is absent.
+        let mut has_virgl = false;
+        let cbs = &*(*args).pAdapterCallbacks;
+        if let Some(qcb) = cbs.pfnQueryAdapterInfoCb {
+            let mut caps: viogpu_abi::ViogpuEscapeAdapterCaps = core::mem::zeroed();
+            let mut qinfo = D3DDDICB_QUERYADAPTERINFO {
+                pPrivateDriverData: (&mut caps as *mut viogpu_abi::ViogpuEscapeAdapterCaps) as PVOID,
+                PrivateDriverDataSize: size_of::<viogpu_abi::ViogpuEscapeAdapterCaps>() as UINT,
+            };
+            if qcb((*args).hRTAdapter.handle, &mut qinfo) == S_OK {
+                has_virgl = (caps.cap_flags & viogpu_abi::adapter_cap_flags::VIRGL_3D) != 0;
+            }
+        } else {
+            has_virgl = D3dkmtTransport::open_first_viogpu()
+                .map(|(_, caps)| (caps.cap_flags & viogpu_abi::adapter_cap_flags::VIRGL_3D) != 0)
+                .unwrap_or(false);
+        }
         if !has_virgl {
             return DXGI_ERROR_UNSUPPORTED;
         }
@@ -703,13 +728,14 @@ unsafe extern "system" fn umd_create_device(
     }
 
     let f = &mut *(*args).p11DeviceFuncs;
-    // Populate every slot with a safe no-op default first so CFG / d3d11.dll never dereferences NULL.
+    // Populate every slot with a zero-returning safe default first so CFG / d3d11.dll never
+    // dereferences NULL or receives uninitialized RAX from a void stub.
     let slots = core::slice::from_raw_parts_mut(
         (f as *mut D3D11DDI_DEVICEFUNCS) as *mut PVOID,
         size_of::<D3D11DDI_DEVICEFUNCS>() / size_of::<PVOID>(),
     );
     for s in slots.iter_mut() {
-        *s = umd_noop_void as PVOID;
+        *s = umd_noop_zero as PVOID;
     }
 
     // High-frequency slots
@@ -736,6 +762,7 @@ unsafe extern "system" fn umd_create_device(
     f.pfnDrawInstanced = Some(umd_draw_instanced);
     f.pfnDynamicResourceMapDiscard = umd_resource_map as PVOID;
     f.pfnDynamicResourceUnmap = umd_resource_unmap as PVOID;
+    f.pfnGsSetShader = umd_gs_set_shader as PVOID;
     f.pfnIaSetTopology = Some(umd_ia_set_topology);
     f.pfnStagingResourceMap = umd_resource_map as PVOID;
     f.pfnStagingResourceUnmap = umd_resource_unmap as PVOID;
@@ -754,6 +781,7 @@ unsafe extern "system" fn umd_create_device(
     f.pfnQueryGetData = umd_query_get_data as PVOID;
     f.pfnFlush = Some(umd_flush);
     f.pfnResourceCopy = umd_resource_copy as PVOID;
+    f.pfnResourceResolveSubresource = umd_resource_resolve_subresource as PVOID;
 
     // Infrequent resource / view / state / shader management
     f.pfnResourceMap = umd_resource_map as PVOID;
@@ -762,6 +790,7 @@ unsafe extern "system" fn umd_create_device(
     f.pfnCalcPrivateResourceSize = umd_calc_private_resource_size as PVOID;
     f.pfnCalcPrivateOpenedResourceSize = umd_calc_private_resource_size as PVOID;
     f.pfnCreateResource = umd_create_resource as PVOID;
+    f.pfnOpenResource = umd_open_resource as PVOID;
     f.pfnDestroyResource = umd_destroy_resource as PVOID;
     f.pfnCalcPrivateShaderResourceViewSize = umd_calc_handle_size as PVOID;
     f.pfnCreateShaderResourceView = umd_create_shader_resource_view as PVOID;
@@ -786,24 +815,44 @@ unsafe extern "system" fn umd_create_device(
     f.pfnDestroyRasterizerState = umd_destroy_rasterizer_state as PVOID;
     f.pfnCalcPrivateShaderSize = umd_calc_handle_size as PVOID;
     f.pfnCreateVertexShader = umd_create_vertex_shader as PVOID;
+    f.pfnCreateGeometryShader = umd_create_geometry_shader as PVOID;
     f.pfnCreatePixelShader = umd_create_pixel_shader as PVOID;
     f.pfnCalcPrivateGeometryShaderWithStreamOutput = umd_calc_handle_size as PVOID;
+    f.pfnCreateGeometryShaderWithStreamOutput = umd_create_gs_with_so as PVOID;
     f.pfnDestroyShader = umd_destroy_shader as PVOID;
     f.pfnCalcPrivateSamplerSize = umd_calc_handle_size as PVOID;
     f.pfnCreateSampler = umd_create_sampler as PVOID;
     f.pfnDestroySampler = umd_destroy_sampler as PVOID;
     f.pfnCalcPrivateQuerySize = umd_calc_handle_size as PVOID;
+    f.pfnCreateQuery = umd_create_query as PVOID;
+    f.pfnDestroyQuery = umd_destroy_query as PVOID;
     f.pfnCheckFormatSupport = umd_check_format_support as PVOID;
     f.pfnCheckMultisampleQualityLevels = umd_check_msaa_levels as PVOID;
+    f.pfnCheckCounterInfo = umd_check_counter_info as PVOID;
     f.pfnDestroyDevice = Some(umd_destroy_device);
 
-    // D3D11 compute & UAV entries
+    // D3D10.1 & D3D11.0 tessellation, shader-with-ifaces, compute & UAV entries
+    f.pfnResourceConvert = umd_resource_copy as PVOID;
+    f.pfnResourceConvertRegion = umd_resource_copy_region as PVOID;
+    f.pfnHsSetShader = umd_hs_set_shader as PVOID;
+    f.pfnDsSetShader = umd_ds_set_shader as PVOID;
+    f.pfnCreateHullShader = umd_create_hull_shader as PVOID;
+    f.pfnCreateDomainShader = umd_create_domain_shader as PVOID;
+    f.pfnCalcPrivateTessellationShaderSize = umd_calc_handle_size as PVOID;
+    f.pfnPsSetShaderWithIfaces = umd_ps_set_shader_with_ifaces as PVOID;
+    f.pfnVsSetShaderWithIfaces = umd_vs_set_shader_with_ifaces as PVOID;
+    f.pfnGsSetShaderWithIfaces = umd_gs_set_shader_with_ifaces as PVOID;
+    f.pfnHsSetShaderWithIfaces = umd_hs_set_shader_with_ifaces as PVOID;
+    f.pfnDsSetShaderWithIfaces = umd_ds_set_shader_with_ifaces as PVOID;
+    f.pfnCsSetShaderWithIfaces = umd_cs_set_shader_with_ifaces as PVOID;
     f.pfnCreateComputeShader = umd_create_compute_shader as PVOID;
     f.pfnCsSetShader = Some(umd_cs_set_shader);
     f.pfnCsSetShaderResources = umd_cs_set_shader_resources as PVOID;
     f.pfnCsSetSamplers = umd_cs_set_samplers as PVOID;
     f.pfnCsSetConstantBuffers = umd_cs_set_constant_buffers as PVOID;
     f.pfnCalcPrivateUnorderedAccessViewSize = umd_calc_handle_size as PVOID;
+    f.pfnCreateUnorderedAccessView = umd_create_uav as PVOID;
+    f.pfnDestroyUnorderedAccessView = umd_destroy_uav as PVOID;
     f.pfnDispatch = Some(umd_dispatch);
 
     S_OK
@@ -975,10 +1024,11 @@ unsafe extern "system" fn umd_create_resource(
         0
     };
 
-    let mut shadow = vec![0u8; total_bytes.min(32 * 1024 * 1024)];
+    let mut shadow = Vec::new();
     if !desc.pInitialDataUP.is_null() {
         let init = &*desc.pInitialDataUP;
         if !init.pSysMem.is_null() {
+            shadow.resize(total_bytes.clamp(16, 128 * 1024 * 1024), 0);
             let src_ptr = init.pSysMem as *const u8;
             if target == PipeTextureTarget::Buffer {
                 let copy_len = shadow.len();
@@ -1012,6 +1062,7 @@ unsafe extern "system" fn umd_create_resource(
         depth,
         row_pitch,
         depth_pitch,
+        byte_size: total_bytes,
         shadow,
         mapped_for_write: false,
     });
@@ -1020,6 +1071,56 @@ unsafe extern "system" fn umd_create_resource(
         upload_resource_to_host(dev, &res);
     }
 
+    *(h_res.pDrvPrivate as *mut *mut UmdResource) = Box::into_raw(res);
+}
+
+unsafe extern "system" fn umd_open_resource(
+    h_dev: D3D10DDI_HDEVICE,
+    _args: PVOID,
+    h_res: D3D10DDI_HRESOURCE,
+    _h_rt_res: D3D10DDI_HRTRESOURCE,
+) {
+    if h_res.pDrvPrivate.is_null() {
+        return;
+    }
+    let width = 256u32;
+    let height = 256u32;
+    let row_pitch = width * 4;
+    let depth_pitch = row_pitch * height;
+    let host_res_id = if let Some(dev) = get_dev(h_dev) {
+        if dev.ctx_id != 0 {
+            escape_create_resource_3d(
+                dev.transport.as_mut(),
+                dev.ctx_id,
+                PipeTextureTarget::Texture2d as u32,
+                PipeFormat::B8G8R8A8Unorm as u32,
+                PipeBindFlags::RENDER_TARGET | PipeBindFlags::SAMPLER_VIEW | PipeBindFlags::SHARED,
+                width,
+                height,
+                1,
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let res = Box::new(UmdResource {
+        host_res_id,
+        dimension: D3D10DDIRESOURCE_TEXTURE2D,
+        target: PipeTextureTarget::Texture2d,
+        dxgi_format: DxgiFormat::B8G8R8A8Unorm,
+        pipe_format: PipeFormat::B8G8R8A8Unorm,
+        width,
+        height,
+        depth: 1,
+        row_pitch,
+        depth_pitch,
+        byte_size: depth_pitch as usize,
+        shadow: Vec::new(),
+        mapped_for_write: false,
+    });
     *(h_res.pDrvPrivate as *mut *mut UmdResource) = Box::into_raw(res);
 }
 
@@ -1065,6 +1166,7 @@ unsafe extern "system" fn umd_resource_map(
     let wants_read = map_type == D3D10_DDI_MAP_READ || map_type == D3D10_DDI_MAP_READWRITE;
     let wants_write = map_type != D3D10_DDI_MAP_READ;
     res.mapped_for_write = wants_write;
+    res.ensure_shadow();
 
     if wants_read && res.host_res_id != 0 && !res.shadow.is_empty() {
         if let Some(dev) = get_dev(h_dev) {
@@ -1134,6 +1236,7 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
     let Some(res) = get_res(h_dst_res) else {
         return;
     };
+    res.ensure_shadow();
     let src_ptr = src_data as *const u8;
     if res.target == PipeTextureTarget::Buffer {
         let (start, len) = if !dst_box.is_null() {
@@ -1188,6 +1291,17 @@ unsafe extern "system" fn umd_resource_copy(
     if copy_len > 0 {
         dst.shadow[..copy_len].copy_from_slice(&src.shadow[..copy_len]);
     }
+}
+
+unsafe extern "system" fn umd_resource_resolve_subresource(
+    h_dev: D3D10DDI_HDEVICE,
+    h_dst: D3D10DDI_HRESOURCE,
+    _dst_subres: UINT,
+    h_src: D3D10DDI_HRESOURCE,
+    _src_subres: UINT,
+    _resolve_format: UINT,
+) {
+    umd_resource_copy(h_dev, h_dst, h_src);
 }
 
 unsafe extern "system" fn umd_resource_copy_region(
@@ -1593,6 +1707,88 @@ unsafe extern "system" fn umd_create_compute_shader(
     create_shader_common(h_dev, shader_code, h_shader);
 }
 
+unsafe extern "system" fn umd_create_geometry_shader(
+    h_dev: D3D10DDI_HDEVICE,
+    shader_code: *const UINT,
+    h_shader: D3D10DDI_HSHADER,
+    _h_rt_shader: D3D10DDI_HRTSHADER,
+    _sigs: PVOID,
+) {
+    create_shader_common(h_dev, shader_code, h_shader);
+}
+
+unsafe extern "system" fn umd_create_gs_with_so(
+    h_dev: D3D10DDI_HDEVICE,
+    _args: PVOID,
+    h_shader: D3D10DDI_HSHADER,
+    _h_rt_shader: D3D10DDI_HRTSHADER,
+    _sigs: PVOID,
+) {
+    let _ = h_dev;
+    write_handle_u32(h_shader.pDrvPrivate, 0);
+}
+
+unsafe extern "system" fn umd_create_hull_shader(
+    h_dev: D3D10DDI_HDEVICE,
+    shader_code: *const UINT,
+    h_shader: D3D10DDI_HSHADER,
+    _h_rt_shader: D3D10DDI_HRTSHADER,
+    _sigs: PVOID,
+) {
+    create_shader_common(h_dev, shader_code, h_shader);
+}
+
+unsafe extern "system" fn umd_create_domain_shader(
+    h_dev: D3D10DDI_HDEVICE,
+    shader_code: *const UINT,
+    h_shader: D3D10DDI_HSHADER,
+    _h_rt_shader: D3D10DDI_HRTSHADER,
+    _sigs: PVOID,
+) {
+    create_shader_common(h_dev, shader_code, h_shader);
+}
+
+unsafe extern "system" fn umd_create_query(
+    _h_dev: D3D10DDI_HDEVICE,
+    _args: PVOID,
+    h_query: D3D10DDI_HQUERY,
+    _h_rt_query: D3D10DDI_HRTQUERY,
+) {
+    write_handle_u32(h_query.pDrvPrivate, 1);
+}
+
+unsafe extern "system" fn umd_destroy_query(
+    _h_dev: D3D10DDI_HDEVICE,
+    h_query: D3D10DDI_HQUERY,
+) {
+    write_handle_u32(h_query.pDrvPrivate, 0);
+}
+
+unsafe extern "system" fn umd_create_uav(
+    _h_dev: D3D10DDI_HDEVICE,
+    _args: PVOID,
+    h_uav: D3D10DDI_HSHADERRESOURCEVIEW,
+    _h_rt_uav: D3D10DDI_HRTSHADERRESOURCEVIEW,
+) {
+    write_handle_u32(h_uav.pDrvPrivate, 0);
+}
+
+unsafe extern "system" fn umd_destroy_uav(
+    _h_dev: D3D10DDI_HDEVICE,
+    h_uav: D3D10DDI_HSHADERRESOURCEVIEW,
+) {
+    write_handle_u32(h_uav.pDrvPrivate, 0);
+}
+
+unsafe extern "system" fn umd_check_counter_info(
+    _h_dev: D3D10DDI_HDEVICE,
+    p_info: PVOID,
+) {
+    if !p_info.is_null() {
+        core::ptr::write_bytes(p_info as *mut u8, 0, 12);
+    }
+}
+
 unsafe extern "system" fn umd_destroy_shader(
     h_dev: D3D10DDI_HDEVICE,
     h_shader: D3D10DDI_HSHADER,
@@ -1791,6 +1987,93 @@ unsafe extern "system" fn umd_cs_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D
             PipeShaderType::Compute,
         );
     }
+}
+
+unsafe extern "system" fn umd_gs_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D3D10DDI_HSHADER) {
+    if let Some(dev) = get_dev(h_dev) {
+        dev.encoder.bind_shader(
+            read_handle_u32(h_shader.pDrvPrivate),
+            PipeShaderType::Geometry,
+        );
+    }
+}
+
+unsafe extern "system" fn umd_hs_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D3D10DDI_HSHADER) {
+    if let Some(dev) = get_dev(h_dev) {
+        dev.encoder.bind_shader(
+            read_handle_u32(h_shader.pDrvPrivate),
+            PipeShaderType::TessCtrl,
+        );
+    }
+}
+
+unsafe extern "system" fn umd_ds_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D3D10DDI_HSHADER) {
+    if let Some(dev) = get_dev(h_dev) {
+        dev.encoder.bind_shader(
+            read_handle_u32(h_shader.pDrvPrivate),
+            PipeShaderType::TessEval,
+        );
+    }
+}
+
+unsafe extern "system" fn umd_vs_set_shader_with_ifaces(
+    h_dev: D3D10DDI_HDEVICE,
+    h_shader: D3D10DDI_HSHADER,
+    _num_ifaces: UINT,
+    _ifaces: PVOID,
+    _iface_data: PVOID,
+) {
+    umd_vs_set_shader(h_dev, h_shader);
+}
+
+unsafe extern "system" fn umd_ps_set_shader_with_ifaces(
+    h_dev: D3D10DDI_HDEVICE,
+    h_shader: D3D10DDI_HSHADER,
+    _num_ifaces: UINT,
+    _ifaces: PVOID,
+    _iface_data: PVOID,
+) {
+    umd_ps_set_shader(h_dev, h_shader);
+}
+
+unsafe extern "system" fn umd_gs_set_shader_with_ifaces(
+    h_dev: D3D10DDI_HDEVICE,
+    h_shader: D3D10DDI_HSHADER,
+    _num_ifaces: UINT,
+    _ifaces: PVOID,
+    _iface_data: PVOID,
+) {
+    umd_gs_set_shader(h_dev, h_shader);
+}
+
+unsafe extern "system" fn umd_hs_set_shader_with_ifaces(
+    h_dev: D3D10DDI_HDEVICE,
+    h_shader: D3D10DDI_HSHADER,
+    _num_ifaces: UINT,
+    _ifaces: PVOID,
+    _iface_data: PVOID,
+) {
+    umd_hs_set_shader(h_dev, h_shader);
+}
+
+unsafe extern "system" fn umd_ds_set_shader_with_ifaces(
+    h_dev: D3D10DDI_HDEVICE,
+    h_shader: D3D10DDI_HSHADER,
+    _num_ifaces: UINT,
+    _ifaces: PVOID,
+    _iface_data: PVOID,
+) {
+    umd_ds_set_shader(h_dev, h_shader);
+}
+
+unsafe extern "system" fn umd_cs_set_shader_with_ifaces(
+    h_dev: D3D10DDI_HDEVICE,
+    h_shader: D3D10DDI_HSHADER,
+    _num_ifaces: UINT,
+    _ifaces: PVOID,
+    _iface_data: PVOID,
+) {
+    umd_cs_set_shader(h_dev, h_shader);
 }
 
 unsafe extern "system" fn umd_draw(h_dev: D3D10DDI_HDEVICE, count: UINT, start: UINT) {
@@ -2055,7 +2338,9 @@ unsafe extern "system" fn umd_query_get_data(
     }
 }
 
-unsafe extern "system" fn umd_noop_void() {}
+unsafe extern "system" fn umd_noop_zero() -> usize {
+    0
+}
 
 unsafe extern "system" fn umd_check_format_support(
     _h_dev: D3D10DDI_HDEVICE,
@@ -2071,21 +2356,58 @@ unsafe extern "system" fn umd_check_format_support(
         *p_caps = 0;
         return;
     }
-    let mut caps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE
-        | D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER
-        | D3D11_1DDI_FORMAT_SUPPORT_BUFFER;
+    let mut caps = 0u32;
     match dxgi_fmt {
         DxgiFormat::B8G8R8A8Unorm
         | DxgiFormat::B8G8R8X8Unorm
         | DxgiFormat::B8G8R8A8UnormSrgb
+        | DxgiFormat::B8G8R8X8UnormSrgb
         | DxgiFormat::R8G8B8A8Unorm
         | DxgiFormat::R8G8B8A8UnormSrgb
         | DxgiFormat::R16G16B16A16Float
         | DxgiFormat::R32G32B32A32Float
-        | DxgiFormat::R10G10B10A2Unorm => {
-            caps |= D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET
-                | D3D10_DDI_FORMAT_SUPPORT_BLENDABLE
-                | D3D11_1DDI_FORMAT_SUPPORT_DISPLAY;
+        | DxgiFormat::R32G32Float
+        | DxgiFormat::R32Float
+        | DxgiFormat::R16G16Float
+        | DxgiFormat::R16Float
+        | DxgiFormat::R10G10B10A2Unorm
+        | DxgiFormat::R11G11B10Float
+        | DxgiFormat::R8G8Unorm
+        | DxgiFormat::R8Unorm
+        | DxgiFormat::A8Unorm
+        | DxgiFormat::B5G6R5Unorm
+        | DxgiFormat::B5G5R5A1Unorm => {
+            caps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE
+                | D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET
+                | D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
+        }
+        DxgiFormat::R32G32B32A32Uint
+        | DxgiFormat::R32G32B32A32Sint
+        | DxgiFormat::R16G16B16A16Uint
+        | DxgiFormat::R32G32Uint
+        | DxgiFormat::R32G32Sint
+        | DxgiFormat::R8G8B8A8Uint
+        | DxgiFormat::R16G16Uint
+        | DxgiFormat::R32Uint
+        | DxgiFormat::R32Sint
+        | DxgiFormat::R8G8Uint
+        | DxgiFormat::R16Uint
+        | DxgiFormat::R8Uint => {
+            caps = D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET;
+        }
+        DxgiFormat::Bc1Unorm
+        | DxgiFormat::Bc2Unorm
+        | DxgiFormat::Bc3Unorm
+        | DxgiFormat::Bc7Unorm
+        | DxgiFormat::Bc7UnormSrgb
+        | DxgiFormat::R32G32B32Float => {
+            caps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
+        }
+        DxgiFormat::D32Float
+        | DxgiFormat::D24UnormS8Uint
+        | DxgiFormat::D16Unorm
+        | DxgiFormat::D32FloatS8X24Uint => {
+            caps = 0; // Depth formats are supported via D3D11 mandatory table, not blendable RT
         }
         _ => {}
     }
