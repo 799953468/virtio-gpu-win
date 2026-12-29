@@ -125,6 +125,9 @@ pub struct VirtioGpuDevice<B: VirtioHardwareBus> {
     sync_cmd_dma: DmaAllocation,
     sync_resp_dma: DmaAllocation,
     cursor_cmd_dma: DmaAllocation,
+    /// `false` during `PASSIVE_LEVEL` `StartDevice` initialization (allows up to 3s for cold
+    /// QEMU `virglrenderer` startup), `true` once runtime operation begins (200ms DPC-safe cap).
+    init_complete: bool,
 }
 
 impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
@@ -148,12 +151,22 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             .device_cfg
             .ok_or(DeviceError::MissingCapability("DEVICE_CFG"))?;
 
-        // 1. Reset device
+        // 1. Reset device and wait for `device_status == 0` readback (VirtIO 1.1 Spec §4.1.4.3.2)
         bus.bar_write_u8(
             common.bar,
             common.offset + common_cfg_offset::DEVICE_STATUS as u64,
             device_status::RESET,
         )?;
+        for _ in 0..10_000 {
+            if bus.bar_read_u8(
+                common.bar,
+                common.offset + common_cfg_offset::DEVICE_STATUS as u64,
+            )? == 0
+            {
+                break;
+            }
+            bus.stall_us(10);
+        }
 
         // 2. ACKNOWLEDGE | DRIVER
         bus.bar_write_u8(
@@ -314,6 +327,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             sync_cmd_dma,
             sync_resp_dma,
             cursor_cmd_dma,
+            init_complete: false,
         });
 
         // 8. Query display info, EDID, and 3D capsets (VirGL/VirGL2/Venus)
@@ -329,6 +343,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         let _ = dev.read_isr_status();
         dev.controlq.set_interrupts_enabled(true);
         dev.cursorq.set_interrupts_enabled(true);
+        dev.init_complete = true;
 
         Ok(dev)
     }
@@ -668,10 +683,12 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
 
         self.ring_doorbell(self.controlq.queue_index(), self.controlq.notify_off())?;
 
-        // Bounded poll (<= 200 ms) until our synchronous token completes so we never stall a
-        // Windows CPU at DISPATCH_LEVEL long enough to trigger DPC watchdog (0x133).
+        // Bounded poll: allow up to 3000 ms during `PASSIVE_LEVEL` `StartDevice` initialization
+        // (QEMU `virtio-gpu-gl` initializes `virglrenderer` lazily on the first controlq command),
+        // and <= 200 ms during runtime so we never trip Windows DPC watchdog (0x133).
+        let max_iters = if self.init_complete { 20_000 } else { 300_000 };
         let mut found = false;
-        for _ in 0..20_000 {
+        for _ in 0..max_iters {
             while let Some(used) = self.controlq.pop_used() {
                 if used.token == sync_token {
                     found = true;
@@ -1593,6 +1610,30 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
 
 impl<B: VirtioHardwareBus> Drop for VirtioGpuDevice<B> {
     fn drop(&mut self) {
+        // Always reset the VirtIO PCI device and wait for `device_status == 0` BEFORE freeing
+        // virtqueue / DMA memory so QEMU stops accessing guest physical addresses cleanly.
+        if let Some(common) = self.caps.common_cfg {
+            let _ = self.bus.bar_write_u8(
+                common.bar,
+                common.offset + common_cfg_offset::DEVICE_STATUS as u64,
+                device_status::RESET,
+            );
+            for _ in 0..5_000 {
+                if self
+                    .bus
+                    .bar_read_u8(
+                        common.bar,
+                        common.offset + common_cfg_offset::DEVICE_STATUS as u64,
+                    )
+                    .unwrap_or(0)
+                    == 0
+                {
+                    break;
+                }
+                self.bus.stall_us(10);
+            }
+        }
+
         let in_flight_keys: Vec<u64> = self.in_flight.keys().copied().collect();
         for k in in_flight_keys {
             if let Some(sub) = self.in_flight.remove(&k) {

@@ -428,8 +428,13 @@ unsafe extern "system" fn ddi_stop_device(miniport_device_context: PVOID) -> NTS
         adapter
             .isr_mmio_va
             .store(core::ptr::null_mut(), Ordering::SeqCst);
-        let _guard = SpinLockGuard::acquire(&mut adapter.lock);
-        adapter.gpu = None;
+        // Take ownership under the spinlock, then drop at PASSIVE_LEVEL so VirtIO hardware reset
+        // and MmFreeContiguousMemory / MmUnmapIoSpace never execute while holding a DISPATCH_LEVEL lock.
+        let old_gpu = {
+            let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+            adapter.gpu.take()
+        };
+        drop(old_gpu);
     }
     STATUS_SUCCESS
 }
