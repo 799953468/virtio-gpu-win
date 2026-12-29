@@ -628,7 +628,7 @@ unsafe extern "system" fn umd_close_adapter(adapter: D3D10DDI_HADAPTER) -> HRESU
 }
 
 unsafe extern "system" fn umd_create_device(
-    _adapter: D3D10DDI_HADAPTER,
+    adapter: D3D10DDI_HADAPTER,
     args: *mut D3D10DDIARG_CREATEDEVICE,
 ) -> HRESULT {
     if args.is_null() || (*args).hDrvDevice.pDrvPrivate.is_null() || (*args).p11DeviceFuncs.is_null()
@@ -645,7 +645,16 @@ unsafe extern "system" fn umd_create_device(
         );
     }
 
+    let h_rt_adapter = if !adapter.pDrvPrivate.is_null() {
+        (*(adapter.pDrvPrivate as *const UmdAdapter))
+            .h_rt_adapter
+            .handle
+    } else {
+        core::ptr::null_mut()
+    };
+
     let transport = Box::new(WddmCallbackTransport::new(
+        h_rt_adapter,
         (*args).hRTDevice.handle,
         (*args).pKTCallbacks,
     ));
@@ -656,6 +665,7 @@ unsafe extern "system" fn umd_create_device(
             // Fall back to an offline device context (ctx_id = 0) if runtime callbacks are stubbed
             Box::new(UmdDevice {
                 transport: Box::new(WddmCallbackTransport::new(
+                    h_rt_adapter,
                     (*args).hRTDevice.handle,
                     (*args).pKTCallbacks,
                 )),

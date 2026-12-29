@@ -25,6 +25,7 @@ pub trait EscapeTransport: Send {
 /// WDDM Runtime callback transport using `D3DDDI_DEVICECALLBACKS::pfnEscapeCb`,
 /// with automatic fallback to `D3dkmtTransport` when invoked outside a full thunk context.
 pub struct WddmCallbackTransport {
+    h_rt_adapter: HANDLE,
     h_rt_device: HANDLE,
     callbacks: *const D3DDDI_DEVICECALLBACKS,
     fallback: Option<D3dkmtTransport>,
@@ -33,8 +34,13 @@ pub struct WddmCallbackTransport {
 unsafe impl Send for WddmCallbackTransport {}
 
 impl WddmCallbackTransport {
-    pub fn new(h_rt_device: HANDLE, callbacks: *const D3DDDI_DEVICECALLBACKS) -> Self {
+    pub fn new(
+        h_rt_adapter: HANDLE,
+        h_rt_device: HANDLE,
+        callbacks: *const D3DDDI_DEVICECALLBACKS,
+    ) -> Self {
         Self {
+            h_rt_adapter,
             h_rt_device,
             callbacks,
             fallback: None,
@@ -44,7 +50,7 @@ impl WddmCallbackTransport {
 
 impl EscapeTransport for WddmCallbackTransport {
     fn escape(&mut self, data: &mut [u8]) -> Result<(), ViogpuStatus> {
-        if !self.callbacks.is_null() {
+        if !self.callbacks.is_null() && !self.h_rt_adapter.is_null() {
             if let Some(esc_fn) = unsafe { (*self.callbacks).pfnEscapeCb } {
                 let args = D3DDDICB_ESCAPE {
                     hDevice: self.h_rt_device,
@@ -53,7 +59,8 @@ impl EscapeTransport for WddmCallbackTransport {
                     PrivateDriverDataSize: data.len() as u32,
                     hContext: core::ptr::null_mut(),
                 };
-                let hr: HRESULT = unsafe { esc_fn(self.h_rt_device, &args) };
+                // Per WDK d3dumddi.h: PFND3DDDI_ESCAPECB takes `hAdapter` (NOT `hDevice`) as parameter 1.
+                let hr: HRESULT = unsafe { esc_fn(self.h_rt_adapter, &args) };
                 if hr == S_OK {
                     return check_escape_header_status(data);
                 }
