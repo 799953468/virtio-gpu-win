@@ -1,0 +1,13 @@
+[package]
+name = "viogpu-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared no_std KMD <-> UMD binary ABI (Escape commands, PrivateDriverData, DMA command packets) for virtio-gpu-win"
+
+[features]
+default = []
+std = []
+
+[dependencies]
+virtio-gpu-proto = { workspace = true, default-features = false }

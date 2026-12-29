@@ -2,9 +2,13 @@
 resolver = "2"
 members = [
     "crates/virtio-gpu-proto",
+    "crates/viogpu-abi",
+    "crates/wddm-sys",
 ]
 default-members = [
     "crates/virtio-gpu-proto",
+    "crates/viogpu-abi",
+    "crates/wddm-sys",
 ]
 
 [workspace.package]
@@ -15,7 +19,7 @@ authors = ["virtio-gpu-win developers"]
 repository = "https://github.com/virtio-gpu-win/virtio-gpu-win"
 
 [workspace.dependencies]
-virtio-gpu-proto = { path = "crates/virtio-gpu-proto" }
+virtio-gpu-proto = { path = "crates/virtio-gpu-proto", default-features = false }
 viogpu-abi = { path = "crates/viogpu-abi" }
 wddm-sys = { path = "crates/wddm-sys" }
 virtio-gpu-device = { path = "crates/virtio-gpu-device" }

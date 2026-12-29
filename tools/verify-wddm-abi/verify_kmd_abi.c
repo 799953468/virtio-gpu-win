@@ -1,0 +1,96 @@
+/*
+ * Automated WDDM 2.0 KMD ABI Verification against Microsoft WDK 10.0.26100 headers.
+ * Asserts that every struct size and field offset in `crates/wddm-sys/src/kmd.rs`
+ * matches Microsoft's official `dispmprt.h` and `d3dkmddi.h` definitions exactly.
+ */
+#define _AMD64_ 1
+#define WIN32_LEAN_AND_MEAN
+#define DXGKDDI_INTERFACE_VERSION DXGKDDI_INTERFACE_VERSION_WDDM2_0
+#define NTDDI_VERSION NTDDI_WIN10
+
+#include <stdio.h>
+#include <stddef.h>
+#include <ntddk.h>
+#include <dispmprt.h>
+
+static int g_failures = 0;
+
+#define CHECK_SIZE(T, EXPECTED) do { \
+    if (sizeof(T) != (EXPECTED)) { \
+        fprintf(stderr, "FAIL sizeof(%s): WDK=%zu, Rust=%zu\n", #T, sizeof(T), (size_t)(EXPECTED)); \
+        g_failures++; \
+    } \
+} while (0)
+
+#define CHECK_OFF(T, F, EXPECTED) do { \
+    if (offsetof(T, F) != (EXPECTED)) { \
+        fprintf(stderr, "FAIL offsetof(%s, %s): WDK=%zu, Rust=%zu\n", #T, #F, offsetof(T, F), (size_t)(EXPECTED)); \
+        g_failures++; \
+    } \
+} while (0)
+
+int main(void) {
+    CHECK_SIZE(CM_PARTIAL_RESOURCE_DESCRIPTOR, 20);
+    CHECK_SIZE(DRIVER_INITIALIZATION_DATA, 832);
+    CHECK_OFF(DRIVER_INITIALIZATION_DATA, Version, 0);
+    CHECK_OFF(DRIVER_INITIALIZATION_DATA, DxgkDdiAddDevice, 8);
+    CHECK_OFF(DRIVER_INITIALIZATION_DATA, DxgkDdiQueryAdapterInfo, 136);
+    CHECK_OFF(DRIVER_INITIALIZATION_DATA, DxgkDdiDestroyDevice, 400);
+    CHECK_OFF(DRIVER_INITIALIZATION_DATA, DxgkDdiCreateContext, 464);
+    CHECK_OFF(DRIVER_INITIALIZATION_DATA, DxgkDdiGetNodeMetadata, 664);
+    CHECK_OFF(DRIVER_INITIALIZATION_DATA, DxgkDdiCreateProcess, 768);
+    CHECK_OFF(DRIVER_INITIALIZATION_DATA, DxgkDdiSetVideoProtectedRegion, 824);
+
+    CHECK_SIZE(DXGKRNL_INTERFACE, 312);
+    CHECK_OFF(DXGKRNL_INTERFACE, DxgkCbGetDeviceInformation, 24);
+    CHECK_OFF(DXGKRNL_INTERFACE, DxgkCbQueueDpc, 48);
+    CHECK_OFF(DXGKRNL_INTERFACE, DxgkCbReadDeviceSpace, 64);
+    CHECK_OFF(DXGKRNL_INTERFACE, DxgkCbNotifyInterrupt, 128);
+    CHECK_OFF(DXGKRNL_INTERFACE, DxgkCbNotifyDpc, 136);
+
+    CHECK_SIZE(DXGK_START_INFO, 28);
+    CHECK_SIZE(DXGK_DEVICE_INFO, 80);
+    CHECK_SIZE(DXGK_CHILD_DESCRIPTOR, 28);
+    CHECK_SIZE(DXGK_CHILD_STATUS, 16);
+    CHECK_SIZE(DXGK_DEVICE_DESCRIPTOR, 16);
+    CHECK_SIZE(DXGKARG_QUERYADAPTERINFO, 40);
+    CHECK_SIZE(DXGK_DRIVERCAPS, 576);
+    CHECK_OFF(DXGK_DRIVERCAPS, GpuEngineTopology, 76);
+    CHECK_OFF(DXGK_DRIVERCAPS, WDDMVersion, 336);
+    CHECK_OFF(DXGK_DRIVERCAPS, SupportNonVGA, 536);
+    CHECK_OFF(DXGK_DRIVERCAPS, SupportSurpriseRemoval, 568);
+
+    CHECK_SIZE(DXGK_SEGMENTDESCRIPTOR3, 72);
+    CHECK_SIZE(DXGK_QUERYSEGMENTOUT3, 32);
+    CHECK_SIZE(DXGKARG_CREATEPROCESS, 32);
+    CHECK_SIZE(DXGKARG_CREATEDEVICE, 32);
+    CHECK_SIZE(DXGK_CONTEXTINFO, 32);
+    CHECK_SIZE(DXGKARG_CREATECONTEXT, 72);
+    CHECK_SIZE(DXGK_ALLOCATIONINFO, 88);
+    CHECK_OFF(DXGK_ALLOCATIONINFO, hAllocation, 56);
+    CHECK_SIZE(DXGKARG_CREATEALLOCATION, 40);
+    CHECK_SIZE(DXGKARG_DESTROYALLOCATION, 32);
+    CHECK_SIZE(DXGKARG_DESCRIBEALLOCATION, 48);
+    CHECK_SIZE(DXGKARG_OPENALLOCATION, 56);
+    CHECK_SIZE(DXGKARG_BUILDPAGINGBUFFER, 320);
+    CHECK_OFF(DXGKARG_BUILDPAGINGBUFFER, hSystemContext, 296);
+    CHECK_SIZE(DXGKARG_RENDER, 112);
+    CHECK_SIZE(DXGKARG_PATCH, 120);
+    CHECK_SIZE(DXGKARG_SUBMITCOMMAND, 96);
+    CHECK_SIZE(DXGKARG_PREEMPTCOMMAND, 16);
+    CHECK_SIZE(DXGKARG_ESCAPE, 40);
+    CHECK_SIZE(DXGKARG_PRESENT, 168);
+    CHECK_SIZE(DXGKARG_SETVIDPNSOURCEADDRESS, 2112);
+    CHECK_SIZE(DXGKARG_SETVIDPNSOURCEVISIBILITY, 8);
+    CHECK_SIZE(DXGKARG_SETPOINTERPOSITION, 16);
+    CHECK_SIZE(DXGKARG_SETPOINTERSHAPE, 40);
+    CHECK_SIZE(DXGKARGCB_NOTIFY_INTERRUPT_DATA, 80);
+    CHECK_SIZE(DXGK_NODEMETADATA, 74);
+
+    if (g_failures > 0) {
+        fprintf(stderr, "WDDM KMD ABI verification FAILED (%d mismatches)\n", g_failures);
+        return 1;
+    }
+    printf("PASS: All WDDM 2.0 KMD ABI checks matched Microsoft WDK 10.0.26100 headers!\n");
+    return 0;
+}

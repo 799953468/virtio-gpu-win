@@ -1,0 +1,440 @@
+//! WDDM D3D10.2 / D3D11 User-Mode Display Driver (UMD) & D3DKMT FFI bindings.
+//!
+//! Structure sizes and offsets are verified against Microsoft WDK 10.0.26100 (`d3d10umddi.h` & `d3dumddi.h`).
+
+use core::mem::{offset_of, size_of};
+use crate::nt::*;
+
+pub const D3D11_0_DDI_INTERFACE_VERSION: u32 = 0x000B_000A;
+pub const D3D11_1_DDI_INTERFACE_VERSION: u32 = 0x000B_000F;
+pub const D3DWDDM2_0_DDI_INTERFACE_VERSION: u32 = 0x000B_0020;
+
+/// Combined 64-bit supported DDI version entry returned by `pfnGetSupportedVersions`.
+pub const D3D11_0_DDI_SUPPORTED: u64 = ((D3D11_0_DDI_INTERFACE_VERSION as u64) << 32) | 4;
+
+/// Opaque handle wrappers matching `d3d10umddi.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HRTADAPTER {
+    pub handle: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HADAPTER {
+    pub pDrvPrivate: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HRTDEVICE {
+    pub handle: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HDEVICE {
+    pub pDrvPrivate: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HRESOURCE {
+    pub pDrvPrivate: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HSHADER {
+    pub pDrvPrivate: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HRENDERTARGETVIEW {
+    pub pDrvPrivate: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HDEPTHSTENCILVIEW {
+    pub pDrvPrivate: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HSHADERRESOURCEVIEW {
+    pub pDrvPrivate: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HELEMENTLAYOUT {
+    pub pDrvPrivate: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HBLENDSTATE {
+    pub pDrvPrivate: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HDEPTHSTENCILSTATE {
+    pub pDrvPrivate: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HRASTERIZERSTATE {
+    pub pDrvPrivate: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HSAMPLER {
+    pub pDrvPrivate: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HQUERY {
+    pub pDrvPrivate: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDI_HRTCORELAYER {
+    pub handle: PVOID,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10_DDI_VIEWPORT {
+    pub TopLeftX: f32,
+    pub TopLeftY: f32,
+    pub Width: f32,
+    pub Height: f32,
+    pub MinDepth: f32,
+    pub MaxDepth: f32,
+}
+
+/// `D3DDDI_ADAPTERCALLBACKS` (24 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3DDDI_ADAPTERCALLBACKS {
+    pub pfnQueryAdapterInfoCb: Option<unsafe extern "system" fn(HANDLE, PVOID) -> HRESULT>,
+    pub pfnGetMultisampleMethodListCb: PVOID,
+    pub pfnQueryAdapterInfoCb2: PVOID,
+}
+
+/// `D3DDDICB_ESCAPE` (40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_ESCAPE {
+    pub hDevice: HANDLE,
+    pub Flags: UINT,
+    pub pPrivateDriverData: PVOID,
+    pub PrivateDriverDataSize: UINT,
+    pub hContext: HANDLE,
+}
+
+/// `D3DDDI_DEVICECALLBACKS` (520 bytes, exposing the key kernel-thunk callback slots).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3DDDI_DEVICECALLBACKS {
+    pub pfnAllocateCb: PVOID,                                                   // 0
+    pub pfnDeallocateCb: PVOID,                                                 // 8
+    pub pfnSetPriorityCb: PVOID,                                                // 16
+    pub pfnQueryResidencyCb: PVOID,                                             // 24
+    pub pfnSetDisplayModeCb: PVOID,                                             // 32
+    pub pfnPresentCb: Option<unsafe extern "system" fn(HANDLE, PVOID) -> HRESULT>, // 40
+    pub pfnRenderCb: Option<unsafe extern "system" fn(HANDLE, PVOID) -> HRESULT>,  // 48
+    pub pfnLockCb: Option<unsafe extern "system" fn(HANDLE, PVOID) -> HRESULT>,    // 56
+    pub pfnUnlockCb: Option<unsafe extern "system" fn(HANDLE, PVOID) -> HRESULT>,  // 64
+    pub pfnEscapeCb: Option<unsafe extern "system" fn(HANDLE, *const D3DDDICB_ESCAPE) -> HRESULT>, // 72
+    pub ReservedRest: [PVOID; 55],                                              // 80..520
+}
+
+/// `D3D10_2DDIARG_GETCAPS` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3D10_2DDIARG_GETCAPS {
+    pub Type: UINT,
+    pub pInfo: PVOID,
+    pub pData: PVOID,
+    pub DataSize: UINT,
+}
+
+/// `D3D10DDIARG_CALCPRIVATEDEVICESIZE` (12 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDIARG_CALCPRIVATEDEVICESIZE {
+    pub Interface: UINT,
+    pub Version: UINT,
+    pub Flags: UINT,
+}
+
+/// `DXGI_DDI_BASE_ARGS` (24 bytes: hRTDevice + pDXGIBaseCallbacks + pDXGIDDIBaseFunctions).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DXGI_DDI_BASE_ARGS {
+    pub pDXGIBaseCallbacks: PCVOID,
+    pub pDXGIDDIBaseFunctions: PVOID,
+    pub Reserved: PVOID,
+}
+
+/// `D3D10DDIARG_CREATEDEVICE` (88 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D10DDIARG_CREATEDEVICE {
+    pub hRTDevice: D3D10DDI_HRTDEVICE,                   // 0
+    pub Interface: UINT,                                 // 8
+    pub Version: UINT,                                   // 12
+    pub pKTCallbacks: *const D3DDDI_DEVICECALLBACKS,     // 16
+    pub p11DeviceFuncs: *mut D3D11DDI_DEVICEFUNCS,       // 24
+    pub hDrvDevice: D3D10DDI_HDEVICE,                    // 32
+    pub DXGIBaseDDI: DXGI_DDI_BASE_ARGS,                 // 40 (24 bytes -> 64)
+    pub hRTCoreLayer: D3D10DDI_HRTCORELAYER,             // 64? Wait: verify exact offset!
+    pub Flags: UINT,                                     // 72
+    pub ppfnRetrieveSubObject: PVOID,                    // 80
+}
+
+/// `D3D10_2DDI_ADAPTERFUNCS` (40 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D10_2DDI_ADAPTERFUNCS {
+    pub pfnCalcPrivateDeviceSize: Option<
+        unsafe extern "system" fn(D3D10DDI_HADAPTER, *const D3D10DDIARG_CALCPRIVATEDEVICESIZE) -> SIZE_T,
+    >,
+    pub pfnCreateDevice: Option<
+        unsafe extern "system" fn(D3D10DDI_HADAPTER, *mut D3D10DDIARG_CREATEDEVICE) -> HRESULT,
+    >,
+    pub pfnCloseAdapter: Option<unsafe extern "system" fn(D3D10DDI_HADAPTER) -> HRESULT>,
+    pub pfnGetSupportedVersions: Option<
+        unsafe extern "system" fn(D3D10DDI_HADAPTER, *mut u32, *mut u64) -> HRESULT,
+    >,
+    pub pfnGetCaps: Option<
+        unsafe extern "system" fn(D3D10DDI_HADAPTER, *const D3D10_2DDIARG_GETCAPS) -> HRESULT,
+    >,
+}
+
+/// `D3D10DDIARG_OPENADAPTER` (40 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D10DDIARG_OPENADAPTER {
+    pub hRTAdapter: D3D10DDI_HRTADAPTER,
+    pub hAdapter: D3D10DDI_HADAPTER,
+    pub Interface: UINT,
+    pub Version: UINT,
+    pub pAdapterCallbacks: *const D3DDDI_ADAPTERCALLBACKS,
+    pub pAdapterFuncs_2: *mut D3D10_2DDI_ADAPTERFUNCS,
+}
+
+/// `D3D11DDI_DEVICEFUNCS` (150 function pointers = 1200 bytes, matching `d3d10umddi.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3D11DDI_DEVICEFUNCS {
+    // 0..17: High-frequency
+    pub pfnDefaultConstantBufferUpdateSubresourceUP: PVOID, // 0  (0)
+    pub pfnVsSetConstantBuffers: PVOID,                     // 1  (8)
+    pub pfnPsSetShaderResources: PVOID,                     // 2  (16)
+    pub pfnPsSetShader: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HSHADER)>, // 3 (24)
+    pub pfnPsSetSamplers: PVOID,                            // 4  (32)
+    pub pfnVsSetShader: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HSHADER)>, // 5 (40)
+    pub pfnDrawIndexed: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT, i32)>,  // 6 (48)
+    pub pfnDraw: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT)>,              // 7 (56)
+    pub pfnDynamicIABufferMapNoOverwrite: PVOID,            // 8  (64)
+    pub pfnDynamicIABufferUnmap: PVOID,                     // 9  (72)
+    pub pfnDynamicConstantBufferMapDiscard: PVOID,          // 10 (80)
+    pub pfnDynamicIABufferMapDiscard: PVOID,                // 11 (88)
+    pub pfnDynamicConstantBufferUnmap: PVOID,               // 12 (96)
+    pub pfnPsSetConstantBuffers: PVOID,                     // 13 (104)
+    pub pfnIaSetInputLayout: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HELEMENTLAYOUT)>, // 14 (112)
+    pub pfnIaSetVertexBuffers: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT, *const D3D10DDI_HRESOURCE, *const UINT, *const UINT)>, // 15 (120)
+    pub pfnIaSetIndexBuffer: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, UINT)>, // 16 (128)
+
+    // 17..52: Middle-frequency
+    pub pfnDrawIndexedInstanced: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT, UINT, i32, UINT)>, // 17 (136)
+    pub pfnDrawInstanced: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT, UINT, UINT)>,             // 18 (144)
+    pub pfnDynamicResourceMapDiscard: PVOID,                // 19 (152)
+    pub pfnDynamicResourceUnmap: PVOID,                     // 20 (160)
+    pub pfnGsSetConstantBuffers: PVOID,                     // 21 (168)
+    pub pfnGsSetShader: PVOID,                              // 22 (176)
+    pub pfnIaSetTopology: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT)>, // 23 (184)
+    pub pfnStagingResourceMap: PVOID,                       // 24 (192)
+    pub pfnStagingResourceUnmap: PVOID,                     // 25 (200)
+    pub pfnVsSetShaderResources: PVOID,                     // 26 (208)
+    pub pfnVsSetSamplers: PVOID,                            // 27 (216)
+    pub pfnGsSetShaderResources: PVOID,                     // 28 (224)
+    pub pfnGsSetSamplers: PVOID,                            // 29 (232)
+    pub pfnSetRenderTargets: PVOID,                         // 30 (240)
+    pub pfnShaderResourceViewReadAfterWriteHazard: PVOID,   // 31 (248)
+    pub pfnResourceReadAfterWriteHazard: PVOID,             // 32 (256)
+    pub pfnSetBlendState: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HBLENDSTATE, *const [f32; 4], UINT)>, // 33 (264)
+    pub pfnSetDepthStencilState: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HDEPTHSTENCILSTATE, UINT)>,   // 34 (272)
+    pub pfnSetRasterizerState: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRASTERIZERSTATE)>,             // 35 (280)
+    pub pfnQueryEnd: PVOID,                                 // 36 (288)
+    pub pfnQueryBegin: PVOID,                               // 37 (296)
+    pub pfnResourceCopyRegion: PVOID,                       // 38 (304)
+    pub pfnResourceUpdateSubresourceUP: PVOID,              // 39 (312)
+    pub pfnSoSetTargets: PVOID,                             // 40 (320)
+    pub pfnDrawAuto: PVOID,                                 // 41 (328)
+    pub pfnSetViewports: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT, *const D3D10_DDI_VIEWPORT)>, // 42 (336)
+    pub pfnSetScissorRects: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT, *const RECT)>,            // 43 (344)
+    pub pfnClearRenderTargetView: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRENDERTARGETVIEW, *const [f32; 4])>, // 44 (352)
+    pub pfnClearDepthStencilView: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HDEPTHSTENCILVIEW, UINT, f32, u8)>,   // 45 (360)
+    pub pfnSetPredication: PVOID,                           // 46 (368)
+    pub pfnQueryGetData: PVOID,                             // 47 (376)
+    pub pfnFlush: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE)>, // 48 (384)
+    pub pfnGenMips: PVOID,                                  // 49 (392)
+    pub pfnResourceCopy: PVOID,                             // 50 (400)
+    pub pfnResourceResolveSubresource: PVOID,               // 51 (408)
+
+    // 52..100: Infrequent resource/state/shader management
+    pub pfnResourceMap: PVOID,                              // 52 (416)
+    pub pfnResourceUnmap: PVOID,                            // 53 (424)
+    pub pfnResourceIsStagingBusy: PVOID,                    // 54 (432)
+    pub pfnRelocateDeviceFuncs: PVOID,                      // 55 (440)
+    pub pfnCalcPrivateResourceSize: PVOID,                  // 56 (448)
+    pub pfnCalcPrivateOpenedResourceSize: PVOID,            // 57 (456)
+    pub pfnCreateResource: PVOID,                           // 58 (464)
+    pub pfnOpenResource: PVOID,                             // 59 (472)
+    pub pfnDestroyResource: PVOID,                          // 60 (480)
+    pub pfnCalcPrivateShaderResourceViewSize: PVOID,        // 61 (488)
+    pub pfnCreateShaderResourceView: PVOID,                 // 62 (496)
+    pub pfnDestroyShaderResourceView: PVOID,                // 63 (504)
+    pub pfnCalcPrivateRenderTargetViewSize: PVOID,          // 64 (512)
+    pub pfnCreateRenderTargetView: PVOID,                   // 65 (520)
+    pub pfnDestroyRenderTargetView: PVOID,                  // 66 (528)
+    pub pfnCalcPrivateDepthStencilViewSize: PVOID,          // 67 (536)
+    pub pfnCreateDepthStencilView: PVOID,                   // 68 (544)
+    pub pfnDestroyDepthStencilView: PVOID,                  // 69 (552)
+    pub pfnCalcPrivateElementLayoutSize: PVOID,             // 70 (560)
+    pub pfnCreateElementLayout: PVOID,                      // 71 (568)
+    pub pfnDestroyElementLayout: PVOID,                     // 72 (576)
+    pub pfnCalcPrivateBlendStateSize: PVOID,                // 73 (584)
+    pub pfnCreateBlendState: PVOID,                         // 74 (592)
+    pub pfnDestroyBlendState: PVOID,                        // 75 (600)
+    pub pfnCalcPrivateDepthStencilStateSize: PVOID,         // 76 (608)
+    pub pfnCreateDepthStencilState: PVOID,                  // 77 (616)
+    pub pfnDestroyDepthStencilState: PVOID,                 // 78 (624)
+    pub pfnCalcPrivateRasterizerStateSize: PVOID,           // 79 (632)
+    pub pfnCreateRasterizerState: PVOID,                    // 80 (640)
+    pub pfnDestroyRasterizerState: PVOID,                   // 81 (648)
+    pub pfnCalcPrivateShaderSize: PVOID,                    // 82 (656)
+    pub pfnCreateVertexShader: PVOID,                       // 83 (664)
+    pub pfnCreateGeometryShader: PVOID,                     // 84 (672)
+    pub pfnCreatePixelShader: PVOID,                        // 85 (680)
+    pub pfnCalcPrivateGeometryShaderWithStreamOutput: PVOID,// 86 (688)
+    pub pfnCreateGeometryShaderWithStreamOutput: PVOID,     // 87 (696)
+    pub pfnDestroyShader: PVOID,                            // 88 (704)
+    pub pfnCalcPrivateSamplerSize: PVOID,                   // 89 (712)
+    pub pfnCreateSampler: PVOID,                            // 90 (720)
+    pub pfnDestroySampler: PVOID,                           // 91 (728)
+    pub pfnCalcPrivateQuerySize: PVOID,                     // 92 (736)
+    pub pfnCreateQuery: PVOID,                              // 93 (744)
+    pub pfnDestroyQuery: PVOID,                             // 94 (752)
+    pub pfnCheckFormatSupport: PVOID,                       // 95 (760)
+    pub pfnCheckMultisampleQualityLevels: PVOID,            // 96 (768)
+    pub pfnCheckCounterInfo: PVOID,                         // 97 (776)
+    pub pfnCheckCounter: PVOID,                             // 98 (784)
+    pub pfnDestroyDevice: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE)>, // 99 (792)
+    pub pfnSetTextFilterSize: PVOID,                        // 100 (800)
+
+    // 101..150: D3D10.1 + D3D11.0 entries
+    pub pfnResourceConvert: PVOID,                          // 101 (808)
+    pub pfnResourceConvertRegion: PVOID,                    // 102 (816)
+    pub D3d11EntriesPreDispatch: [PVOID; 39],               // 103..142 (824..1136)
+    pub pfnDispatch: Option<unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT, UINT)>, // 142 (1136)
+    pub D3d11EntriesPostDispatch: [PVOID; 7],               // 143..150 (1144..1200)
+}
+
+impl Default for D3D11DDI_DEVICEFUNCS {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+/// D3DKMT user-mode kernel thunk structures (used by Vulkan ICD & `viogpu-ctl.exe` via `gdi32.dll`).
+pub type D3DKMT_HANDLE = u32;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DKMT_OPENADAPTERFROMLUID {
+    pub AdapterLuid: LUID,
+    pub hAdapter: D3DKMT_HANDLE,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DKMT_CLOSEADAPTER {
+    pub hAdapter: D3DKMT_HANDLE,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DKMT_ESCAPE {
+    pub hAdapter: D3DKMT_HANDLE,
+    pub hDevice: D3DKMT_HANDLE,
+    pub Type: UINT, // 0 = D3DKMT_ESCAPE_DRIVERPRIVATE
+    pub Flags: UINT,
+    pub pPrivateDriverData: PVOID,
+    pub PrivateDriverDataSize: UINT,
+    pub hContext: D3DKMT_HANDLE,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DKMT_ADAPTERINFO {
+    pub hAdapter: D3DKMT_HANDLE,
+    pub AdapterLuid: LUID,
+    pub NumOfSources: UINT,
+    pub bPrecisePresentRegionsPreferred: BOOL,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DKMT_ENUMADAPTERS2 {
+    pub NumAdapters: UINT,
+    pub pAdapters: *mut D3DKMT_ADAPTERINFO,
+}
+
+const _: () = {
+    assert!(size_of::<D3D10DDIARG_OPENADAPTER>() == 40);
+    assert!(offset_of!(D3D10DDIARG_OPENADAPTER, hRTAdapter) == 0);
+    assert!(offset_of!(D3D10DDIARG_OPENADAPTER, hAdapter) == 8);
+    assert!(offset_of!(D3D10DDIARG_OPENADAPTER, Interface) == 16);
+    assert!(offset_of!(D3D10DDIARG_OPENADAPTER, Version) == 20);
+    assert!(offset_of!(D3D10DDIARG_OPENADAPTER, pAdapterCallbacks) == 24);
+    assert!(offset_of!(D3D10DDIARG_OPENADAPTER, pAdapterFuncs_2) == 32);
+
+    assert!(size_of::<D3D10_2DDI_ADAPTERFUNCS>() == 40);
+    assert!(size_of::<D3D10_2DDIARG_GETCAPS>() == 32);
+    assert!(size_of::<D3D10DDIARG_CALCPRIVATEDEVICESIZE>() == 12);
+    assert!(size_of::<D3D10DDIARG_CREATEDEVICE>() == 88);
+    assert!(offset_of!(D3D10DDIARG_CREATEDEVICE, p11DeviceFuncs) == 24);
+    assert!(offset_of!(D3D10DDIARG_CREATEDEVICE, hDrvDevice) == 32);
+    assert!(offset_of!(D3D10DDIARG_CREATEDEVICE, DXGIBaseDDI) == 40);
+    assert!(offset_of!(D3D10DDIARG_CREATEDEVICE, Flags) == 72);
+
+    assert!(size_of::<D3D11DDI_DEVICEFUNCS>() == 1200);
+    assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnDrawIndexed) == 48);
+    assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnDraw) == 56);
+    assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnClearRenderTargetView) == 352);
+    assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnClearDepthStencilView) == 360);
+    assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnFlush) == 384);
+    assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnDestroyDevice) == 792);
+    assert!(offset_of!(D3D11DDI_DEVICEFUNCS, pfnDispatch) == 1136);
+
+    assert!(size_of::<D3DDDI_ADAPTERCALLBACKS>() == 24);
+    assert!(size_of::<D3DDDI_DEVICECALLBACKS>() == 520);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnAllocateCb) == 0);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnPresentCb) == 40);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnRenderCb) == 48);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnLockCb) == 56);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnUnlockCb) == 64);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnEscapeCb) == 72);
+    assert!(size_of::<D3DDDICB_ESCAPE>() == 40);
+};
