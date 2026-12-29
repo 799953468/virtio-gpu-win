@@ -15,6 +15,54 @@ pub const DXGKDDI_INTERFACE_VERSION_WDDM2_0: u32 = 0x5023;
 pub const DXGKDDI_WDDMv1_3: u32 = 0x1300;
 pub const DXGKDDI_WDDMv2: u32 = 0x2000;
 
+/// Minimum `DXGK_DRIVERCAPS` size under WDDM 1.3 (`0x4002`).
+pub const DXGK_DRIVERCAPS_WDDM1_3_SIZE: usize = 552;
+
+/// Mandatory WDDM 1.2/1.3 preemption granularities (`D3DKMDT_*_PREEMPTION_*`).
+pub const D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY: u32 = 100;
+pub const D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY: u32 = 100;
+
+/// `DXGKARG_ISSUPPORTEDVIDPN` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DXGKARG_ISSUPPORTEDVIDPN {
+    pub hDesiredVidPn: HANDLE,
+    pub IsVidPnSupported: BOOLEAN,
+}
+
+/// `D3DKMDT_SHAREDPRIMARYSURFACEDATA` / `SHADOWSURFACEDATA` / `STAGINGSURFACEDATA` prefix (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DKMDT_SHAREDPRIMARYSURFACEDATA {
+    pub Width: UINT,
+    pub Height: UINT,
+    pub Format: UINT,
+    pub RefreshRateNumerator: UINT,
+    pub RefreshRateDenominator: UINT,
+    pub VidPnSourceId: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+}
+
+/// `DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA` (48 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA {
+    pub StandardAllocationType: UINT,
+    pub pCreateSharedPrimarySurfaceData: *const D3DKMDT_SHAREDPRIMARYSURFACEDATA,
+    pub pAllocationPrivateDriverData: PVOID,
+    pub AllocationPrivateDriverDataSize: UINT,
+    pub pResourcePrivateDriverData: PVOID,
+    pub ResourcePrivateDriverDataSize: UINT,
+}
+
+/// `DXGKARG_GETSCANLINE` (12 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGKARG_GETSCANLINE {
+    pub VidPnTargetId: D3DDDI_VIDEO_PRESENT_TARGET_ID,
+    pub InVerticalBlank: BOOLEAN,
+    pub ScanLine: UINT,
+}
+
 /// `DXGK_QUERYADAPTERINFOTYPE` enum values.
 pub mod query_adapter_info {
     pub const UMDRIVERPRIVATE: u32 = 0;

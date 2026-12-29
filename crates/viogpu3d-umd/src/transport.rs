@@ -195,11 +195,15 @@ fn check_escape_header_status(data: &[u8]) -> Result<(), ViogpuStatus> {
 pub fn query_adapter_caps(
     transport: &mut dyn EscapeTransport,
 ) -> Result<ViogpuEscapeAdapterCaps, ViogpuStatus> {
+    let mut header = ViogpuEscapeHeader::new(
+        ViogpuEscapeOpcode::QueryAdapterCaps,
+        size_of::<ViogpuEscapeAdapterCaps>() as u32,
+    );
+    // Pre-seed sentinel error status so non-VirtIO adapters (e.g., BasicDisplay/WARP) that
+    // ignore unknown private escapes without modifying the buffer are cleanly rejected.
+    header.status = ViogpuStatus::NotSupported as i32;
     let mut req = ViogpuEscapeAdapterCaps {
-        header: ViogpuEscapeHeader::new(
-            ViogpuEscapeOpcode::QueryAdapterCaps,
-            size_of::<ViogpuEscapeAdapterCaps>() as u32,
-        ),
+        header,
         ..ViogpuEscapeAdapterCaps::default()
     };
     let slice = unsafe {
@@ -209,6 +213,10 @@ pub fn query_adapter_caps(
         )
     };
     transport.escape(slice)?;
+    if req.driver_version_major == 0 && req.driver_version_minor == 0 && req.driver_version_patch == 0
+    {
+        return Err(ViogpuStatus::NotSupported);
+    }
     Ok(req)
 }
 

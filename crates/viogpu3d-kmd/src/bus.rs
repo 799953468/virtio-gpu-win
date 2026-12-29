@@ -1,13 +1,19 @@
 //! Ring 0 Windows PCI / MMIO / Contiguous DMA implementation of `VirtioHardwareBus`.
 
 use virtio_gpu_device::{DmaAllocation, VirtioBusError, VirtioHardwareBus};
+use virtio_gpu_proto::pci::PCI_CFG_BAR0;
 use wddm_sys::kmd::{DXGKRNL_INTERFACE, DXGK_DEVICE_INFO};
 use wddm_sys::nt::{
     KeStallExecutionProcessor, MmAllocateContiguousMemorySpecifyCache, MmFreeContiguousMemory,
-    MmGetPhysicalAddress, MmMapIoSpaceEx, MmUnmapIoSpace, CM_RESOURCE_TYPE_MEMORY,
+    MmGetPhysicalAddress, MmMapIoSpaceEx, MmUnmapIoSpace, CM_RESOURCE_MEMORY_LARGE_40,
+    CM_RESOURCE_MEMORY_LARGE_48, CM_RESOURCE_MEMORY_LARGE_64, CM_RESOURCE_TYPE_MEMORY,
     CM_RESOURCE_TYPE_MEMORY_LARGE, DXGK_WHICHSPACE_CONFIG, MM_NON_CACHED, PAGE_NOCACHE,
-    PAGE_READWRITE, PAGE_WRITECOMBINE, PVOID, STATUS_SUCCESS,
+    PAGE_READWRITE, PVOID, STATUS_SUCCESS,
 };
+
+/// Maximum BAR size mapped directly into kernel virtual memory via `MmMapIoSpaceEx` (16 MiB).
+/// Larger host-visible VRAM / SHM BARs are recorded by physical address without exhausting kernel PTEs.
+const MAX_KERNEL_MAPPED_BAR_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Mapped PCI Base Address Register (BAR) tracking entry.
 #[derive(Debug, Clone, Copy)]
@@ -39,7 +45,8 @@ pub struct KernelPciBus {
 unsafe impl Send for KernelPciBus {}
 
 impl KernelPciBus {
-    /// Initializes and maps all memory BARs discovered in `DXGK_DEVICE_INFO.TranslatedResourceList`.
+    /// Initializes and matches all memory BARs from `DXGK_DEVICE_INFO.TranslatedResourceList`
+    /// against the device's real PCI BAR0..BAR5 config registers (supporting 32-bit and 64-bit BARs).
     pub unsafe fn from_device_info(
         dxgk_interface: DXGKRNL_INTERFACE,
         dev_info: &DXGK_DEVICE_INFO,
@@ -54,6 +61,37 @@ impl KernelPciBus {
             },
         };
 
+        // Read actual PCI BAR0..BAR5 base addresses from PCI config space so each translated
+        // memory resource lands in its true PCI BAR slot (e.g., 64-bit BAR4 -> bus.bars[4]).
+        let mut pci_bar_bases: [Option<u64>; 6] = [None; 6];
+        let mut b = 0usize;
+        while b < 6 {
+            let off = PCI_CFG_BAR0 + (b as u16) * 4;
+            if let Ok(lo) = bus.pci_read_u32(off) {
+                let is_io = (lo & 0x1) != 0;
+                let mem_type = (lo >> 1) & 0x3;
+                if !is_io && (lo & !0xFu32) != 0 {
+                    if mem_type == 2 && b + 1 < 6 {
+                        let hi = bus.pci_read_u32(off + 4).unwrap_or(0) as u64;
+                        let addr64 = ((lo & !0xFu32) as u64) | (hi << 32);
+                        pci_bar_bases[b] = Some(addr64);
+                        b += 2;
+                        continue;
+                    } else {
+                        pci_bar_bases[b] = Some((lo & !0xFu32) as u64);
+                    }
+                } else if !is_io && mem_type == 2 && b + 1 < 6 {
+                    let hi = bus.pci_read_u32(off + 4).unwrap_or(0) as u64;
+                    if hi != 0 {
+                        pci_bar_bases[b] = Some(hi << 32);
+                    }
+                    b += 2;
+                    continue;
+                }
+            }
+            b += 1;
+        }
+
         if dev_info.TranslatedResourceList.is_null() {
             return bus;
         }
@@ -67,34 +105,72 @@ impl KernelPciBus {
         let partial_count = full_desc.PartialResourceList.Count;
         let base_ptr = full_desc.PartialResourceList.PartialDescriptors.as_ptr();
 
-        let mut bar_slot = 0usize;
+        let mut fallback_slot = 0usize;
         for i in 0..(partial_count as usize) {
-            if bar_slot >= 6 {
-                break;
-            }
             let desc = core::ptr::read_unaligned(base_ptr.add(i));
-            if desc.Type == CM_RESOURCE_TYPE_MEMORY || desc.Type == CM_RESOURCE_TYPE_MEMORY_LARGE {
-                let mem = desc.u.Memory;
-                let pa = mem.Start as u64;
-                let len = mem.Length as u64;
-                if len > 0 {
-                    // Use write-combining for large framebuffer/SHM BARs (>= 16 MiB), uncached for MMIO registers
-                    let protect = if len >= 16 * 1024 * 1024 {
-                        PAGE_READWRITE | PAGE_WRITECOMBINE
-                    } else {
-                        PAGE_READWRITE | PAGE_NOCACHE
-                    };
-                    let va = MmMapIoSpaceEx(mem.Start, len as usize, protect);
-                    if !va.is_null() {
-                        bus.bars[bar_slot] = MappedBar {
-                            phys_addr: pa,
-                            virt_addr: va as *mut u8,
-                            length: len,
-                            mapped: true,
-                        };
-                    }
-                    bar_slot += 1;
+            if desc.Type != CM_RESOURCE_TYPE_MEMORY && desc.Type != CM_RESOURCE_TYPE_MEMORY_LARGE {
+                continue;
+            }
+
+            let mem = desc.u.Memory;
+            let pa = mem.Start as u64;
+            let len: u64 = if desc.Type == CM_RESOURCE_TYPE_MEMORY_LARGE {
+                if (desc.Flags & CM_RESOURCE_MEMORY_LARGE_40) != 0 {
+                    (mem.Length as u64) << 8
+                } else if (desc.Flags & CM_RESOURCE_MEMORY_LARGE_48) != 0 {
+                    (mem.Length as u64) << 16
+                } else if (desc.Flags & CM_RESOURCE_MEMORY_LARGE_64) != 0 {
+                    (mem.Length as u64) << 32
+                } else {
+                    mem.Length as u64
                 }
+            } else {
+                mem.Length as u64
+            };
+
+            if len == 0 {
+                continue;
+            }
+
+            // Match translated physical start address to its exact PCI BAR index (0..5)
+            let mut target_bar = None;
+            for (slot, maybe_base) in pci_bar_bases.iter().enumerate() {
+                if *maybe_base == Some(pa) && bus.bars[slot].length == 0 {
+                    target_bar = Some(slot);
+                    break;
+                }
+            }
+            let slot = match target_bar {
+                Some(s) => s,
+                None => {
+                    while fallback_slot < 6 && bus.bars[fallback_slot].length != 0 {
+                        fallback_slot += 1;
+                    }
+                    if fallback_slot >= 6 {
+                        continue;
+                    }
+                    let s = fallback_slot;
+                    fallback_slot += 1;
+                    s
+                }
+            };
+
+            // Map small register MMIO BARs directly; record large VRAM/SHM BARs without PTE pressure
+            if len <= MAX_KERNEL_MAPPED_BAR_BYTES {
+                let va = MmMapIoSpaceEx(mem.Start, len as usize, PAGE_READWRITE | PAGE_NOCACHE);
+                bus.bars[slot] = MappedBar {
+                    phys_addr: pa,
+                    virt_addr: va as *mut u8,
+                    length: len,
+                    mapped: !va.is_null(),
+                };
+            } else {
+                bus.bars[slot] = MappedBar {
+                    phys_addr: pa,
+                    virt_addr: core::ptr::null_mut(),
+                    length: len,
+                    mapped: false,
+                };
             }
         }
 

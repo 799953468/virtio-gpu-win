@@ -94,10 +94,10 @@ pub unsafe fn driver_entry(
         return STATUS_INVALID_PARAMETER;
     }
 
-    klog_info(b"[viogpu3d] DriverEntry: initializing Rust WDDM 2.0 VirtIO-GPU 3D driver\n\0");
+    klog_info(b"[viogpu3d] DriverEntry: initializing Rust WDDM 1.3 VirtIO-GPU 3D driver\n\0");
 
     let mut init = DRIVER_INITIALIZATION_DATA::default();
-    init.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
+    init.Version = DXGKDDI_INTERFACE_VERSION_WDDM1_3;
 
     // Lifecycle & PnP
     init.DxgkDdiAddDevice = Some(ddi_add_device);
@@ -496,12 +496,11 @@ unsafe extern "system" fn ddi_query_adapter_info(
         }
         query_adapter_info::DRIVERCAPS => {
             if q.pOutputData.is_null()
-                || (q.OutputDataSize as usize) < size_of::<DXGK_DRIVERCAPS_WDDM2_0>()
+                || (q.OutputDataSize as usize) < DXGK_DRIVERCAPS_WDDM1_3_SIZE
             {
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            let caps = &mut *(q.pOutputData as *mut DXGK_DRIVERCAPS_WDDM2_0);
-            *caps = DXGK_DRIVERCAPS_WDDM2_0::default();
+            let mut caps = DXGK_DRIVERCAPS_WDDM2_0::default();
             caps.HighestAcceptableAddress = 0x0000_FFFF_FFFF_FFFFi64;
             caps.MaxAllocationListSlotId = 32;
             caps.ApertureSegmentCommitLimit = 512 * 1024 * 1024;
@@ -511,12 +510,29 @@ unsafe extern "system" fn ddi_query_adapter_info(
             caps.MaxQueuedFlipOnVSync = 1;
             caps.FlipCaps = 0x5; // FlipOnVSyncWithNoWait | FlipInterval
             caps.SchedulingCaps = 0x1; // MultiEngineAware
-            caps.MemoryManagementCaps[0] = 0x2; // DedicatedPagingEngine
-            caps.GpuEngineTopology.NbAsymetricProcessingNodes = 2; // Node 0: 3D, Node 1: Copy/Paging
-            caps.WDDMVersion = DXGKDDI_WDDMv2;
+            caps.MemoryManagementCaps[0] = 0x0;
+            caps.GpuEngineTopology.NbAsymetricProcessingNodes = 1;
+            caps.WDDMVersion = DXGKDDI_WDDMv1_3;
+            caps.PreemptionCaps = [
+                D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY,
+                D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY,
+            ];
             caps.SupportNonVGA = 1;
             caps.SupportPerEngineTDR = 1;
             caps.SupportSurpriseRemoval = 1;
+            let copy_len = (q.OutputDataSize as usize).min(size_of::<DXGK_DRIVERCAPS_WDDM2_0>());
+            core::ptr::copy_nonoverlapping(
+                (&caps as *const DXGK_DRIVERCAPS_WDDM2_0) as *const u8,
+                q.pOutputData as *mut u8,
+                copy_len,
+            );
+            STATUS_SUCCESS
+        }
+        query_adapter_info::NUMPOWERCOMPONENTS => {
+            if q.pOutputData.is_null() || (q.OutputDataSize as usize) < size_of::<UINT>() {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            *(q.pOutputData as *mut UINT) = 0;
             STATUS_SUCCESS
         }
         query_adapter_info::QUERYSEGMENT3 => {
@@ -876,8 +892,39 @@ unsafe extern "system" fn ddi_describe_allocation(
 
 unsafe extern "system" fn ddi_get_standard_allocation_driver_data(
     _h_adapter: HANDLE,
-    _args: PVOID,
+    args: PVOID,
 ) -> NTSTATUS {
+    if args.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let std_alloc = &mut *(args as *mut DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA);
+    std_alloc.ResourcePrivateDriverDataSize = 0;
+
+    let required = size_of::<ViogpuAllocationPrivateData>() as u32;
+    if std_alloc.pAllocationPrivateDriverData.is_null() {
+        std_alloc.AllocationPrivateDriverDataSize = required;
+        return STATUS_SUCCESS;
+    }
+    if std_alloc.AllocationPrivateDriverDataSize < required {
+        std_alloc.AllocationPrivateDriverDataSize = required;
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    let mut priv_data = ViogpuAllocationPrivateData::default();
+    if !std_alloc.pCreateSharedPrimarySurfaceData.is_null() {
+        let info = &*std_alloc.pCreateSharedPrimarySurfaceData;
+        priv_data.width = info.Width.max(1);
+        priv_data.height = info.Height.max(1);
+        priv_data.pitch = priv_data.width.saturating_mul(4);
+        priv_data.byte_size = (priv_data.pitch as u64).saturating_mul(priv_data.height as u64);
+        priv_data.is_primary = u32::from(std_alloc.StandardAllocationType == 1);
+    }
+
+    core::ptr::write_unaligned(
+        std_alloc.pAllocationPrivateDriverData as *mut ViogpuAllocationPrivateData,
+        priv_data,
+    );
+    std_alloc.AllocationPrivateDriverDataSize = required;
     STATUS_SUCCESS
 }
 
@@ -1119,7 +1166,12 @@ unsafe extern "system" fn ddi_set_vidpn_source_visibility(
     STATUS_SUCCESS
 }
 
-unsafe extern "system" fn ddi_is_supported_vidpn(_h_adapter: HANDLE, _args: PVOID) -> NTSTATUS {
+unsafe extern "system" fn ddi_is_supported_vidpn(_h_adapter: HANDLE, args: PVOID) -> NTSTATUS {
+    if args.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let req = &mut *(args as *mut DXGKARG_ISSUPPORTEDVIDPN);
+    req.IsVidPnSupported = 1;
     STATUS_SUCCESS
 }
 
@@ -1162,7 +1214,12 @@ unsafe extern "system" fn ddi_query_vidpn_hw_capability(
     STATUS_SUCCESS
 }
 
-unsafe extern "system" fn ddi_get_scanline(_h_adapter: HANDLE, _args: PVOID) -> NTSTATUS {
+unsafe extern "system" fn ddi_get_scanline(_h_adapter: HANDLE, args: PVOID) -> NTSTATUS {
+    if !args.is_null() {
+        let sl = &mut *(args as *mut DXGKARG_GETSCANLINE);
+        sl.InVerticalBlank = 1;
+        sl.ScanLine = 0;
+    }
     STATUS_SUCCESS
 }
 
