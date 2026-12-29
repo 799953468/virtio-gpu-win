@@ -495,9 +495,25 @@ fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
 // Official WDDM D3D10.2 / D3D11 UMD FFI Callback Entry Points
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn umd_trace_enabled() -> bool {
+    std::env::var("VIOGPU_UMD_TRACE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
     if args.is_null() || (*args).pAdapterFuncs_2.is_null() {
         return E_INVALIDARG;
+    }
+
+    if umd_trace_enabled() {
+        eprintln!(
+            "[viogpu3d_umd] OpenAdapter10_2: Interface=0x{:08X} Version=0x{:08X} cbs={:p}",
+            (*args).Interface,
+            (*args).Version,
+            (*args).pAdapterCallbacks
+        );
     }
 
     // When invoked by the real Windows D3D11/DXGI runtime (`pAdapterCallbacks != NULL`),
@@ -575,6 +591,12 @@ unsafe extern "system" fn umd_get_caps(
         return E_INVALIDARG;
     }
     let q = &*args;
+    if umd_trace_enabled() {
+        eprintln!(
+            "[viogpu3d_umd] GetCaps: Type={} DataSize={}",
+            q.Type, q.DataSize
+        );
+    }
     if !q.pData.is_null() && q.DataSize > 0 {
         core::ptr::write_bytes(q.pData as *mut u8, 0, q.DataSize as usize);
         if q.DataSize >= 4 {
@@ -612,6 +634,15 @@ unsafe extern "system" fn umd_create_device(
     if args.is_null() || (*args).hDrvDevice.pDrvPrivate.is_null() || (*args).p11DeviceFuncs.is_null()
     {
         return E_INVALIDARG;
+    }
+    if umd_trace_enabled() {
+        eprintln!(
+            "[viogpu3d_umd] CreateDevice: Interface=0x{:08X} Version=0x{:08X} Flags=0x{:08X} dxgi={:p}",
+            (*args).Interface,
+            (*args).Version,
+            (*args).Flags,
+            (*args).DXGIBaseDDI.pDXGIDDIBaseFunctions
+        );
     }
 
     let transport = Box::new(WddmCallbackTransport::new(

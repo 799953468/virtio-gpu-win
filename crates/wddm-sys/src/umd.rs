@@ -6,11 +6,14 @@ use core::mem::{offset_of, size_of};
 use crate::nt::*;
 
 pub const D3D11_0_DDI_INTERFACE_VERSION: u32 = 0x000B_000A;
+pub const D3D11_0_DDI_BUILD_VERSION: u32 = 2;
 pub const D3D11_1_DDI_INTERFACE_VERSION: u32 = 0x000B_000F;
 pub const D3DWDDM2_0_DDI_INTERFACE_VERSION: u32 = 0x000B_0020;
 
-/// Combined 64-bit supported DDI version entry returned by `pfnGetSupportedVersions`.
-pub const D3D11_0_DDI_SUPPORTED: u64 = ((D3D11_0_DDI_INTERFACE_VERSION as u64) << 32) | 4;
+/// Combined 64-bit supported DDI version entry returned by `pfnGetSupportedVersions`
+/// (`((((UINT64)D3D11_0_DDI_INTERFACE_VERSION) << 32) | (((UINT64)D3D11_0_DDI_BUILD_VERSION) << 16))`).
+pub const D3D11_0_DDI_SUPPORTED: u64 = ((D3D11_0_DDI_INTERFACE_VERSION as u64) << 32)
+    | ((D3D11_0_DDI_BUILD_VERSION as u64) << 16);
 
 // `D3D10_2DDICAPS_TYPE` values
 pub const D3D11DDICAPS_THREADING: u32 = 128;

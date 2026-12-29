@@ -83,6 +83,10 @@ int main(void) {
     CHECK_OFF(D3DDDI_DEVICECALLBACKS, pfnRenderCb, 48);
     CHECK_OFF(D3DDDI_DEVICECALLBACKS, pfnEscapeCb, 72);
     CHECK_SIZE(D3DDDICB_ESCAPE, 40);
+    if (D3D11_0_DDI_SUPPORTED != 0x000B000A00020000ULL) {
+        fprintf(stderr, "FAIL D3D11_0_DDI_SUPPORTED: WDK=0x%016llX\n", (unsigned long long)D3D11_0_DDI_SUPPORTED);
+        g_failures++;
+    }
 
     if (g_failures > 0) {
         fprintf(stderr, "WDDM UMD ABI verification FAILED (%d mismatches)\n", g_failures);
