@@ -233,6 +233,9 @@ pub unsafe fn driver_entry(
     init.DxgkDdiRender = Some(ddi_render);
     init.DxgkDdiPatch = Some(ddi_patch);
     init.DxgkDdiSubmitCommand = Some(ddi_submit_command);
+    init.DxgkDdiSubmitCommandVirtual = Some(ddi_submit_command_virtual);
+    init.DxgkDdiSetRootPageTable = Some(ddi_set_root_page_table);
+    init.DxgkDdiGetRootPageTableSize = Some(ddi_get_root_page_table_size);
     init.DxgkDdiPreemptCommand = Some(ddi_preempt_command);
     init.DxgkDdiCancelCommand = Some(ddi_cancel_command);
     init.DxgkDdiPresent = Some(ddi_present);
@@ -728,7 +731,8 @@ unsafe extern "system" fn ddi_query_adapter_info(
             caps.MaxQueuedFlipOnVSync = 1;
             caps.FlipCaps = 0x5; // FlipOnVSyncWithNoWait | FlipInterval (required by dxgkrnl)
             caps.SchedulingCaps = 0x1; // MultiEngineAware
-            caps.MemoryManagementCaps = [0, 0]; // Physical segment addressing (VirtualAddressingSupported = 0)
+            // WDDM 2.0 requires GPU Virtual Addressing (VirtualAddressingSupported | GpuMmuSupported).
+            caps.MemoryManagementCaps = [0x0000_0060, 0];
             caps.GpuEngineTopology.NbAsymetricProcessingNodes = 1;
             caps.WDDMVersion = DXGKDDI_WDDMv2;
             caps.PreemptionCaps = [
@@ -808,6 +812,37 @@ unsafe extern "system" fn ddi_query_adapter_info(
             seg0.CpuTranslatedAddress = 0;
             STATUS_SUCCESS
         }
+        query_adapter_info::GPUMMUCAPS => {
+            if q.pOutputData.is_null()
+                || (q.OutputDataSize as usize) < size_of::<DXGK_GPUMMUCAPS>()
+            {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            core::ptr::write_bytes(q.pOutputData as *mut u8, 0, q.OutputDataSize as usize);
+            let out = &mut *(q.pOutputData as *mut DXGK_GPUMMUCAPS);
+            // ReadOnly | NoExecute | ZeroInPte | CacheCoherent (standard 4KB 3-level 39-bit GpuMmu)
+            out.Flags = 0x1 | 0x2 | 0x4 | 0x10;
+            out.PageTableUpdateMode = 0; // DXGK_PAGETABLEUPDATE_CPU_VIRTUAL
+            out.VirtualAddressBitCount = 39; // 12 (4KB page) + 9 + 9 + 9 = 39 bits (512 GiB)
+            out.LeafPageTableSizeFor64KPagesInBytes = 0;
+            out.PageTableLevelCount = 3;
+            out.LegacyBehaviors = 0;
+            STATUS_SUCCESS
+        }
+        query_adapter_info::PAGETABLELEVELDESC => {
+            if q.pOutputData.is_null()
+                || (q.OutputDataSize as usize) < size_of::<DXGK_PAGE_TABLE_LEVEL_DESC>()
+            {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            let out = &mut *(q.pOutputData as *mut DXGK_PAGE_TABLE_LEVEL_DESC);
+            out.PageTableIndexBitCount = 9; // 512 entries * 8 bytes = 4096 bytes per level
+            out.PageTableSegmentId = 0; // System memory (required for CPU_VIRTUAL updates)
+            out.PagingProcessPageTableSegmentId = 0; // System memory
+            out.PageTableSizeInBytes = 4096;
+            out.PageTableAlignmentInBytes = 4096;
+            STATUS_SUCCESS
+        }
         query_adapter_info::PHYSICALADAPTERCAPS => {
             if q.pOutputData.is_null()
                 || (q.OutputDataSize as usize) < size_of::<DXGK_PHYSICALADAPTERCAPS>()
@@ -819,7 +854,7 @@ unsafe extern "system" fn ddi_query_adapter_info(
             out.NumExecutionNodes = 1;
             out.PagingNodeIndex = 0;
             out.DxgkPhysicalAdapterHandle = adapter.dxgk_interface.DeviceHandle;
-            out.Flags = 0; // Physical segment addressing (IoMmuSupported = 0, GpuMmuSupported = 0)
+            out.Flags = 0x2; // GpuMmuSupported = 1
             STATUS_SUCCESS
         }
         query_adapter_info::DISPLAY_DRIVERCAPS_EXTENSION => {
@@ -855,12 +890,13 @@ unsafe extern "system" fn ddi_set_stable_power_state(_h_adapter: HANDLE, _args: 
 
 unsafe extern "system" fn ddi_get_node_metadata(
     _h_adapter: HANDLE,
-    node_ordinal: UINT,
+    node_ordinal_and_adapter_index: UINT,
     node_metadata: *mut DXGK_NODEMETADATA,
 ) -> NTSTATUS {
     if node_metadata.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    let node_ordinal = node_ordinal_and_adapter_index & 0xFFFF;
     let mut meta: DXGK_NODEMETADATA = core::mem::zeroed();
     let name: &[u8] = if node_ordinal == 0 {
         meta.EngineType = DXGK_ENGINE_TYPE_3D;
@@ -869,6 +905,7 @@ unsafe extern "system" fn ddi_get_node_metadata(
         meta.EngineType = DXGK_ENGINE_TYPE_COPY;
         b"VirtIO-GPU Copy"
     };
+    meta.GpuMmuSupported = 1;
     for (i, &b) in name.iter().enumerate().take(31) {
         meta.FriendlyName[i] = b as u16;
     }
@@ -1348,6 +1385,51 @@ unsafe extern "system" fn ddi_submit_command(
         }
     }
 
+    STATUS_SUCCESS
+}
+
+unsafe extern "system" fn ddi_get_root_page_table_size(
+    _h_adapter: HANDLE,
+    args: *mut DXGKARG_GETROOTPAGETABLESIZE,
+) -> SIZE_T {
+    if args.is_null() {
+        return 4096;
+    }
+    let ptes = ((*args).NumberOfPte as usize).max(1);
+    let raw_bytes = ptes.saturating_mul(8);
+    (raw_bytes + 4095) & !4095
+}
+
+unsafe extern "system" fn ddi_set_root_page_table(
+    _h_adapter: HANDLE,
+    _args: *const DXGKARG_SETROOTPAGETABLE,
+) {
+}
+
+unsafe extern "system" fn ddi_submit_command_virtual(
+    h_adapter: HANDLE,
+    args: *const DXGKARG_SUBMITCOMMANDVIRTUAL,
+) -> NTSTATUS {
+    if h_adapter.is_null() || args.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
+    let sub = &*args;
+    adapter
+        .last_submitted_fence
+        .store(sub.SubmissionFenceId, Ordering::Release);
+
+    // Virtual paging / no-op DMA packets do not carry guest physical VirtIO buffers;
+    // complete the WDDM submission fence immediately at DIRQL so dxgmms2 advances cleanly.
+    notify_dma_completed_at_dirql(
+        adapter,
+        sub.SubmissionFenceId,
+        sub.NodeOrdinal,
+        sub.EngineOrdinal,
+    );
+    if let Some(notify_dpc) = adapter.dxgk_interface.DxgkCbNotifyDpc {
+        notify_dpc(adapter.dxgk_interface.DeviceHandle);
+    }
     STATUS_SUCCESS
 }
 

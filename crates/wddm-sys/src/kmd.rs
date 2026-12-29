@@ -623,6 +623,80 @@ pub struct DXGK_PHYSICALADAPTERCAPS {
     pub Flags: UINT,
 }
 
+/// `DXGK_GPUMMUCAPS` (24 bytes under WDDM 2.0).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGK_GPUMMUCAPS {
+    pub Flags: UINT,
+    pub PageTableUpdateMode: UINT,
+    pub VirtualAddressBitCount: UINT,
+    pub LeafPageTableSizeFor64KPagesInBytes: UINT,
+    pub PageTableLevelCount: UINT,
+    pub LegacyBehaviors: UINT,
+}
+
+/// `DXGK_QUERYPAGETABLELEVELDESCIN` (4 bytes under WDDM 2.0).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGK_QUERYPAGETABLELEVELDESCIN {
+    pub LevelIndex: u16,
+    pub PhysicalAdapterIndex: u16,
+}
+
+/// `DXGK_PAGE_TABLE_LEVEL_DESC` (20 bytes under WDDM 2.0).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGK_PAGE_TABLE_LEVEL_DESC {
+    pub PageTableIndexBitCount: UINT,
+    pub PageTableSegmentId: UINT,
+    pub PagingProcessPageTableSegmentId: UINT,
+    pub PageTableSizeInBytes: UINT,
+    pub PageTableAlignmentInBytes: UINT,
+}
+
+/// `DXGKARG_GETROOTPAGETABLESIZE` (8 bytes under WDDM 2.0).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGKARG_GETROOTPAGETABLESIZE {
+    pub NumberOfPte: UINT,
+    pub PhysicalAdapterIndex: UINT,
+}
+
+/// `D3DGPU_PHYSICAL_ADDRESS` (16 bytes under WDDM 2.0).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DGPU_PHYSICAL_ADDRESS {
+    pub SegmentId: UINT,
+    pub SegmentOffset: u64,
+}
+
+/// `DXGKARG_SETROOTPAGETABLE` (32 bytes under WDDM 2.0).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DXGKARG_SETROOTPAGETABLE {
+    pub hContext: HANDLE,
+    pub Address: D3DGPU_PHYSICAL_ADDRESS,
+    pub NumEntries: UINT,
+}
+
+/// `DXGKARG_SUBMITCOMMANDVIRTUAL` (64 bytes under WDDM 2.0).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DXGKARG_SUBMITCOMMANDVIRTUAL {
+    pub hContext: HANDLE,
+    pub DmaBufferVirtualAddress: D3DGPU_VIRTUAL_ADDRESS,
+    pub DmaBufferSize: UINT,
+    pub pDmaBufferPrivateData: PVOID,
+    pub DmaBufferPrivateDataSize: UINT,
+    pub DmaBufferUmdPrivateDataSize: UINT,
+    pub SubmissionFenceId: UINT,
+    pub VidPnSourceId: D3DDDI_VIDEO_PRESENT_SOURCE_ID,
+    pub FlipInterval: UINT,
+    pub Flags: UINT,
+    pub EngineOrdinal: UINT,
+    pub NodeOrdinal: UINT,
+}
+
 /// `DXGK_GPUCLOCKDATA` / `DXGKARG_CALIBRATEGPUCLOCK` (24 bytes under WDDM 2.0).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -1170,9 +1244,15 @@ pub struct DRIVER_INITIALIZATION_DATA {
 
     // WDDM 2.0 DDIs (15 pointers: offsets 712..832)
     pub DxgkDdiRenderGdi: PVOID, // 712
-    pub DxgkDdiSubmitCommandVirtual: PVOID, // 720
-    pub DxgkDdiSetRootPageTable: PVOID, // 728
-    pub DxgkDdiGetRootPageTableSize: PVOID, // 736
+    pub DxgkDdiSubmitCommandVirtual: Option<
+        unsafe extern "system" fn(HANDLE, *const DXGKARG_SUBMITCOMMANDVIRTUAL) -> NTSTATUS,
+    >, // 720
+    pub DxgkDdiSetRootPageTable: Option<
+        unsafe extern "system" fn(HANDLE, *const DXGKARG_SETROOTPAGETABLE),
+    >, // 728
+    pub DxgkDdiGetRootPageTableSize: Option<
+        unsafe extern "system" fn(HANDLE, *mut DXGKARG_GETROOTPAGETABLESIZE) -> SIZE_T,
+    >, // 736
     pub DxgkDdiMapCpuHostAperture: PVOID, // 744
     pub DxgkDdiUnmapCpuHostAperture: PVOID, // 752
     pub DxgkDdiCheckMultiPlaneOverlaySupport2: PVOID, // 760
@@ -1253,6 +1333,16 @@ const _: () = {
     assert!(size_of::<DXGK_PHYSICALADAPTERCAPS>() == 24);
     assert!(offset_of!(DXGK_PHYSICALADAPTERCAPS, DxgkPhysicalAdapterHandle) == 8);
     assert!(offset_of!(DXGK_PHYSICALADAPTERCAPS, Flags) == 16);
+    assert!(size_of::<DXGK_GPUMMUCAPS>() == 24);
+    assert!(size_of::<DXGK_QUERYPAGETABLELEVELDESCIN>() == 4);
+    assert!(size_of::<DXGK_PAGE_TABLE_LEVEL_DESC>() == 20);
+    assert!(size_of::<DXGKARG_GETROOTPAGETABLESIZE>() == 8);
+    assert!(size_of::<D3DGPU_PHYSICAL_ADDRESS>() == 16);
+    assert!(size_of::<DXGKARG_SETROOTPAGETABLE>() == 32);
+    assert!(size_of::<DXGKARG_SUBMITCOMMANDVIRTUAL>() == 64);
+    assert!(offset_of!(DXGKARG_SUBMITCOMMANDVIRTUAL, SubmissionFenceId) == 40);
+    assert!(offset_of!(DXGKARG_SUBMITCOMMANDVIRTUAL, EngineOrdinal) == 56);
+    assert!(offset_of!(DXGKARG_SUBMITCOMMANDVIRTUAL, NodeOrdinal) == 60);
     assert!(size_of::<DXGKARG_CALIBRATEGPUCLOCK>() == 24);
     assert!(size_of::<DXGKARG_CREATEPROCESS>() == 32);
     assert!(size_of::<DXGKARG_CREATEDEVICE>() == 32);
