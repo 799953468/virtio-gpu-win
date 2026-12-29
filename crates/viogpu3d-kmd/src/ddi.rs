@@ -255,6 +255,7 @@ pub unsafe fn driver_entry(
     // Command Submission, Paging, Render, Present & Escape
     init.DxgkDdiBuildPagingBuffer = Some(ddi_build_paging_buffer);
     init.DxgkDdiRender = Some(ddi_render);
+    init.DxgkDdiRenderGdi = Some(ddi_render_gdi);
     init.DxgkDdiPatch = Some(ddi_patch);
     init.DxgkDdiSubmitCommand = Some(ddi_submit_command);
     init.DxgkDdiSubmitCommandVirtual = Some(ddi_submit_command_virtual);
@@ -613,6 +614,7 @@ unsafe extern "system" fn ddi_query_child_status(
         return STATUS_INVALID_PARAMETER;
     }
     let adapter = &*(miniport_device_context as *const ViogpuAdapter);
+    record_ddi_bit(adapter, 1 << 9);
     let cs = &mut *child_status;
     if cs.Type == STATUS_CONNECTION {
         let connected = adapter
@@ -760,7 +762,8 @@ unsafe extern "system" fn ddi_query_adapter_info(
             caps.MaxPointerHeight = 64;
             caps.PointerCaps = 0x3; // Color | MaskedColor
             caps.MaxQueuedFlipOnVSync = 1;
-            caps.FlipCaps = 0x5; // FlipOnVSyncWithNoWait | FlipInterval (required by dxgkrnl)
+            // FlipOnVSyncWithNoWait (0x1) | FlipOnVSyncMmIo (0x2) | FlipInterval (0x4) | FlipIndependent (0x10)
+            caps.FlipCaps = 0x17;
             // MultiEngineAware (0x1) | PreemptionAware (0x4) | NoDmaPatching (0x8) | CancelCommandAware (0x10)
             caps.SchedulingCaps = 0x1D;
             // WDDM 2.0 requires GPU Virtual Addressing (VirtualAddressingSupported | GpuMmuSupported).
@@ -892,12 +895,20 @@ unsafe extern "system" fn ddi_query_adapter_info(
                 return STATUS_BUFFER_TOO_SMALL;
             }
             let base = q.pOutputData as *mut u8;
+            let incoming_handle = core::ptr::read_unaligned(base.add(8) as *const HANDLE);
+            if !incoming_handle.is_null() {
+                record_ddi_bit(adapter, 1 << 8);
+            }
             core::ptr::write_bytes(base, 0, q.OutputDataSize as usize);
             core::ptr::write_unaligned(base.add(0) as *mut u16, 1); // NumExecutionNodes = 1
             core::ptr::write_unaligned(base.add(2) as *mut u16, 0); // PagingNodeIndex = 0
             core::ptr::write_unaligned(
                 base.add(8) as *mut HANDLE,
-                adapter.dxgk_interface.DeviceHandle,
+                if !incoming_handle.is_null() {
+                    incoming_handle
+                } else {
+                    adapter.dxgk_interface.DeviceHandle
+                },
             ); // DxgkPhysicalAdapterHandle
             core::ptr::write_unaligned(base.add(16) as *mut UINT, 0x2); // Flags: GpuMmuSupported = 1
             STATUS_SUCCESS
@@ -945,6 +956,10 @@ unsafe extern "system" fn ddi_unmap_cpu_host_aperture(
     _h_adapter: HANDLE,
     _args: PCVOID,
 ) -> NTSTATUS {
+    STATUS_SUCCESS
+}
+
+unsafe extern "system" fn ddi_render_gdi(_h_context: HANDLE, _args: PVOID) -> NTSTATUS {
     STATUS_SUCCESS
 }
 
