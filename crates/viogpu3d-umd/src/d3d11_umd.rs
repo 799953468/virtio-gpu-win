@@ -547,7 +547,9 @@ fn is_desktop_compositor_shell_process() -> bool {
             return name.eq_ignore_ascii_case("dwm.exe")
                 || name.eq_ignore_ascii_case("logonui.exe")
                 || name.eq_ignore_ascii_case("winlogon.exe")
-                || name.eq_ignore_ascii_case("csrss.exe");
+                || name.eq_ignore_ascii_case("csrss.exe")
+                || name.eq_ignore_ascii_case("wudfhost.exe")
+                || name.eq_ignore_ascii_case("svchost.exe");
         }
     }
     false
@@ -568,10 +570,13 @@ pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
     }
 
     // When invoked by the real Windows D3D11/DXGI runtime (`pAdapterCallbacks != NULL`),
-    // enable hardware D3D11-over-VirGL acceleration by default for all processes (including
-    // DWM / RDP compositor shells via WDDM shared allocations & DXGI PresentCb) unless:
+    // enable hardware D3D11-over-VirGL acceleration by default for all user applications unless:
     //   1. Explicitly disabled via emergency kill switch `VIOGPU_DISABLE_D3D11_UMD=1`.
-    //   2. Running inside desktop compositor shells with `VIOGPU_DISABLE_DWM_UMD=1` set.
+    //   2. Running inside Windows desktop compositor / logon / RDP-IddCx host processes
+    //      (`dwm.exe`, `LogonUI.exe`, `winlogon.exe`, `csrss.exe`, `WUDFHost.exe`, `svchost.exe`),
+    //      which require full WDDM 2.0 D3D11.1+/DXGI1.4 MPO/DirectFlip/IddCx interop — let them
+    //      fall back cleanly to WARP so RDP & desktop composition never black-screen or disconnect
+    //      (override with `VIOGPU_ENABLE_DWM_UMD=1` for compositor testing).
     //   3. The host VirtIO-GPU does not advertise 3D VirGL (`VIRTIO_GPU_F_VIRGL`).
     if !(*args).pAdapterCallbacks.is_null() {
         let disabled = std::env::var("VIOGPU_DISABLE_D3D11_UMD")
@@ -581,10 +586,10 @@ pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
             return DXGI_ERROR_UNSUPPORTED;
         }
         if is_desktop_compositor_shell_process() {
-            let disable_dwm = std::env::var("VIOGPU_DISABLE_DWM_UMD")
+            let allow_dwm = std::env::var("VIOGPU_ENABLE_DWM_UMD")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            if disable_dwm {
+            if !allow_dwm {
                 return DXGI_ERROR_UNSUPPORTED;
             }
         }
