@@ -1,0 +1,79 @@
+;
+; viogpu3d.inf
+; Windows 10/11 WDDM 2.0 VirtIO-GPU 3D (VirGL / Venus) Display Driver Package (Rust)
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = viogpu3d.cat
+DriverVer   = 12/29/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+viogpu3d.sys     = 1
+viogpu3d_umd.dll = 1
+virtio_icd.json  = 1
+
+[Manufacturer]
+%ManufacturerName% = ViogpuModels,NTamd64.10.0...16299
+
+[ViogpuModels.NTamd64.10.0...16299]
+%Viogpu3d.DeviceDesc% = Viogpu3d_Install, PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01
+%Viogpu3d.DeviceDesc% = Viogpu3d_Install, PCI\VEN_1AF4&DEV_1050
+
+[Viogpu3d_Install]
+FeatureScore = D0
+CopyFiles    = Viogpu3d_CopyFiles
+AddReg       = Viogpu3d_SoftwareDeviceSettings
+
+[Viogpu3d_CopyFiles]
+viogpu3d.sys
+viogpu3d_umd.dll
+virtio_icd.json
+
+[Viogpu3d_Install.Services]
+AddService = viogpu3d, 0x00000002, Viogpu3d_Service_Inst, Viogpu3d_EventLog_Inst
+
+[Viogpu3d_Service_Inst]
+DisplayName    = %Viogpu3d.ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 0 ; SERVICE_ERROR_IGNORE
+ServiceBinary  = %13%\viogpu3d.sys
+LoadOrderGroup = Video
+
+[Viogpu3d_EventLog_Inst]
+AddReg = Viogpu3d_EventLog_AddReg
+
+[Viogpu3d_EventLog_AddReg]
+HKR,,EventMessageFile,0x00020000,"%%SystemRoot%%\System32\IoLogMsg.dll;%13%\viogpu3d.sys"
+HKR,,TypesSupported,0x00010001,7
+
+[Viogpu3d_SoftwareDeviceSettings]
+HKR,, InstalledDisplayDrivers,  0x00010000, viogpu3d_umd
+HKR,, UserModeDriverName,       0x00010000, %13%\viogpu3d_umd.dll
+HKR,, UserModeDriverGUID,       0x00000000, "{A8C14982-47C3-4F26-9A2E-9F5B781D3A01}"
+HKR,, VulkanDriverName,         0x00000000, %13%\virtio_icd.json
+HKR,, VulkanExplicitLayers,     0x00010001, 0
+HKR,, VgaCompatible,            0x00010001, 0
+HKR,, CapabilityOverride,       0x00010001, 0x00000000
+HKR,, HardwareInformation.ChipType,      0x00000000, "VirtIO-GPU 3D (VirGL/Venus)"
+HKR,, HardwareInformation.DacType,       0x00000000, "VirtIO Internal DAC"
+HKR,, HardwareInformation.AdapterString, 0x00000000, "VirtIO-GPU 3D Accelerator (Rust WDDM 2.0)"
+HKR,, HardwareInformation.BiosString,    0x00000000, "QEMU VirtIO-GPU"
+
+[Strings]
+ProviderName         = "virtio-gpu-win"
+ManufacturerName     = "virtio-gpu-win"
+DiskName             = "VirtIO-GPU 3D Rust Driver Installation Disk"
+Viogpu3d.DeviceDesc  = "VirtIO-GPU 3D Display Adapter (Rust WDDM 2.0)"
+Viogpu3d.ServiceDesc = "VirtIO-GPU 3D WDDM Kernel Driver"

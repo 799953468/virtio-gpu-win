@@ -5,7 +5,7 @@ use viogpu_abi::{
 use viogpu_emu::{EmulatedKmdTransport, QemuVirtioGpuBus};
 use viogpu3d_umd::d3d11_umd::{default_render_target_bind_flags, UmdDevice};
 use viogpu3d_umd::dxbc_to_tgsi::{build_sample_color_ps_dxbc, build_sample_passthrough_vs_dxbc};
-use viogpu3d_umd::transport::{query_adapter_caps, EscapeTransport};
+use viogpu3d_umd::transport::query_adapter_caps;
 use virtio_gpu_device::VirtioGpuDevice;
 use virtio_gpu_proto::format::{DxgiFormat, PipeBindFlags, PipeFormat};
 use virtio_gpu_proto::gpu::{blob_flags, blob_mem, capset, VirtioGpuBox};

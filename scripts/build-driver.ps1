@@ -1,0 +1,72 @@
+<#
+.SYNOPSIS
+    Builds viogpu3d.sys (KMD), viogpu3d_umd.dll (UMD), and viogpu-ctl.exe in release mode,
+    verifies WDDM ABI against WDK 10.0.26100 headers, and audits PE headers/imports/exports.
+#>
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+Push-Location $RepoRoot
+try {
+    & (Join-Path $PSScriptRoot "setup-wdk.ps1")
+    & (Join-Path $PSScriptRoot "verify-abi.ps1")
+
+    Write-Host "`n[1/4] Running workspace unit & E2E tests..." -ForegroundColor Cyan
+    cargo test --workspace
+    if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+
+    Write-Host "`n[2/4] Building viogpu3d-kmd (Ring 0 WDDM 2.0 viogpu3d.sys)..." -ForegroundColor Cyan
+    cargo build -p viogpu3d-kmd --release
+    if ($LASTEXITCODE -ne 0) { throw "viogpu3d-kmd build failed" }
+
+    Write-Host "`n[3/4] Building viogpu3d-umd (D3D11 UMD + Venus Vulkan ICD) and viogpu-ctl..." -ForegroundColor Cyan
+    cargo build -p viogpu3d-umd -p viogpu-ctl --release
+    if ($LASTEXITCODE -ne 0) { throw "viogpu3d-umd/viogpu-ctl build failed" }
+
+    Write-Host "`n[4/4] Auditing PE headers, kernel imports, and UMD exports..." -ForegroundColor Cyan
+    $DistDir = Join-Path $RepoRoot "dist\viogpu3d"
+    New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
+
+    $SysDst = Join-Path $DistDir "viogpu3d.sys"
+    $UmdDst = Join-Path $DistDir "viogpu3d_umd.dll"
+    $CtlDst = Join-Path $DistDir "viogpu-ctl.exe"
+
+    Copy-Item -Force (Join-Path $RepoRoot "target\release\viogpu3d.exe") $SysDst
+    Copy-Item -Force (Join-Path $RepoRoot "target\release\viogpu3d_umd.dll") $UmdDst
+    Copy-Item -Force (Join-Path $RepoRoot "target\release\viogpu-ctl.exe") $CtlDst
+
+    $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    $VsPath = & $VsWhere -latest -products * -property installationPath
+    $VcVars = Join-Path $VsPath "VC\Auxiliary\Build\vcvars64.bat"
+
+    $SysSrc = Join-Path $RepoRoot "target\release\viogpu3d.exe"
+    $kmdHeaders = cmd /c "call `"$VcVars`" >nul && dumpbin /headers `"$SysSrc`"" | Out-String
+    if ($kmdHeaders -notmatch "1 subsystem \(Native\)") {
+        throw "viogpu3d.sys does NOT have Native subsystem!"
+    }
+    if ($kmdHeaders -notmatch "entry point.*DriverEntry") {
+        throw "viogpu3d.sys entry point is NOT DriverEntry!"
+    }
+
+    $kmdImports = cmd /c "call `"$VcVars`" >nul && dumpbin /imports `"$SysDst`"" | Out-String
+    if ($kmdImports -match "KERNEL32|VCRUNTIME|api-ms-win") {
+        throw "viogpu3d.sys unexpectedly imports user-mode DLLs!"
+    }
+    if ($kmdImports -notmatch "ntoskrnl\.exe") {
+        throw "viogpu3d.sys missing ntoskrnl.exe imports!"
+    }
+
+    $umdExports = cmd /c "call `"$VcVars`" >nul && dumpbin /exports `"$UmdDst`"" | Out-String
+    foreach ($sym in @("OpenAdapter10_2", "OpenAdapter", "vk_icdNegotiateLoaderICDInterfaceVersion", "vk_icdGetInstanceProcAddr")) {
+        if ($umdExports -notmatch $sym) {
+            throw "viogpu3d_umd.dll missing required export: $sym"
+        }
+    }
+
+    Write-Host "PASS: Built and audited all driver binaries into $DistDir" -ForegroundColor Green
+}
+finally {
+    Pop-Location
+}
