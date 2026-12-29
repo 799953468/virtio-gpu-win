@@ -60,8 +60,7 @@ struct HostResource {
     width: u32,
     height: u32,
     data: Vec<u8>,
-    backing_pa: Option<u64>,
-    backing_len: usize,
+    backing_sg: Vec<(u64, usize)>,
     mapped_shm_offset: Option<u64>,
 }
 
@@ -460,9 +459,8 @@ impl EmuInner {
                     HostResource {
                         width: cmd.width,
                         height: cmd.height,
-                        data: vec![0u8; sz.min(16 * 1024 * 1024)],
-                        backing_pa: None,
-                        backing_len: 0,
+                        data: vec![0u8; sz.min(64 * 1024 * 1024)],
+                        backing_sg: Vec::new(),
                         mapped_shm_offset: None,
                     },
                 );
@@ -485,9 +483,8 @@ impl EmuInner {
                     HostResource {
                         width: cmd.width,
                         height: cmd.height,
-                        data: vec![0u8; sz.min(16 * 1024 * 1024)],
-                        backing_pa: None,
-                        backing_len: 0,
+                        data: vec![0u8; sz.min(64 * 1024 * 1024)],
+                        backing_sg: Vec::new(),
                         mapped_shm_offset: None,
                     },
                 );
@@ -501,9 +498,8 @@ impl EmuInner {
                     HostResource {
                         width: cmd.size as u32,
                         height: 1,
-                        data: vec![0u8; (cmd.size as usize).min(16 * 1024 * 1024)],
-                        backing_pa: None,
-                        backing_len: 0,
+                        data: vec![0u8; (cmd.size as usize).min(64 * 1024 * 1024)],
+                        backing_sg: Vec::new(),
                         mapped_shm_offset: None,
                     },
                 );
@@ -518,28 +514,75 @@ impl EmuInner {
             Some(VirtioGpuCtrlType::CmdResourceAttachBacking) => {
                 let cmd = unsafe { core::ptr::read_unaligned(req.as_ptr() as *const VirtioGpuResourceAttachBacking) };
                 let off = size_of::<VirtioGpuResourceAttachBacking>();
-                if cmd.nr_entries >= 1 && req.len() >= off + size_of::<VirtioGpuMemEntry>() {
+                let entry_sz = size_of::<VirtioGpuMemEntry>();
+                let mut sg = Vec::new();
+                for i in 0..(cmd.nr_entries as usize) {
+                    let pos = off + i * entry_sz;
+                    if pos + entry_sz > req.len() {
+                        break;
+                    }
                     let entry = unsafe {
-                        core::ptr::read_unaligned(req.as_ptr().add(off) as *const VirtioGpuMemEntry)
+                        core::ptr::read_unaligned(req.as_ptr().add(pos) as *const VirtioGpuMemEntry)
                     };
+                    sg.push((entry.addr, entry.length as usize));
+                }
+                if !sg.is_empty() {
                     if let Some(res) = self.resources.get_mut(&cmd.resource_id) {
-                        res.backing_pa = Some(entry.addr);
-                        res.backing_len = entry.length as usize;
+                        res.backing_sg = sg;
                     }
                 }
                 make_hdr_resp(VirtioGpuCtrlType::RespOkNodata, hdr.flags, fence_id)
             }
             Some(VirtioGpuCtrlType::CmdTransferToHost3d) => {
                 let cmd = unsafe { core::ptr::read_unaligned(req.as_ptr() as *const VirtioGpuTransferHost3d) };
-                if let Some((pa, len)) = self
+                let (sg, res_len) = self
                     .resources
                     .get(&cmd.resource_id)
-                    .and_then(|r| r.backing_pa.map(|p| (p, r.backing_len)))
-                {
-                    if let Some(guest_data) = self.read_guest_bytes(pa, len) {
-                        if let Some(res) = self.resources.get_mut(&cmd.resource_id) {
-                            let n = res.data.len().min(guest_data.len());
-                            res.data[..n].copy_from_slice(&guest_data[..n]);
+                    .map(|r| (r.backing_sg.clone(), r.data.len()))
+                    .unwrap_or_default();
+                let start_off = cmd.offset as usize;
+                let row_bytes = if cmd.stride > 0 {
+                    cmd.stride as usize
+                } else {
+                    (cmd.box3d.w as usize).saturating_mul(4)
+                };
+                let est_len = if cmd.box3d.h <= 1 && cmd.box3d.d <= 1 && cmd.stride == 0 {
+                    cmd.box3d.w as usize
+                } else {
+                    row_bytes
+                        .saturating_mul(cmd.box3d.h.max(1) as usize)
+                        .saturating_mul(cmd.box3d.d.max(1) as usize)
+                };
+                let transfer_end = if est_len > 0 {
+                    start_off.saturating_add(est_len).min(res_len)
+                } else {
+                    res_len
+                };
+                if !sg.is_empty() && start_off < transfer_end {
+                    let mut sg_pos = 0usize;
+                    let mut updates: Vec<(usize, Vec<u8>)> = Vec::new();
+                    for (pa, len) in sg {
+                        let sg_end = sg_pos.saturating_add(len);
+                        let ov_start = sg_pos.max(start_off);
+                        let ov_end = sg_end.min(transfer_end);
+                        if ov_start < ov_end {
+                            let local_off = ov_start - sg_pos;
+                            let take = ov_end - ov_start;
+                            if let Some(chunk) = self.read_guest_bytes(pa + local_off as u64, take) {
+                                updates.push((ov_start, chunk));
+                            }
+                        }
+                        sg_pos = sg_end;
+                        if sg_pos >= transfer_end {
+                            break;
+                        }
+                    }
+                    if let Some(res) = self.resources.get_mut(&cmd.resource_id) {
+                        for (off, chunk) in updates {
+                            let end = (off + chunk.len()).min(res.data.len());
+                            if off < end {
+                                res.data[off..end].copy_from_slice(&chunk[..(end - off)]);
+                            }
                         }
                     }
                 }
@@ -547,14 +590,52 @@ impl EmuInner {
             }
             Some(VirtioGpuCtrlType::CmdTransferFromHost3d) => {
                 let cmd = unsafe { core::ptr::read_unaligned(req.as_ptr() as *const VirtioGpuTransferHost3d) };
-                let copy_info = self.resources.get(&cmd.resource_id).and_then(|r| {
-                    r.backing_pa.map(|pa| {
-                        let n = r.data.len().min(r.backing_len);
-                        (pa, r.data[..n].to_vec())
-                    })
+                let copy_info = self.resources.get(&cmd.resource_id).map(|r| {
+                    let start_off = (cmd.offset as usize).min(r.data.len());
+                    let row_bytes = if cmd.stride > 0 {
+                        cmd.stride as usize
+                    } else {
+                        (cmd.box3d.w as usize).saturating_mul(4)
+                    };
+                    let est_len = if cmd.box3d.h <= 1 && cmd.box3d.d <= 1 && cmd.stride == 0 {
+                        cmd.box3d.w as usize
+                    } else {
+                        row_bytes
+                            .saturating_mul(cmd.box3d.h.max(1) as usize)
+                            .saturating_mul(cmd.box3d.d.max(1) as usize)
+                    };
+                    let end_off = if est_len > 0 {
+                        start_off.saturating_add(est_len).min(r.data.len())
+                    } else {
+                        r.data.len()
+                    };
+                    (
+                        r.backing_sg.clone(),
+                        start_off,
+                        r.data[start_off..end_off].to_vec(),
+                    )
                 });
-                if let Some((pa, bytes)) = copy_info {
-                    self.write_guest_bytes(pa, &bytes);
+                if let Some((sg, start_off, slice)) = copy_info {
+                    let transfer_end = start_off + slice.len();
+                    let mut sg_pos = 0usize;
+                    for (pa, len) in sg {
+                        let sg_end = sg_pos.saturating_add(len);
+                        let ov_start = sg_pos.max(start_off);
+                        let ov_end = sg_end.min(transfer_end);
+                        if ov_start < ov_end {
+                            let local_off = ov_start - sg_pos;
+                            let src_off = ov_start - start_off;
+                            let take = ov_end - ov_start;
+                            self.write_guest_bytes(
+                                pa + local_off as u64,
+                                &slice[src_off..src_off + take],
+                            );
+                        }
+                        sg_pos = sg_end;
+                        if sg_pos >= transfer_end {
+                            break;
+                        }
+                    }
                 }
                 make_hdr_resp(VirtioGpuCtrlType::RespOkNodata, hdr.flags, fence_id)
             }

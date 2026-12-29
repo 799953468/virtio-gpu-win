@@ -316,6 +316,7 @@ fn test_full_d3d11_umd_ddi_device_resource_map_view_shader_and_dxgi_callbacks() 
         PhysicalDepth: 1,
     };
     let mut primary = DXGI_DDI_PRIMARY_DESC::default();
+    primary.Flags = DXGI_DDI_PRIMARY_OPTIONAL;
     let cr = D3D11DDIARG_CREATERESOURCE {
         pMipInfoList: &mip0,
         pInitialDataUP: core::ptr::null(),
@@ -1320,5 +1321,364 @@ fn test_shared_surface_allocate_open_present_resolve_and_deallocate_callbacks() 
         unsafe { (adapter_funcs.pfnCloseAdapter.unwrap())(open_args.hAdapter) },
         S_OK
     );
+}
+
+#[test]
+fn test_v051_dxgi_formats_mandatory_primary_retrieve_subobject_and_blt_present() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use virtio_gpu_proto::format::dxgi_format_surface_layout;
+    use wddm_sys::nt::{E_NOINTERFACE, HANDLE, HRESULT, PVOID, RECT, SIZE_T, UINT};
+    use wddm_sys::umd::*;
+
+    // 1. Verify exact CPU surface layouts across previously unmapped DXGI formats (LogonUI / DirectWrite / Media)
+    let r1 = dxgi_format_surface_layout(66, 32, 8); // DXGI_FORMAT_R1_UNORM
+    assert_eq!(r1.row_pitch, 4);
+    assert_eq!(r1.num_rows, 8);
+    assert_eq!(r1.slice_bytes(), 32);
+
+    let r16 = dxgi_format_surface_layout(56, 16, 8); // DXGI_FORMAT_R16_UNORM
+    assert_eq!(r16.row_pitch, 32);
+    assert_eq!(r16.num_rows, 8);
+
+    let bc4 = dxgi_format_surface_layout(80, 16, 16); // DXGI_FORMAT_BC4_UNORM
+    assert_eq!(bc4.row_pitch, 32);
+    assert_eq!(bc4.num_rows, 4);
+    assert_eq!(bc4.slice_bytes(), 128);
+
+    let bc5 = dxgi_format_surface_layout(83, 16, 16); // DXGI_FORMAT_BC5_UNORM
+    assert_eq!(bc5.row_pitch, 64);
+    assert_eq!(bc5.num_rows, 4);
+
+    let nv12 = dxgi_format_surface_layout(103, 16, 16); // DXGI_FORMAT_NV12
+    assert_eq!(nv12.row_pitch, 16);
+    assert_eq!(nv12.num_rows, 24);
+    assert!(nv12.is_planar_yuv);
+
+    let p010 = dxgi_format_surface_layout(104, 16, 16); // DXGI_FORMAT_P010
+    assert_eq!(p010.row_pitch, 32);
+    assert_eq!(p010.num_rows, 24);
+
+    let yuy2 = dxgi_format_surface_layout(107, 16, 8); // DXGI_FORMAT_YUY2
+    assert_eq!(yuy2.row_pitch, 32);
+    assert_eq!(yuy2.num_rows, 8);
+
+    // 2. Verify CreateDevice populates `ppfnRetrieveSubObject` and distinguishes mandatory vs optional primaries
+    static LAST_ALLOC_FLAGS: AtomicU32 = AtomicU32::new(0xFFFF);
+    static LAST_ALLOC_VIDPN: AtomicU32 = AtomicU32::new(0xFFFF);
+    static ALLOC_CALLS: AtomicU32 = AtomicU32::new(0);
+    static LAST_PRESENT_DST: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn mock_alloc(
+        _h_dev: HANDLE,
+        args: *mut D3DDDICB_ALLOCATE,
+    ) -> HRESULT {
+        let n = ALLOC_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+        let info = &mut *(*args).pAllocationInfo;
+        LAST_ALLOC_FLAGS.store(info.Flags, Ordering::SeqCst);
+        LAST_ALLOC_VIDPN.store(info.VidPnSourceId, Ordering::SeqCst);
+        info.hAllocation = 0x5100_0000 | n;
+        (*args).hKMResource = 0x6100_0000 | n;
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_present(
+        _h_dev: HANDLE,
+        args: *mut DXGIDDICB_PRESENT,
+    ) -> HRESULT {
+        LAST_PRESENT_DST.store((*args).hDstAllocation, Ordering::SeqCst);
+        S_OK
+    }
+
+    let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
+    let mut open_args = D3D10DDIARG_OPENADAPTER {
+        hRTAdapter: D3D10DDI_HRTADAPTER::default(),
+        hAdapter: D3D10DDI_HADAPTER::default(),
+        Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
+        Version: D3DWDDM2_0_DDI_BUILD_VERSION << 16,
+        pAdapterCallbacks: core::ptr::null(),
+        pAdapterFuncs_2: &mut adapter_funcs,
+    };
+    assert_eq!(unsafe { OpenAdapter10_2(&mut open_args) }, S_OK);
+
+    let mut kt_cbs: D3DDDI_DEVICECALLBACKS = unsafe { core::mem::zeroed() };
+    kt_cbs.pfnAllocateCb = Some(mock_alloc);
+    let mut dxgi_cbs: DXGI_DDI_BASE_CALLBACKS = unsafe { core::mem::zeroed() };
+    dxgi_cbs.pfnPresentCb = Some(mock_present);
+
+    let dev_size = unsafe {
+        (adapter_funcs.pfnCalcPrivateDeviceSize.unwrap())(
+            open_args.hAdapter,
+            &D3D10DDIARG_CALCPRIVATEDEVICESIZE {
+                Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
+                Version: D3DWDDM2_0_DDI_BUILD_VERSION << 16,
+                Flags: 0,
+            },
+        )
+    };
+    let mut dev_storage = vec![0u8; dev_size];
+    let mut dev_funcs = D3DWDDM2_0DDI_DEVICEFUNCS::default();
+    let mut dxgi14: DXGI1_4_DDI_BASE_FUNCTIONS = unsafe { core::mem::zeroed() };
+    let mut retrieve_sub_fn: PVOID = core::ptr::null_mut();
+
+    let mut create_dev_args = D3D10DDIARG_CREATEDEVICE {
+        hRTDevice: D3D10DDI_HRTDEVICE {
+            handle: 0x7777_8888usize as HANDLE,
+        },
+        Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
+        Version: D3DWDDM2_0_DDI_BUILD_VERSION << 16,
+        pKTCallbacks: &kt_cbs,
+        p11DeviceFuncs: (&mut dev_funcs as *mut D3DWDDM2_0DDI_DEVICEFUNCS)
+            as *mut D3D11DDI_DEVICEFUNCS,
+        hDrvDevice: D3D10DDI_HDEVICE {
+            pDrvPrivate: dev_storage.as_mut_ptr() as PVOID,
+        },
+        DXGIBaseDDI: DXGI_DDI_BASE_ARGS {
+            pDXGIBaseCallbacks: &dxgi_cbs,
+            pDXGIDDIBaseFunctions: (&mut dxgi14 as *mut DXGI1_4_DDI_BASE_FUNCTIONS)
+                as *mut DXGI1_1_DDI_BASE_FUNCTIONS,
+        },
+        hRTCoreLayer: D3D10DDI_HRTCORELAYER::default(),
+        p11UMCallbacks: core::ptr::null(),
+        Flags: 0,
+        ppfnRetrieveSubObject: (&mut retrieve_sub_fn as *mut PVOID) as PVOID,
+    };
+    assert_eq!(
+        unsafe { (adapter_funcs.pfnCreateDevice.unwrap())(open_args.hAdapter, &mut create_dev_args) },
+        S_OK
+    );
+    assert!(!retrieve_sub_fn.is_null());
+    let retrieve_fn: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        UINT,
+        SIZE_T,
+        PVOID,
+        *mut PVOID,
+        *mut PVOID,
+    ) -> HRESULT = unsafe { core::mem::transmute(retrieve_sub_fn) };
+    assert_eq!(
+        unsafe {
+            retrieve_fn(
+                create_dev_args.hDrvDevice,
+                0,
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        },
+        E_NOINTERFACE
+    );
+
+    let h_dev = create_dev_args.hDrvDevice;
+    let f_base = &dev_funcs.base.base.base;
+    let calc_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, PVOID) -> SIZE_T =
+        unsafe { core::mem::transmute(f_base.pfnCalcPrivateResourceSize) };
+    let create_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D11DDIARG_CREATERESOURCE,
+        D3D10DDI_HRESOURCE,
+        D3D10DDI_HRTRESOURCE,
+    ) = unsafe { core::mem::transmute(f_base.pfnCreateResource) };
+    let update_subres_11_1: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        D3D10DDI_HRESOURCE,
+        UINT,
+        *const D3D10_DDI_BOX,
+        PVOID,
+        UINT,
+        UINT,
+        UINT,
+    ) = unsafe { core::mem::transmute(f_base.pfnResourceUpdateSubresourceUP) };
+    let destroy_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE) =
+        unsafe { core::mem::transmute(f_base.pfnDestroyResource) };
+    let res_sz = unsafe { calc_res(h_dev, core::ptr::null_mut()) };
+
+    // 3. Test exact minimal initial-data + UpdateSubresourceUP for R1_UNORM (66), BC4 (80), NV12 (103), TEXTURE1D
+    let r1_bytes = [0xAAu8; 32]; // 32x8 @ 1bpp = 4 bytes/row * 8 rows = 32 bytes exact!
+    let r1_init = D3D10_DDIARG_SUBRESOURCE_UP {
+        pSysMem: r1_bytes.as_ptr() as PVOID,
+        SysMemPitch: 4,
+        SysMemSlicePitch: 32,
+    };
+    let r1_mip = D3D10DDI_MIPINFO {
+        TexelWidth: 32,
+        TexelHeight: 8,
+        TexelDepth: 1,
+        PhysicalWidth: 32,
+        PhysicalHeight: 8,
+        PhysicalDepth: 1,
+    };
+    let mut r1_slot = vec![0u8; res_sz];
+    let h_r1 = D3D10DDI_HRESOURCE {
+        pDrvPrivate: r1_slot.as_mut_ptr() as PVOID,
+    };
+    let r1_desc = D3D11DDIARG_CREATERESOURCE {
+        pMipInfoList: &r1_mip,
+        pInitialDataUP: &r1_init,
+        ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+        Usage: 0,
+        BindFlags: D3D10_DDI_BIND_SHADER_RESOURCE,
+        MapFlags: 0,
+        MiscFlags: 0,
+        Format: 66, // DXGI_FORMAT_R1_UNORM
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        MipLevels: 1,
+        ArraySize: 1,
+        pPrimaryDesc: core::ptr::null_mut(),
+        ByteStride: 0,
+        DecoderBufferType: 0,
+        TextureLayout: 0,
+    };
+    unsafe {
+        create_res(h_dev, &r1_desc, h_r1, D3D10DDI_HRTRESOURCE::default());
+        update_subres_11_1(
+            h_dev,
+            h_r1,
+            0,
+            core::ptr::null(),
+            r1_bytes.as_ptr() as PVOID,
+            4,
+            32,
+            0,
+        );
+        destroy_res(h_dev, h_r1);
+    }
+
+    let bc4_bytes = [0x55u8; 128]; // 16x16 BC4 = 4x4 blocks * 8 bytes = 128 bytes exact!
+    let bc4_init = D3D10_DDIARG_SUBRESOURCE_UP {
+        pSysMem: bc4_bytes.as_ptr() as PVOID,
+        SysMemPitch: 32,
+        SysMemSlicePitch: 128,
+    };
+    let bc4_mip = D3D10DDI_MIPINFO {
+        TexelWidth: 16,
+        TexelHeight: 16,
+        TexelDepth: 1,
+        PhysicalWidth: 16,
+        PhysicalHeight: 16,
+        PhysicalDepth: 1,
+    };
+    let mut bc4_slot = vec![0u8; res_sz];
+    let h_bc4 = D3D10DDI_HRESOURCE {
+        pDrvPrivate: bc4_slot.as_mut_ptr() as PVOID,
+    };
+    let bc4_desc = D3D11DDIARG_CREATERESOURCE {
+        pMipInfoList: &bc4_mip,
+        pInitialDataUP: &bc4_init,
+        ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+        Usage: 0,
+        BindFlags: D3D10_DDI_BIND_SHADER_RESOURCE,
+        MapFlags: 0,
+        MiscFlags: 0,
+        Format: 80, // DXGI_FORMAT_BC4_UNORM
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        MipLevels: 1,
+        ArraySize: 1,
+        pPrimaryDesc: core::ptr::null_mut(),
+        ByteStride: 0,
+        DecoderBufferType: 0,
+        TextureLayout: 0,
+    };
+    unsafe {
+        create_res(h_dev, &bc4_desc, h_bc4, D3D10DDI_HRTRESOURCE::default());
+        destroy_res(h_dev, h_bc4);
+    }
+
+    // 4. Mandatory primary (`Flags = 0`) vs optional primary (`Flags = DXGI_DDI_PRIMARY_OPTIONAL`)
+    let mut mand_primary = DXGI_DDI_PRIMARY_DESC::default();
+    mand_primary.Flags = 0;
+    mand_primary.VidPnSourceId = 0;
+    let mut opt_primary = DXGI_DDI_PRIMARY_DESC::default();
+    opt_primary.Flags = DXGI_DDI_PRIMARY_OPTIONAL;
+    opt_primary.VidPnSourceId = 0;
+
+    let surf_mip = D3D10DDI_MIPINFO {
+        TexelWidth: 128,
+        TexelHeight: 128,
+        TexelDepth: 1,
+        PhysicalWidth: 128,
+        PhysicalHeight: 128,
+        PhysicalDepth: 1,
+    };
+    let mut mand_slot = vec![0u8; res_sz];
+    let h_mand = D3D10DDI_HRESOURCE {
+        pDrvPrivate: mand_slot.as_mut_ptr() as PVOID,
+    };
+    let mand_desc = D3D11DDIARG_CREATERESOURCE {
+        pMipInfoList: &surf_mip,
+        pInitialDataUP: core::ptr::null(),
+        ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+        Usage: 0,
+        BindFlags: D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT,
+        MapFlags: 0,
+        MiscFlags: 0,
+        Format: 87,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        MipLevels: 1,
+        ArraySize: 1,
+        pPrimaryDesc: &mut mand_primary,
+        ByteStride: 0,
+        DecoderBufferType: 0,
+        TextureLayout: 0,
+    };
+    unsafe { create_res(h_dev, &mand_desc, h_mand, D3D10DDI_HRTRESOURCE::default()) };
+    assert_eq!(
+        mand_primary.DriverFlags & DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT,
+        0,
+        "Mandatory primary must keep scanout capability for DWM"
+    );
+    assert_eq!(LAST_ALLOC_FLAGS.load(Ordering::SeqCst), 1);
+    assert_eq!(LAST_ALLOC_VIDPN.load(Ordering::SeqCst), 0);
+
+    let mut opt_slot = vec![0u8; res_sz];
+    let h_opt = D3D10DDI_HRESOURCE {
+        pDrvPrivate: opt_slot.as_mut_ptr() as PVOID,
+    };
+    let opt_desc = D3D11DDIARG_CREATERESOURCE {
+        pPrimaryDesc: &mut opt_primary,
+        ..mand_desc
+    };
+    unsafe { create_res(h_dev, &opt_desc, h_opt, D3D10DDI_HRTRESOURCE::default()) };
+    assert_ne!(
+        opt_primary.DriverFlags & DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT,
+        0,
+        "Optional primary must opt into copy/blt presentation"
+    );
+    assert_eq!(LAST_ALLOC_FLAGS.load(Ordering::SeqCst), 0);
+
+    // 5. Blt Present1 (`hDstResource != 0` + dirty rect) forwards both src & dst allocations
+    let surf = DXGI_DDI_ARG_PRESENTSURFACE {
+        hSurface: h_opt.pDrvPrivate as usize,
+        SubResourceIndex: 0,
+    };
+    let dirty = RECT {
+        left: 0,
+        top: 0,
+        right: 64,
+        bottom: 64,
+    };
+    let mut p1 = DXGI_DDI_ARG_PRESENT1 {
+        hDevice: h_dev.pDrvPrivate as usize,
+        phSurfacesToPresent: &surf,
+        SurfacesToPresent: 1,
+        hDstResource: h_mand.pDrvPrivate as usize,
+        DstSubResourceIndex: 0,
+        pDXGIContext: 0x1234_5678usize as PVOID,
+        Flags: 0,
+        FlipInterval: 1,
+        Reserved: 0,
+        pDirtyRects: &dirty,
+        DirtyRects: 1,
+        BackBufferMultiplicity: 0,
+    };
+    assert_eq!(unsafe { (dxgi14.base1_3.pfnPresent1.unwrap())(&mut p1) }, S_OK);
+    assert_eq!(LAST_PRESENT_DST.load(Ordering::SeqCst), 0x5100_0001);
+
+    unsafe {
+        destroy_res(h_dev, h_opt);
+        destroy_res(h_dev, h_mand);
+        (f_base.pfnDestroyDevice.unwrap())(h_dev);
+        assert_eq!((adapter_funcs.pfnCloseAdapter.unwrap())(open_args.hAdapter), S_OK);
+    }
 }
 

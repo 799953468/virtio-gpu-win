@@ -1,12 +1,13 @@
 //! Complete WDDM 2.0 (`0x5023`) Display Miniport DDI implementation for VirtIO-GPU 3D.
 
 use alloc::boxed::Box;
+use alloc::vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use viogpu_abi::{
     ViogpuAllocationPrivateData, ViogpuContextPrivateData, ViogpuEscapeAdapterCaps,
-    ViogpuEscapeHeader, ViogpuEscapeOpcode, ViogpuStatus, VIOGPU_ABI_MAGIC,
+    ViogpuEscapeFence, ViogpuEscapeHeader, ViogpuEscapeOpcode, ViogpuStatus, VIOGPU_ABI_MAGIC,
 };
 use virtio_gpu_device::{DeviceError, VirtioBusError, VirtioGpuDevice};
 use virtio_gpu_proto::gpu::VirtioGpuRect;
@@ -1147,8 +1148,7 @@ unsafe extern "system" fn ddi_create_device(
         return STATUS_INVALID_PARAMETER;
     }
     let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
-
-    // Do not eagerly create a host VirGL context for every GDI/CSRSS/DWM WDDM device during boot;
+    record_ddi_bit(adapter, 1 << 4);
     // 3D contexts are created lazily via `DxgkDdiCreateContext` (with VIOGPU_ABI_MAGIC) or Escape.
     let dev = Box::new(ViogpuDeviceHandle {
         adapter: adapter as *mut ViogpuAdapter,
@@ -1183,6 +1183,7 @@ unsafe extern "system" fn ddi_create_context(
     }
     let dev = &mut *(h_device as *mut ViogpuDeviceHandle);
     let adapter = &mut *dev.adapter;
+    record_ddi_bit(adapter, 1 << 5);
     let create = &mut *args;
 
     let mut requested_3d_ctx = false;
@@ -1263,6 +1264,7 @@ unsafe extern "system" fn ddi_create_allocation(
         return STATUS_INVALID_PARAMETER;
     }
     let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
+    record_ddi_bit(adapter, 1 << 7);
     let ca = &mut *args;
 
     for i in 0..(ca.NumAllocations as usize) {
@@ -1380,8 +1382,9 @@ unsafe extern "system" fn ddi_create_allocation(
         info.SupportedWriteSegmentSet = 0x1;
         info.EvictionSegmentSet = 0x1;
         info.PreferredSegment = 1;
-        // CpuVisible (0x1) | Cached (0x4): matches Segment 1 (Aperture | CacheCoherent) for Lock2Cb.
-        info.Flags = 0x1 | 0x4;
+        // CpuVisible ONLY: never set Cached (0x4) on aperture allocations without a CPU-visible
+        // cached aperture BAR, otherwise dxgmms2 stalls creating boot primary surfaces.
+        info.Flags = 0x1;
 
         let alloc = Box::new(ViogpuAllocationHandle {
             host_res_id,
@@ -1441,10 +1444,23 @@ unsafe extern "system" fn ddi_describe_allocation(
     STATUS_SUCCESS
 }
 
+fn d3dddifmt_bpp(fmt: UINT) -> u32 {
+    match fmt {
+        28 | 41 | 50 => 1,         // A8, P8, L8
+        23 | 24 | 25 | 26 | 51 => 2, // R5G6B5, X1R5G5B5, A1R5G5B5, A4R4G4B4, A8L8
+        113 | 114 | 115 => 8,      // A16B16G16R16F, G32R32F, etc.
+        116 => 16,                 // A32B32G32R32F
+        _ => 4,                    // A8R8G8B8 / X8R8G8B8 / A8B8G8R8 / A2R10G10B10
+    }
+}
+
 unsafe extern "system" fn ddi_get_standard_allocation_driver_data(
-    _h_adapter: HANDLE,
+    h_adapter: HANDLE,
     args: PVOID,
 ) -> NTSTATUS {
+    if !h_adapter.is_null() {
+        record_ddi_bit(&*(h_adapter as *const ViogpuAdapter), 1 << 6);
+    }
     if args.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1453,6 +1469,7 @@ unsafe extern "system" fn ddi_get_standard_allocation_driver_data(
 
     let mut width = 1u32;
     let mut height = 1u32;
+    let mut bpp = 4u32;
     let mut is_primary = false;
 
     if !std_alloc.pCreateStandardAllocationData.is_null() {
@@ -1462,6 +1479,7 @@ unsafe extern "system" fn ddi_get_standard_allocation_driver_data(
                     as *const D3DKMDT_SHAREDPRIMARYSURFACEDATA);
                 width = info.Width.max(1);
                 height = info.Height.max(1);
+                bpp = d3dddifmt_bpp(info.Format);
                 is_primary = true;
             }
             D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE => {
@@ -1469,21 +1487,29 @@ unsafe extern "system" fn ddi_get_standard_allocation_driver_data(
                     as *mut D3DKMDT_SHADOWSURFACEDATA);
                 width = info.Width.max(1);
                 height = info.Height.max(1);
-                info.Pitch = width.saturating_mul(4);
+                bpp = d3dddifmt_bpp(info.Format);
+                if info.Pitch == 0 {
+                    info.Pitch = width.saturating_mul(bpp);
+                }
             }
             D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE => {
                 let info = &mut *(std_alloc.pCreateStandardAllocationData
                     as *mut D3DKMDT_STAGINGSURFACEDATA);
                 width = info.Width.max(1);
                 height = info.Height.max(1);
-                info.Pitch = width.saturating_mul(4);
+                if info.Pitch == 0 {
+                    info.Pitch = width.saturating_mul(4);
+                }
             }
             D3DKMDT_STANDARDALLOCATION_GDISURFACE => {
                 let info = &mut *(std_alloc.pCreateStandardAllocationData
                     as *mut D3DKMDT_GDISURFACEDATA);
                 width = info.Width.max(1);
                 height = info.Height.max(1);
-                info.Pitch = width.saturating_mul(4);
+                bpp = d3dddifmt_bpp(info.Format);
+                if info.Pitch == 0 {
+                    info.Pitch = width.saturating_mul(bpp);
+                }
             }
             _ => {
                 let info = &*(std_alloc.pCreateStandardAllocationData
@@ -1507,7 +1533,7 @@ unsafe extern "system" fn ddi_get_standard_allocation_driver_data(
     let mut priv_data = ViogpuAllocationPrivateData::default();
     priv_data.width = width;
     priv_data.height = height;
-    priv_data.pitch = width.saturating_mul(4);
+    priv_data.pitch = width.saturating_mul(bpp);
     priv_data.byte_size = (priv_data.pitch as u64).saturating_mul(height as u64);
     priv_data.is_primary = u32::from(is_primary);
 
@@ -1719,7 +1745,16 @@ unsafe extern "system" fn ddi_cancel_command(_h_adapter: HANDLE, _args: PCVOID) 
     STATUS_SUCCESS
 }
 
-unsafe extern "system" fn ddi_present(_h_context: HANDLE, _args: *mut DXGKARG_PRESENT) -> NTSTATUS {
+unsafe extern "system" fn ddi_present(h_context: HANDLE, _args: *mut DXGKARG_PRESENT) -> NTSTATUS {
+    if !h_context.is_null() {
+        let ctx = &*(h_context as *const ViogpuContextHandle);
+        if !ctx.device.is_null() {
+            let dev = &*ctx.device;
+            if !dev.adapter.is_null() {
+                record_ddi_bit(&*dev.adapter, 1 << 11);
+            }
+        }
+    }
     STATUS_SUCCESS
 }
 
@@ -1728,22 +1763,99 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
         return STATUS_INVALID_PARAMETER;
     }
     let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
+    record_ddi_bit(adapter, 1 << 12);
     let esc = &*args;
-    if esc.pPrivateDriverData.is_null() || esc.PrivateDriverDataSize == 0 {
+    let esc_len = esc.PrivateDriverDataSize as usize;
+    if esc.pPrivateDriverData.is_null() || esc_len == 0 || esc_len > 16 * 1024 * 1024 {
         return STATUS_INVALID_PARAMETER;
     }
-    let slice = core::slice::from_raw_parts_mut(
-        esc.pPrivateDriverData as *mut u8,
-        esc.PrivateDriverDataSize as usize,
+
+    // `dxgkrnl` may back `esc.pPrivateDriverData` in PagedPool! Copy to NonPagedPoolNx at
+    // PASSIVE_LEVEL before ever acquiring `adapter.lock` (DISPATCH_LEVEL) so we NEVER fault
+    // on paged memory at DISPATCH_LEVEL (`IRQL_NOT_LESS_OR_EQUAL`).
+    let mut kernel_buf = vec![0u8; esc_len];
+    core::ptr::copy_nonoverlapping(
+        esc.pPrivateDriverData as *const u8,
+        kernel_buf.as_mut_ptr(),
+        esc_len,
     );
 
-    let _guard = SpinLockGuard::acquire(&mut adapter.lock);
-    let gpu = match adapter.gpu.as_mut() {
-        Some(g) => g,
-        None => return STATUS_DEVICE_REMOVED,
+    // Handle `WaitFence` cooperatively at PASSIVE_LEVEL using `KeDelayExecutionThread` (1 ms
+    // sleep between brief spinlock polls) so we never stall a CPU core at DISPATCH_LEVEL.
+    let status = if esc_len >= size_of::<ViogpuEscapeFence>() {
+        let hdr = core::ptr::read_unaligned(kernel_buf.as_ptr() as *const ViogpuEscapeHeader);
+        if matches!(hdr.validate(), Ok(ViogpuEscapeOpcode::WaitFence)) {
+            let mut req =
+                core::ptr::read_unaligned(kernel_buf.as_ptr() as *const ViogpuEscapeFence);
+            let max_ms = req.timeout_ms.clamp(1, 2000);
+            let mut signaled = false;
+            let mut last_done = 0u64;
+            let mut removed = false;
+
+            for iter in 0..max_ms {
+                {
+                    let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+                    match adapter.gpu.as_mut() {
+                        Some(gpu) => {
+                            let _ = gpu.process_completed_queues();
+                            last_done = gpu.last_completed_fence;
+                            if last_done >= req.fence_id {
+                                signaled = true;
+                            }
+                        }
+                        None => {
+                            removed = true;
+                        }
+                    }
+                }
+                if removed || signaled {
+                    break;
+                }
+                if iter + 1 < max_ms {
+                    let delay: LARGE_INTEGER = -10_000; // 1 ms relative sleep at PASSIVE_LEVEL
+                    let _ = KeDelayExecutionThread(0, 0, &delay);
+                }
+            }
+
+            if removed {
+                return STATUS_DEVICE_REMOVED;
+            }
+            req.signaled = u32::from(signaled);
+            req.last_completed_fence = last_done;
+            req.header.status = if signaled {
+                ViogpuStatus::Ok as i32
+            } else {
+                ViogpuStatus::Timeout as i32
+            };
+            core::ptr::write_unaligned(kernel_buf.as_mut_ptr() as *mut ViogpuEscapeFence, req);
+            if signaled {
+                ViogpuStatus::Ok
+            } else {
+                ViogpuStatus::Timeout
+            }
+        } else {
+            let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+            match adapter.gpu.as_mut() {
+                Some(gpu) => gpu.handle_escape(&mut kernel_buf),
+                None => return STATUS_DEVICE_REMOVED,
+            }
+        }
+    } else {
+        let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+        match adapter.gpu.as_mut() {
+            Some(gpu) => gpu.handle_escape(&mut kernel_buf),
+            None => return STATUS_DEVICE_REMOVED,
+        }
     };
 
-    match gpu.handle_escape(slice) {
+    // Copy response back to caller buffer at PASSIVE_LEVEL (lock already released).
+    core::ptr::copy_nonoverlapping(
+        kernel_buf.as_ptr(),
+        esc.pPrivateDriverData as *mut u8,
+        esc_len,
+    );
+
+    match status {
         ViogpuStatus::Ok => STATUS_SUCCESS,
         ViogpuStatus::BufferTooSmall => STATUS_BUFFER_TOO_SMALL,
         ViogpuStatus::NotSupported => STATUS_NOT_SUPPORTED,
@@ -2099,7 +2211,10 @@ unsafe fn populate_target_mode_set(
     }
 }
 
-unsafe extern "system" fn ddi_commit_vidpn(_h_adapter: HANDLE, _args: PCVOID) -> NTSTATUS {
+unsafe extern "system" fn ddi_commit_vidpn(h_adapter: HANDLE, _args: PCVOID) -> NTSTATUS {
+    if !h_adapter.is_null() {
+        record_ddi_bit(&*(h_adapter as *const ViogpuAdapter), 1 << 10);
+    }
     STATUS_SUCCESS
 }
 

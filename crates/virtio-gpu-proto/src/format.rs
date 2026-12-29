@@ -243,6 +243,7 @@ impl PipeFormat {
             Self::R11G11B10Float => DxgiFormat::R11G11B10Float,
             Self::B5G6R5Unorm => DxgiFormat::B5G6R5Unorm,
             Self::B5G5R5A1Unorm => DxgiFormat::B5G5R5A1Unorm,
+            Self::B4G4R4A4Unorm => DxgiFormat::B4G4R4A4Unorm,
             Self::Z16Unorm => DxgiFormat::D16Unorm,
             Self::Z32Float => DxgiFormat::D32Float,
             Self::Z24UnormS8Uint => DxgiFormat::D24UnormS8Uint,
@@ -305,6 +306,7 @@ pub enum DxgiFormat {
     B8G8R8X8UnormSrgb = 93,
     Bc7Unorm = 98,
     Bc7UnormSrgb = 99,
+    B4G4R4A4Unorm = 115,
 }
 
 impl DxgiFormat {
@@ -353,6 +355,7 @@ impl DxgiFormat {
             93 => Self::B8G8R8X8UnormSrgb,
             97 | 98 => Self::Bc7Unorm, // 97 = BC7_TYPELESS
             99 => Self::Bc7UnormSrgb,
+            115 => Self::B4G4R4A4Unorm,
             _ => Self::Unknown,
         }
     }
@@ -403,7 +406,209 @@ impl DxgiFormat {
             Self::B8G8R8X8UnormSrgb => PipeFormat::B8G8R8X8Srgb,
             Self::Bc7Unorm => PipeFormat::BptcRgbaUnorm,
             Self::Bc7UnormSrgb => PipeFormat::BptcSrgba,
+            Self::B4G4R4A4Unorm => PipeFormat::B4G4R4A4Unorm,
         }
+    }
+}
+
+/// Exact CPU memory layout for any Windows `DXGI_FORMAT` (`0..=132`).
+///
+/// Using this table instead of falling back to 4 bpp BGRA8 prevents buffer over-reads
+/// (`0xC0000005` in `memcpy`) when DirectWrite, D2D, LogonUI, or Media Foundation pass
+/// formats such as `R1_UNORM (66)`, `R16_UNORM (56)`, `BC4/BC5/BC6H`, or `NV12/P010`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DxgiSurfaceLayout {
+    pub row_pitch: u32,
+    pub num_rows: u32,
+    pub block_width: u32,
+    pub block_height: u32,
+    pub block_bytes: u32,
+    pub is_planar_yuv: bool,
+}
+
+impl DxgiSurfaceLayout {
+    /// Total byte size of one 2D slice (`row_pitch * num_rows`).
+    pub const fn slice_bytes(self) -> u32 {
+        self.row_pitch.saturating_mul(self.num_rows)
+    }
+}
+
+/// Computes the exact CPU memory layout for all official Windows `DXGI_FORMAT` values (`0..=132`).
+pub const fn dxgi_format_surface_layout(
+    dxgi_fmt: u32,
+    width: u32,
+    height: u32,
+) -> DxgiSurfaceLayout {
+    let w = if width == 0 { 1 } else { width };
+    let h = if height == 0 { 1 } else { height };
+
+    match dxgi_fmt {
+        // 128-bit (16 B/pixel): R32G32B32A32_*
+        1..=4 => DxgiSurfaceLayout {
+            row_pitch: w.saturating_mul(16),
+            num_rows: h,
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 16,
+            is_planar_yuv: false,
+        },
+        // 96-bit (12 B/pixel): R32G32B32_*
+        5..=8 => DxgiSurfaceLayout {
+            row_pitch: w.saturating_mul(12),
+            num_rows: h,
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 12,
+            is_planar_yuv: false,
+        },
+        // 64-bit (8 B/pixel): R16G16B16A16_*, R32G32_*, R32G8X24_* / D32S8X24, Y416 (102)
+        9..=22 | 102 => DxgiSurfaceLayout {
+            row_pitch: w.saturating_mul(8),
+            num_rows: h,
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 8,
+            is_planar_yuv: false,
+        },
+        // 32-bit (4 B/pixel): R10G10B10A2_*, R11G11B10F, R8G8B8A8_*, R16G16_*, R32_*, R24G8_*,
+        // R9G9B9E5 (67), B8G8R8A8/X8_* (87..=93), AYUV (100), Y410 (101)
+        23..=47 | 67 | 87..=93 | 100 | 101 => DxgiSurfaceLayout {
+            row_pitch: w.saturating_mul(4),
+            num_rows: h,
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 4,
+            is_planar_yuv: false,
+        },
+        // 16-bit (2 B/pixel): R8G8_*, R16_* / D16, B5G6R5 (85), B5G5R5A1 (86), A8P8 (114), B4G4R4A4 (115)
+        48..=59 | 85 | 86 | 114 | 115 => DxgiSurfaceLayout {
+            row_pitch: w.saturating_mul(2),
+            num_rows: h,
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 2,
+            is_planar_yuv: false,
+        },
+        // 8-bit (1 B/pixel): R8_*, A8_UNORM (65), AI44 (110), IA44 (112), P8 (113)
+        60..=65 | 110 | 112 | 113 => DxgiSurfaceLayout {
+            row_pitch: w,
+            num_rows: h,
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 1,
+            is_planar_yuv: false,
+        },
+        // 1-bit monochrome (R1_UNORM = 66): 8 horizontal texels per byte (DirectWrite/LogonUI)
+        66 => DxgiSurfaceLayout {
+            row_pitch: w.div_ceil(8),
+            num_rows: h,
+            block_width: 8,
+            block_height: 1,
+            block_bytes: 1,
+            is_planar_yuv: false,
+        },
+        // 2x1 packed 32-bit/pair: R8G8_B8G8 (68), G8R8_G8B8 (69), YUY2 (107)
+        68 | 69 | 107 => DxgiSurfaceLayout {
+            row_pitch: w.div_ceil(2).saturating_mul(4),
+            num_rows: h,
+            block_width: 2,
+            block_height: 1,
+            block_bytes: 4,
+            is_planar_yuv: false,
+        },
+        // 2x1 packed 64-bit/pair: Y210 (108), Y216 (109)
+        108 | 109 => DxgiSurfaceLayout {
+            row_pitch: w.div_ceil(2).saturating_mul(8),
+            num_rows: h,
+            block_width: 2,
+            block_height: 1,
+            block_bytes: 8,
+            is_planar_yuv: false,
+        },
+        // 4x4 block-compressed 8 B/block: BC1 (70..=72), BC4 (79..=81)
+        70..=72 | 79..=81 => DxgiSurfaceLayout {
+            row_pitch: w.div_ceil(4).saturating_mul(8),
+            num_rows: h.div_ceil(4),
+            block_width: 4,
+            block_height: 4,
+            block_bytes: 8,
+            is_planar_yuv: false,
+        },
+        // 4x4 block-compressed 16 B/block: BC2 (73..=75), BC3 (76..=78), BC5 (82..=84), BC6H (94..=96), BC7 (97..=99)
+        73..=78 | 82..=84 | 94..=99 => DxgiSurfaceLayout {
+            row_pitch: w.div_ceil(4).saturating_mul(16),
+            num_rows: h.div_ceil(4),
+            block_width: 4,
+            block_height: 4,
+            block_bytes: 16,
+            is_planar_yuv: false,
+        },
+        // Planar 4:2:0 8-bit: NV12 (103), 420_OPAQUE (106), NV11 (111)
+        103 | 106 | 111 => DxgiSurfaceLayout {
+            row_pitch: w,
+            num_rows: h.saturating_add(h.div_ceil(2)),
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 1,
+            is_planar_yuv: true,
+        },
+        // Planar 4:2:0 16-bit: P010 (104), P016 (105)
+        104 | 105 => DxgiSurfaceLayout {
+            row_pitch: w.saturating_mul(2),
+            num_rows: h.saturating_add(h.div_ceil(2)),
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 2,
+            is_planar_yuv: true,
+        },
+        // Planar 4:2:2 8-bit: P208 (130), V208 (131)
+        130 | 131 => DxgiSurfaceLayout {
+            row_pitch: w,
+            num_rows: h.saturating_mul(2),
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 1,
+            is_planar_yuv: true,
+        },
+        // Planar 4:4:4 8-bit: V408 (132)
+        132 => DxgiSurfaceLayout {
+            row_pitch: w,
+            num_rows: h.saturating_mul(3),
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 1,
+            is_planar_yuv: true,
+        },
+        // UNKNOWN (0) or future formats: conservative 4 B/pixel fallback
+        _ => DxgiSurfaceLayout {
+            row_pitch: w.saturating_mul(4),
+            num_rows: h,
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 4,
+            is_planar_yuv: false,
+        },
+    }
+}
+
+/// Picks a VirGL `PipeFormat` with matching or wider byte-per-element width for raw DXGI formats
+/// that have no direct `DxgiFormat` mapping (e.g. `R1_UNORM`, `R16_UNORM`, `NV12`).
+pub const fn fallback_pipe_format_for_dxgi(dxgi_fmt: u32) -> PipeFormat {
+    let layout = dxgi_format_surface_layout(dxgi_fmt, 4, 4);
+    if layout.block_height == 4 {
+        if layout.block_bytes == 8 {
+            return PipeFormat::Dxt1Rgba;
+        }
+        return PipeFormat::Dxt5Rgba;
+    }
+    match layout.block_bytes {
+        1 => PipeFormat::R8Unorm,
+        2 => PipeFormat::R16Uint,
+        4 => PipeFormat::B8G8R8A8Unorm,
+        8 => PipeFormat::R16G16B16A16Float,
+        12 => PipeFormat::R32G32B32Float,
+        16 => PipeFormat::R32G32B32A32Float,
+        _ => PipeFormat::B8G8R8A8Unorm,
     }
 }
 

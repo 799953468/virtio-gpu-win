@@ -70,7 +70,7 @@ pub struct GpuResource {
     pub is_3d: bool,
     pub is_blob: bool,
     pub byte_size: u64,
-    pub backing: Option<DmaAllocation>,
+    pub backing: Vec<DmaAllocation>,
     pub shm_offset: Option<u64>,
     pub shm_cache_type: u32,
 }
@@ -1017,7 +1017,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
                 is_3d: false,
                 is_blob: false,
                 byte_size,
-                backing: None,
+                backing: Vec::new(),
                 shm_offset: None,
                 shm_cache_type: 0,
             },
@@ -1078,12 +1078,20 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         };
         self.send_control_sync(as_bytes(&cmd), None, size_of::<VirtioGpuCtrlHdr>())?;
 
-        let bpp = virtio_gpu_proto::format::PipeFormat::from_u32(format)
-            .map_or(4, |f| f.bytes_per_pixel().max(1)) as u64;
         let byte_size = if target == 0 {
             width as u64
+        } else if let Some(pf) = virtio_gpu_proto::format::PipeFormat::from_u32(format) {
+            let bpp = pf.bytes_per_pixel().max(1) as u64;
+            if pf.is_block_compressed() {
+                (width.div_ceil(4).max(1) as u64)
+                    * (height.max(1).div_ceil(4).max(1) as u64)
+                    * (depth.max(1) as u64)
+                    * bpp
+            } else {
+                (width as u64) * (height.max(1) as u64) * (depth.max(1) as u64) * bpp
+            }
         } else {
-            (width as u64) * (height.max(1) as u64) * (depth.max(1) as u64) * bpp
+            (width as u64) * (height.max(1) as u64) * (depth.max(1) as u64) * 4
         };
 
         self.resources.insert(
@@ -1099,7 +1107,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
                 is_3d: true,
                 is_blob: false,
                 byte_size,
-                backing: None,
+                backing: Vec::new(),
                 shm_offset: None,
                 shm_cache_type: 0,
             },
@@ -1127,7 +1135,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         let res_id = self.next_res_id;
         self.next_res_id += 1;
 
-        let mut backing_opt = None;
+        let mut backing_vec = Vec::new();
         let mut entry_bytes = Vec::new();
         let mut nr_entries = 0u32;
 
@@ -1140,7 +1148,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             };
             entry_bytes.extend_from_slice(as_bytes(&entry));
             nr_entries = 1;
-            backing_opt = Some(dma);
+            backing_vec.push(dma);
         }
 
         let cmd = VirtioGpuResourceCreateBlob {
@@ -1159,7 +1167,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             Some(entry_bytes.as_slice())
         };
         if let Err(e) = self.send_control_sync(as_bytes(&cmd), extra, size_of::<VirtioGpuCtrlHdr>()) {
-            if let Some(dma) = backing_opt {
+            for dma in backing_vec {
                 self.bus.free_dma(dma);
             }
             return Err(e);
@@ -1178,7 +1186,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
                 is_3d: true,
                 is_blob: true,
                 byte_size: size,
-                backing: backing_opt,
+                backing: backing_vec,
                 shm_offset: None,
                 shm_cache_type: 0,
             },
@@ -1186,41 +1194,75 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         Ok(res_id)
     }
 
-    /// Allocates DMA backing pages and attaches them to a resource (`VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING`).
-    pub fn ensure_backing(&mut self, res_id: u32) -> Result<DmaAllocation, DeviceError> {
+    /// Allocates DMA backing pages (using scatter-gather 256 KiB chunks for large 4K/8K resources
+    /// so contiguous physical allocation never fails on fragmented VMs) and attaches them via
+    /// `VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING`.
+    pub fn ensure_backing(&mut self, res_id: u32) -> Result<Vec<DmaAllocation>, DeviceError> {
         let (existing, size) = {
             let res = self.resources.get(&res_id).ok_or(DeviceError::NotFound)?;
-            (res.backing, res.byte_size.max(4096) as usize)
+            (res.backing.clone(), res.byte_size.max(4096) as usize)
         };
-        if let Some(dma) = existing {
-            return Ok(dma);
+        if !existing.is_empty() {
+            return Ok(existing);
         }
 
-        let dma = self.bus.alloc_dma(size)?;
+        let total_aligned = (size + 4095) & !4095;
+        let mut chunks: Vec<DmaAllocation> = Vec::new();
+        if total_aligned <= 1024 * 1024 {
+            if let Ok(single) = self.bus.alloc_dma(total_aligned) {
+                chunks.push(single);
+            }
+        }
+        if chunks.is_empty() {
+            const CHUNK_BYTES: usize = 256 * 1024;
+            let mut remaining = total_aligned;
+            while remaining > 0 {
+                let want = remaining.min(CHUNK_BYTES);
+                match self.bus.alloc_dma(want) {
+                    Ok(dma) => {
+                        remaining = remaining.saturating_sub(dma.size);
+                        chunks.push(dma);
+                    }
+                    Err(e) => {
+                        for c in chunks {
+                            self.bus.free_dma(c);
+                        }
+                        return Err(DeviceError::Bus(e));
+                    }
+                }
+            }
+        }
+
         let cmd = VirtioGpuResourceAttachBacking {
             hdr: VirtioGpuCtrlHdr::new(VirtioGpuCtrlType::CmdResourceAttachBacking),
             resource_id: res_id,
-            nr_entries: 1,
+            nr_entries: chunks.len() as u32,
         };
-        let entry = VirtioGpuMemEntry {
-            addr: dma.pa,
-            length: dma.size as u32,
-            padding: 0,
-        };
+        let mut entries_bytes = Vec::with_capacity(chunks.len() * size_of::<VirtioGpuMemEntry>());
+        for dma in &chunks {
+            let entry = VirtioGpuMemEntry {
+                addr: dma.pa,
+                length: dma.size as u32,
+                padding: 0,
+            };
+            entries_bytes.extend_from_slice(as_bytes(&entry));
+        }
 
         if let Err(e) = self.send_control_sync(
             as_bytes(&cmd),
-            Some(as_bytes(&entry)),
+            Some(&entries_bytes),
             size_of::<VirtioGpuCtrlHdr>(),
         ) {
-            self.bus.free_dma(dma);
+            for c in chunks {
+                self.bus.free_dma(c);
+            }
             return Err(e);
         }
 
         if let Some(res) = self.resources.get_mut(&res_id) {
-            res.backing = Some(dma);
+            res.backing = chunks.clone();
         }
-        Ok(dma)
+        Ok(chunks)
     }
 
     /// Attaches a resource to a 3D context (`VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE`).
@@ -1267,7 +1309,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         };
         self.send_control_sync(as_bytes(&cmd), None, size_of::<VirtioGpuCtrlHdr>())?;
         if let Some(res) = self.resources.remove(&res_id) {
-            if let Some(dma) = res.backing {
+            for dma in res.backing {
                 self.bus.free_dma(dma);
             }
         }
@@ -1286,15 +1328,9 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         layer_stride: u32,
         inline_data: Option<&[u8]>,
     ) -> Result<u64, DeviceError> {
-        let dma = self.ensure_backing(res_id)?;
+        let chunks = self.ensure_backing(res_id)?;
         if let Some(src) = inline_data {
-            let start = offset as usize;
-            if start.saturating_add(src.len()) > dma.size {
-                return Err(DeviceError::InvalidParameter);
-            }
-            unsafe {
-                core::ptr::copy_nonoverlapping(src.as_ptr(), dma.va.add(start), src.len());
-            }
+            write_backing_bytes(&chunks, offset as usize, src)?;
         }
 
         let cmd = VirtioGpuTransferHost3d {
@@ -1321,7 +1357,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         layer_stride: u32,
         out_buf: Option<&mut [u8]>,
     ) -> Result<(), DeviceError> {
-        let dma = self.ensure_backing(res_id)?;
+        let chunks = self.ensure_backing(res_id)?;
         let cmd = VirtioGpuTransferHost3d {
             hdr: VirtioGpuCtrlHdr::with_ctx(VirtioGpuCtrlType::CmdTransferFromHost3d, ctx_id),
             box3d,
@@ -1334,13 +1370,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         self.send_control_sync(as_bytes(&cmd), None, size_of::<VirtioGpuCtrlHdr>())?;
 
         if let Some(dst) = out_buf {
-            let start = offset as usize;
-            if start.saturating_add(dst.len()) > dma.size {
-                return Err(DeviceError::InvalidParameter);
-            }
-            unsafe {
-                core::ptr::copy_nonoverlapping(dma.va.add(start), dst.as_mut_ptr(), dst.len());
-            }
+            read_backing_bytes(&chunks, offset as usize, dst)?;
         }
         Ok(())
     }
@@ -1652,7 +1682,7 @@ impl<B: VirtioHardwareBus> Drop for VirtioGpuDevice<B> {
         let res_keys: Vec<u32> = self.resources.keys().copied().collect();
         for id in res_keys {
             if let Some(res) = self.resources.remove(&id) {
-                if let Some(dma) = res.backing {
+                for dma in res.backing {
                     self.bus.free_dma(dma);
                 }
             }
@@ -1663,6 +1693,68 @@ impl<B: VirtioHardwareBus> Drop for VirtioGpuDevice<B> {
         self.bus.free_dma(self.controlq_dma);
         self.bus.free_dma(self.cursorq_dma);
     }
+}
+
+fn backing_total_bytes(chunks: &[DmaAllocation]) -> usize {
+    chunks.iter().fold(0usize, |acc, c| acc.saturating_add(c.size))
+}
+
+fn write_backing_bytes(
+    chunks: &[DmaAllocation],
+    offset: usize,
+    src: &[u8],
+) -> Result<(), DeviceError> {
+    if offset.saturating_add(src.len()) > backing_total_bytes(chunks) {
+        return Err(DeviceError::InvalidParameter);
+    }
+    let mut skip = offset;
+    let mut src_pos = 0usize;
+    for dma in chunks {
+        if src_pos >= src.len() {
+            break;
+        }
+        if skip >= dma.size {
+            skip -= dma.size;
+            continue;
+        }
+        let avail = dma.size - skip;
+        let to_copy = avail.min(src.len() - src_pos);
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr().add(src_pos), dma.va.add(skip), to_copy);
+        }
+        skip = 0;
+        src_pos += to_copy;
+    }
+    Ok(())
+}
+
+fn read_backing_bytes(
+    chunks: &[DmaAllocation],
+    offset: usize,
+    dst: &mut [u8],
+) -> Result<(), DeviceError> {
+    if offset.saturating_add(dst.len()) > backing_total_bytes(chunks) {
+        return Err(DeviceError::InvalidParameter);
+    }
+    let mut skip = offset;
+    let mut dst_pos = 0usize;
+    for dma in chunks {
+        if dst_pos >= dst.len() {
+            break;
+        }
+        if skip >= dma.size {
+            skip -= dma.size;
+            continue;
+        }
+        let avail = dma.size - skip;
+        let to_copy = avail.min(dst.len() - dst_pos);
+        unsafe {
+            core::ptr::copy_nonoverlapping(dma.va.add(skip), dst.as_mut_ptr().add(dst_pos), to_copy);
+        }
+        skip = 0;
+        dst_pos += to_copy;
+    }
+    Ok(())
 }
 
 #[inline]

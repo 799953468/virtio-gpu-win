@@ -50,6 +50,7 @@ pub const E_FAIL: HRESULT = 0x8000_4005u32 as i32;
 pub const E_INVALIDARG: HRESULT = 0x8007_0057u32 as i32;
 pub const E_OUTOFMEMORY: HRESULT = 0x8007_000Eu32 as i32;
 pub const E_NOTIMPL: HRESULT = 0x8000_4001u32 as i32;
+pub const E_NOINTERFACE: HRESULT = 0x8000_4002u32 as i32;
 pub const DXGI_ERROR_UNSUPPORTED: HRESULT = 0x887A_0004u32 as i32;
 
 // Pool allocation flags for `ExAllocatePool2`
@@ -265,6 +266,11 @@ extern "system" {
     pub fn KeAcquireSpinLockRaiseToDpc(SpinLock: *mut KSPIN_LOCK) -> KIRQL;
     pub fn KeReleaseSpinLock(SpinLock: *mut KSPIN_LOCK, NewIrql: KIRQL);
     pub fn KeStallExecutionProcessor(MicroSeconds: u32);
+    pub fn KeDelayExecutionThread(
+        WaitMode: i8,
+        Alertable: BOOLEAN,
+        Interval: *const LARGE_INTEGER,
+    ) -> NTSTATUS;
     pub fn KeQueryPerformanceCounter(PerformanceFrequency: *mut LARGE_INTEGER) -> LARGE_INTEGER;
     pub fn KeInitializeTimer(Timer: *mut KTIMER);
     pub fn KeInitializeDpc(

@@ -427,3 +427,112 @@ fn test_cross_context_shared_3d_resource_attach_and_detach() {
     escape_destroy_context(&mut transport, ctx_b).expect("destroy ctx_b");
     escape_destroy_context(&mut transport, ctx_a).expect("destroy ctx_a");
 }
+
+#[test]
+fn test_4k_scatter_gather_backing_and_chunked_strip_transfer() {
+    use viogpu3d_umd::transport::{
+        escape_create_context, escape_create_resource_3d, escape_destroy_context,
+        escape_destroy_resource, escape_transfer_from_host_3d, escape_transfer_to_host_3d,
+        escape_wait_fence,
+    };
+
+    // 1. Verify scatter-gather backing splits a 4K (3840x2160x4 = 33,177,600 B) texture into 256 KiB DMA chunks
+    let bus = QemuVirtioGpuBus::new();
+    let bus_obs = bus.clone();
+    let mut gpu = VirtioGpuDevice::init(bus).expect("init device");
+    let ctx = gpu.create_context(capset::VIRGL2, "rdp-4k").expect("ctx");
+    let res_4k = gpu
+        .create_resource_3d(
+            ctx,
+            2, // Texture2d
+            PipeFormat::B8G8R8A8Unorm as u32,
+            PipeBindFlags::RENDER_TARGET | PipeBindFlags::SAMPLER_VIEW | PipeBindFlags::SCANOUT,
+            3840,
+            2160,
+            1,
+            1,
+            0,
+            0,
+            0,
+        )
+        .expect("create 4K texture");
+    let allocs_before = bus_obs.stats().dma_alloc_count;
+    let chunks = gpu.ensure_backing(res_4k).expect("scatter-gather 4K backing");
+    let allocs_after = bus_obs.stats().dma_alloc_count;
+    assert!(
+        chunks.len() > 100,
+        "4K 33 MiB surface must use 256 KiB scatter-gather DMA chunks (got {})",
+        chunks.len()
+    );
+    assert_eq!(allocs_after - allocs_before, chunks.len() as u64);
+    let total_backing: usize = chunks.iter().map(|c| c.size).sum();
+    assert!(total_backing >= 3840 * 2160 * 4);
+    gpu.destroy_resource(res_4k).expect("destroy 4K");
+    gpu.destroy_context(ctx).expect("destroy ctx");
+
+    // 2. Verify chunked <= 1 MiB horizontal-strip upload & readback across a 4K texture via Escape ABI
+    let (mut transport, _emu_bus) = EmulatedKmdTransport::new();
+    let e_ctx = escape_create_context(&mut transport, capset::VIRGL2, "4k-strip").expect("e_ctx");
+    let e_res = escape_create_resource_3d(
+        &mut transport,
+        e_ctx,
+        2,
+        PipeFormat::B8G8R8A8Unorm as u32,
+        PipeBindFlags::RENDER_TARGET | PipeBindFlags::SAMPLER_VIEW,
+        3840,
+        2160,
+        1,
+    )
+    .expect("create 4K escape texture");
+
+    let row_pitch = 3840u32 * 4;
+    let depth_pitch = row_pitch * 2160;
+    // Test three distinct strips spanning start (y=0), middle (y=1080), and bottom (y=2156)
+    for &(y, seed) in &[(0u32, 0x11u8), (1080u32, 0x5Au8), (2156u32, 0xC3u8)] {
+        let strip_h = 4u32;
+        let strip_bytes = (row_pitch * strip_h) as usize;
+        let byte_off = (y as u64) * (row_pitch as u64);
+        let pattern: Vec<u8> = (0..strip_bytes)
+            .map(|i| seed.wrapping_add((i & 0xFF) as u8))
+            .collect();
+        let box3d = VirtioGpuBox {
+            x: 0,
+            y,
+            z: 0,
+            w: 3840,
+            h: strip_h,
+            d: 1,
+        };
+        let fence = escape_transfer_to_host_3d(
+            &mut transport,
+            e_ctx,
+            e_res,
+            box3d,
+            byte_off,
+            0,
+            row_pitch,
+            depth_pitch,
+            &pattern,
+        )
+        .expect("upload 4K strip");
+        assert!(escape_wait_fence(&mut transport, fence, 1000).expect("wait fence"));
+
+        let mut readback = vec![0u8; strip_bytes];
+        escape_transfer_from_host_3d(
+            &mut transport,
+            e_ctx,
+            e_res,
+            box3d,
+            byte_off,
+            0,
+            row_pitch,
+            depth_pitch,
+            &mut readback,
+        )
+        .expect("download 4K strip");
+        assert_eq!(readback, pattern, "4K strip at y={} must round-trip bit-exactly", y);
+    }
+
+    escape_destroy_resource(&mut transport, e_ctx, e_res).expect("destroy 4K escape tex");
+    escape_destroy_context(&mut transport, e_ctx).expect("destroy e_ctx");
+}
