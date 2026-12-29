@@ -6,9 +6,11 @@ use std::mem::size_of;
 
 use viogpu_abi::{
     ViogpuEscapeAdapterCaps, ViogpuEscapeCreateContext, ViogpuEscapeCreateResource3d,
-    ViogpuEscapeDestroyContext, ViogpuEscapeFence, ViogpuEscapeHeader, ViogpuEscapeOpcode,
-    ViogpuEscapeResourceOp, ViogpuEscapeSubmit3d, ViogpuStatus,
+    ViogpuEscapeDestroyContext, ViogpuEscapeFence, ViogpuEscapeFlushScanout, ViogpuEscapeHeader,
+    ViogpuEscapeOpcode, ViogpuEscapeResourceOp, ViogpuEscapeSubmit3d, ViogpuEscapeTransfer3d,
+    ViogpuStatus,
 };
+use virtio_gpu_proto::gpu::{VirtioGpuBox, VirtioGpuRect};
 use wddm_sys::nt::{HANDLE, HRESULT, LUID, NTSTATUS, PVOID, STATUS_SUCCESS, S_OK};
 use wddm_sys::umd::{
     D3DDDICB_ESCAPE, D3DDDI_DEVICECALLBACKS, D3DKMT_ADAPTERINFO, D3DKMT_CLOSEADAPTER,
@@ -20,10 +22,12 @@ pub trait EscapeTransport: Send {
     fn escape(&mut self, data: &mut [u8]) -> Result<(), ViogpuStatus>;
 }
 
-/// WDDM Runtime callback transport using `D3DDDI_DEVICECALLBACKS::pfnEscapeCb`.
+/// WDDM Runtime callback transport using `D3DDDI_DEVICECALLBACKS::pfnEscapeCb`,
+/// with automatic fallback to `D3dkmtTransport` when invoked outside a full thunk context.
 pub struct WddmCallbackTransport {
     h_rt_device: HANDLE,
     callbacks: *const D3DDDI_DEVICECALLBACKS,
+    fallback: Option<D3dkmtTransport>,
 }
 
 unsafe impl Send for WddmCallbackTransport {}
@@ -33,28 +37,37 @@ impl WddmCallbackTransport {
         Self {
             h_rt_device,
             callbacks,
+            fallback: None,
         }
     }
 }
 
 impl EscapeTransport for WddmCallbackTransport {
     fn escape(&mut self, data: &mut [u8]) -> Result<(), ViogpuStatus> {
-        if self.callbacks.is_null() {
-            return Err(ViogpuStatus::DeviceError);
+        if !self.callbacks.is_null() {
+            if let Some(esc_fn) = unsafe { (*self.callbacks).pfnEscapeCb } {
+                let args = D3DDDICB_ESCAPE {
+                    hDevice: self.h_rt_device,
+                    Flags: 0,
+                    pPrivateDriverData: data.as_mut_ptr() as PVOID,
+                    PrivateDriverDataSize: data.len() as u32,
+                    hContext: core::ptr::null_mut(),
+                };
+                let hr: HRESULT = unsafe { esc_fn(self.h_rt_device, &args) };
+                if hr == S_OK {
+                    return check_escape_header_status(data);
+                }
+            }
         }
-        let esc_fn = unsafe { (*self.callbacks).pfnEscapeCb }.ok_or(ViogpuStatus::NotSupported)?;
-        let args = D3DDDICB_ESCAPE {
-            hDevice: self.h_rt_device,
-            Flags: 0,
-            pPrivateDriverData: data.as_mut_ptr() as PVOID,
-            PrivateDriverDataSize: data.len() as u32,
-            hContext: core::ptr::null_mut(),
-        };
-        let hr: HRESULT = unsafe { esc_fn(self.h_rt_device, &args) };
-        if hr != S_OK {
-            return Err(ViogpuStatus::DeviceError);
+        if self.fallback.is_none() {
+            if let Some((tr, _)) = D3dkmtTransport::open_first_viogpu() {
+                self.fallback = Some(tr);
+            }
         }
-        check_escape_header_status(data)
+        match self.fallback.as_mut() {
+            Some(tr) => tr.escape(data),
+            None => Err(ViogpuStatus::DeviceError),
+        }
     }
 }
 
@@ -381,4 +394,102 @@ pub fn escape_wait_fence(
     };
     transport.escape(slice)?;
     Ok(req.signaled != 0)
+}
+
+/// Uploads guest pixel/buffer bytes into a host 3D VirGL resource via `TransferToHost3d`.
+pub fn escape_transfer_to_host_3d(
+    transport: &mut dyn EscapeTransport,
+    ctx_id: u32,
+    res_id: u32,
+    box3d: VirtioGpuBox,
+    offset: u64,
+    level: u32,
+    stride: u32,
+    layer_stride: u32,
+    data: &[u8],
+) -> Result<u64, ViogpuStatus> {
+    let hdr_sz = size_of::<ViogpuEscapeTransfer3d>();
+    let mut buf = vec![0u8; hdr_sz + data.len()];
+    let req = ViogpuEscapeTransfer3d {
+        header: ViogpuEscapeHeader::new(ViogpuEscapeOpcode::TransferToHost3d, buf.len() as u32),
+        ctx_id,
+        res_id,
+        box3d,
+        offset,
+        level,
+        stride,
+        layer_stride,
+        data_size: data.len() as u32,
+        out_fence_id: 0,
+    };
+    unsafe {
+        core::ptr::write_unaligned(buf.as_mut_ptr() as *mut ViogpuEscapeTransfer3d, req);
+    }
+    if !data.is_empty() {
+        buf[hdr_sz..].copy_from_slice(data);
+    }
+    transport.escape(&mut buf)?;
+    let resp = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const ViogpuEscapeTransfer3d) };
+    Ok(resp.out_fence_id)
+}
+
+/// Downloads rendered host 3D resource contents back to guest memory via `TransferFromHost3d`.
+pub fn escape_transfer_from_host_3d(
+    transport: &mut dyn EscapeTransport,
+    ctx_id: u32,
+    res_id: u32,
+    box3d: VirtioGpuBox,
+    offset: u64,
+    level: u32,
+    stride: u32,
+    layer_stride: u32,
+    out_data: &mut [u8],
+) -> Result<(), ViogpuStatus> {
+    let hdr_sz = size_of::<ViogpuEscapeTransfer3d>();
+    let mut buf = vec![0u8; hdr_sz + out_data.len()];
+    let req = ViogpuEscapeTransfer3d {
+        header: ViogpuEscapeHeader::new(ViogpuEscapeOpcode::TransferFromHost3d, buf.len() as u32),
+        ctx_id,
+        res_id,
+        box3d,
+        offset,
+        level,
+        stride,
+        layer_stride,
+        data_size: out_data.len() as u32,
+        out_fence_id: 0,
+    };
+    unsafe {
+        core::ptr::write_unaligned(buf.as_mut_ptr() as *mut ViogpuEscapeTransfer3d, req);
+    }
+    transport.escape(&mut buf)?;
+    if !out_data.is_empty() {
+        out_data.copy_from_slice(&buf[hdr_sz..hdr_sz + out_data.len()]);
+    }
+    Ok(())
+}
+
+/// Flushes a scanout rectangle to the host display via `FlushScanout`.
+pub fn escape_flush_scanout(
+    transport: &mut dyn EscapeTransport,
+    scanout_id: u32,
+    res_id: u32,
+    rect: VirtioGpuRect,
+) -> Result<(), ViogpuStatus> {
+    let mut req = ViogpuEscapeFlushScanout {
+        header: ViogpuEscapeHeader::new(
+            ViogpuEscapeOpcode::FlushScanout,
+            size_of::<ViogpuEscapeFlushScanout>() as u32,
+        ),
+        scanout_id,
+        res_id,
+        rect,
+    };
+    let slice = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut req as *mut ViogpuEscapeFlushScanout) as *mut u8,
+            size_of::<ViogpuEscapeFlushScanout>(),
+        )
+    };
+    transport.escape(slice)
 }

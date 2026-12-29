@@ -1,5 +1,7 @@
 //! `viogpu-ctl`: Diagnostic, shader translation, VirGL disassembly, and 3D acceleration test tool.
 
+mod d3d11_live;
+
 use std::env;
 use std::fs;
 use std::process::ExitCode;
@@ -23,6 +25,7 @@ fn print_usage() {
     println!("USAGE:");
     println!("  viogpu-ctl info [--emu]               Query live WDDM VirtIO-GPU 3D adapter (or emulator)");
     println!("  viogpu-ctl test-3d [--emu]            Run end-to-end 3D VirGL triangle + compute test");
+    println!("  viogpu-ctl test-d3d11                 Run real Windows D3D11CreateDevice live hardware test");
     println!("  viogpu-ctl dxbc-to-tgsi [file|sample] Translate DXBC SM4/SM5 bytecode to Gallium TGSI");
     println!("  viogpu-ctl disasm-virgl               Encode and disassemble a sample VirGL 3D stream");
 }
@@ -287,6 +290,7 @@ fn main() -> ExitCode {
     match args[1].as_str() {
         "info" => cmd_info(use_emu),
         "test-3d" => cmd_test_3d(use_emu),
+        "test-d3d11" => d3d11_live::run_live_d3d11_test(),
         "dxbc-to-tgsi" => cmd_dxbc_to_tgsi(args.get(2).map(|s| s.as_str())),
         "disasm-virgl" => cmd_disasm_virgl(),
         _ => {

@@ -15,5 +15,6 @@ path = "src/main.rs"
 [dependencies]
 virtio-gpu-proto = { workspace = true, features = ["std"] }
 viogpu-abi = { workspace = true, features = ["std"] }
+wddm-sys = { workspace = true }
 viogpu3d-umd = { path = "../viogpu3d-umd" }
 viogpu-emu = { workspace = true }

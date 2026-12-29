@@ -99,3 +99,182 @@ fn test_d3d9_returns_notimpl_and_live_d3d11_falls_back_safely_for_dwm_rdp() {
     };
     assert_eq!(unsafe { OpenAdapter10_2(&mut open_args) }, DXGI_ERROR_UNSUPPORTED);
 }
+
+#[test]
+fn test_full_d3d11_umd_ddi_device_resource_map_view_shader_and_dxgi_callbacks() {
+    use wddm_sys::nt::{PVOID, UINT};
+    use wddm_sys::umd::*;
+
+    let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
+    let mut open_args = D3D10DDIARG_OPENADAPTER {
+        hRTAdapter: D3D10DDI_HRTADAPTER::default(),
+        hAdapter: D3D10DDI_HADAPTER::default(),
+        Interface: D3D11_0_DDI_INTERFACE_VERSION,
+        Version: 4,
+        pAdapterCallbacks: core::ptr::null(),
+        pAdapterFuncs_2: &mut adapter_funcs,
+    };
+    assert_eq!(unsafe { OpenAdapter10_2(&mut open_args) }, S_OK);
+
+    // 1. Verify GetCaps advertises D3D 10.0 / 10.1 / 11.0 pipeline support & compute shaders
+    let get_caps = adapter_funcs.pfnGetCaps.expect("pfnGetCaps");
+    let mut pipeline_caps = 0u32;
+    let caps_q = D3D10_2DDIARG_GETCAPS {
+        Type: D3D11DDICAPS_3DPIPELINESUPPORT,
+        pInfo: core::ptr::null_mut(),
+        pData: (&mut pipeline_caps as *mut u32) as PVOID,
+        DataSize: 4,
+    };
+    assert_eq!(unsafe { get_caps(open_args.hAdapter, &caps_q) }, S_OK);
+    assert_eq!(
+        pipeline_caps,
+        D3D11DDI_3DPIPELINELEVEL_10_0_BIT
+            | D3D11DDI_3DPIPELINELEVEL_10_1_BIT
+            | D3D11DDI_3DPIPELINELEVEL_11_0_BIT
+    );
+
+    // 2. Create D3D11 device & verify both D3D11DDI_DEVICEFUNCS and DXGI1_1_DDI_BASE_FUNCTIONS are populated
+    let calc_dev = adapter_funcs
+        .pfnCalcPrivateDeviceSize
+        .expect("pfnCalcPrivateDeviceSize");
+    let dev_size = unsafe {
+        calc_dev(
+            open_args.hAdapter,
+            &D3D10DDIARG_CALCPRIVATEDEVICESIZE {
+                Interface: D3D11_0_DDI_INTERFACE_VERSION,
+                Version: 4,
+                Flags: 0,
+            },
+        )
+    };
+    assert!(dev_size >= core::mem::size_of::<usize>());
+
+    let mut dev_storage = vec![0u8; dev_size];
+    let mut dev_funcs = D3D11DDI_DEVICEFUNCS::default();
+    let mut dxgi_funcs: DXGI1_1_DDI_BASE_FUNCTIONS = unsafe { core::mem::zeroed() };
+    let mut create_dev_args = D3D10DDIARG_CREATEDEVICE {
+        hRTDevice: D3D10DDI_HRTDEVICE::default(),
+        Interface: D3D11_0_DDI_INTERFACE_VERSION,
+        Version: 4,
+        pKTCallbacks: core::ptr::null(),
+        p11DeviceFuncs: &mut dev_funcs,
+        hDrvDevice: D3D10DDI_HDEVICE {
+            pDrvPrivate: dev_storage.as_mut_ptr() as PVOID,
+        },
+        DXGIBaseDDI: DXGI_DDI_BASE_ARGS {
+            pDXGIBaseCallbacks: core::ptr::null(),
+            pDXGIDDIBaseFunctions: &mut dxgi_funcs,
+        },
+        hRTCoreLayer: D3D10DDI_HRTCORELAYER::default(),
+        p11UMCallbacks: core::ptr::null(),
+        Flags: 0,
+        ppfnRetrieveSubObject: core::ptr::null_mut(),
+    };
+
+    let create_dev = adapter_funcs.pfnCreateDevice.expect("pfnCreateDevice");
+    assert_eq!(unsafe { create_dev(open_args.hAdapter, &mut create_dev_args) }, S_OK);
+    assert!(dxgi_funcs.pfnPresent.is_some());
+    assert!(dxgi_funcs.pfnBlt.is_some());
+    assert!(dxgi_funcs.pfnQueryResourceResidency.is_some());
+    assert!(dxgi_funcs.pfnResolveSharedResource.is_some());
+
+    let h_dev = create_dev_args.hDrvDevice;
+
+    // 3. CheckFormatSupport & CheckMultisampleQualityLevels
+    let check_fmt: unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, *mut UINT) =
+        unsafe { core::mem::transmute(dev_funcs.pfnCheckFormatSupport) };
+    let mut fmt_caps = 0u32;
+    unsafe { check_fmt(h_dev, 87, &mut fmt_caps) }; // DXGI_FORMAT_B8G8R8A8_UNORM
+    assert_ne!(fmt_caps & D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET, 0);
+    assert_ne!(fmt_caps & D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE, 0);
+
+    // 4. CreateResource + Map + Unmap + Copy + DestroyResource
+    let calc_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, PVOID) -> usize =
+        unsafe { core::mem::transmute(dev_funcs.pfnCalcPrivateResourceSize) };
+    let create_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D11DDIARG_CREATERESOURCE,
+        D3D10DDI_HRESOURCE,
+        D3D10DDI_HRTRESOURCE,
+    ) = unsafe { core::mem::transmute(dev_funcs.pfnCreateResource) };
+    let map_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        D3D10DDI_HRESOURCE,
+        UINT,
+        UINT,
+        UINT,
+        *mut D3D10DDI_MAPPED_SUBRESOURCE,
+    ) = unsafe { core::mem::transmute(dev_funcs.pfnResourceMap) };
+    let unmap_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT) =
+        unsafe { core::mem::transmute(dev_funcs.pfnResourceUnmap) };
+    let destroy_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE) =
+        unsafe { core::mem::transmute(dev_funcs.pfnDestroyResource) };
+
+    let res_sz = unsafe { calc_res(h_dev, core::ptr::null_mut()) };
+    let mut res_storage = vec![0u8; res_sz];
+    let h_res = D3D10DDI_HRESOURCE {
+        pDrvPrivate: res_storage.as_mut_ptr() as PVOID,
+    };
+    let mip0 = D3D10DDI_MIPINFO {
+        TexelWidth: 64,
+        TexelHeight: 64,
+        TexelDepth: 1,
+        PhysicalWidth: 64,
+        PhysicalHeight: 64,
+        PhysicalDepth: 1,
+    };
+    let mut primary = DXGI_DDI_PRIMARY_DESC::default();
+    let cr = D3D11DDIARG_CREATERESOURCE {
+        pMipInfoList: &mip0,
+        pInitialDataUP: core::ptr::null(),
+        ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+        Usage: 0,
+        BindFlags: D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT,
+        MapFlags: 0,
+        MiscFlags: 0,
+        Format: 87, // B8G8R8A8_UNORM
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        MipLevels: 1,
+        ArraySize: 1,
+        pPrimaryDesc: &mut primary,
+        ByteStride: 0,
+        DecoderBufferType: 0,
+        TextureLayout: 0,
+    };
+    unsafe { create_res(h_dev, &cr, h_res, D3D10DDI_HRTRESOURCE::default()) };
+    assert_ne!(primary.DriverFlags & DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT, 0);
+
+    let mut mapped = D3D10DDI_MAPPED_SUBRESOURCE {
+        pData: core::ptr::null_mut(),
+        RowPitch: 0,
+        DepthPitch: 0,
+    };
+    unsafe { map_res(h_dev, h_res, 0, D3D10_DDI_MAP_WRITE, 0, &mut mapped) };
+    assert!(!mapped.pData.is_null());
+    assert_eq!(mapped.RowPitch, 64 * 4);
+    assert_eq!(mapped.DepthPitch, 64 * 64 * 4);
+    unsafe { *(mapped.pData as *mut u32) = 0x1122_3344 };
+    unsafe { unmap_res(h_dev, h_res, 0) };
+
+    // 5. DXGI QueryResourceResidency & Present
+    let mut res_status = 0u32;
+    let dxgi_res_handle = h_res.pDrvPrivate as usize;
+    let mut q_res = DXGI_DDI_ARG_QUERYRESOURCERESIDENCY {
+        hDevice: h_dev.pDrvPrivate as usize,
+        pResources: &dxgi_res_handle,
+        pStatus: &mut res_status,
+        Resources: 1,
+    };
+    assert_eq!(
+        unsafe { (dxgi_funcs.pfnQueryResourceResidency.unwrap())(&mut q_res) },
+        S_OK
+    );
+    assert_eq!(res_status, DXGI_DDI_RESIDENCY_FULLY_RESIDENT);
+
+    unsafe { destroy_res(h_dev, h_res) };
+    unsafe { (dev_funcs.pfnDestroyDevice.unwrap())(h_dev) };
+    assert_eq!(
+        unsafe { (adapter_funcs.pfnCloseAdapter.unwrap())(open_args.hAdapter) },
+        S_OK
+    );
+}

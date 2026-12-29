@@ -17,6 +17,7 @@ dependencies = [
  "viogpu-emu",
  "viogpu3d-umd",
  "virtio-gpu-proto",
+ "wddm-sys",
 ]
 
 [[package]]
