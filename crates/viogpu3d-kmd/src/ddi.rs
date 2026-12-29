@@ -2,7 +2,7 @@
 
 use alloc::boxed::Box;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use viogpu_abi::{
     ViogpuAllocationPrivateData, ViogpuContextPrivateData, ViogpuEscapeAdapterCaps,
@@ -27,7 +27,11 @@ pub struct ViogpuAdapter {
     /// Cached MMIO virtual address of VirtIO `ISR_CFG` for lock-free DIRQL interrupt handling.
     pub isr_mmio_va: AtomicPtr<u8>,
     pub lock: KSPIN_LOCK,
+    pub vsync_timer: KTIMER,
+    pub vsync_dpc: KDPC,
+    pub vsync_active: AtomicBool,
     pub vsync_enabled: AtomicBool,
+    pub last_primary_address: AtomicU64,
     pub last_submitted_fence: AtomicU32,
     /// Lock-free pending scanout update queued from DIRQL (`DxgkDdiSetVidPnSourceAddress` /
     /// `DxgkDdiSetVidPnSourceVisibility`) and drained safely at `DISPATCH_LEVEL` in `DxgkDdiDpcRoutine`.
@@ -310,7 +314,11 @@ unsafe extern "system" fn ddi_add_device(
         gpu: None,
         isr_mmio_va: AtomicPtr::new(core::ptr::null_mut()),
         lock: 0,
+        vsync_timer: KTIMER::default(),
+        vsync_dpc: KDPC::default(),
+        vsync_active: AtomicBool::new(false),
         vsync_enabled: AtomicBool::new(false),
+        last_primary_address: AtomicU64::new(0),
         last_submitted_fence: AtomicU32::new(0),
         pending_scanout_dirty: AtomicBool::new(false),
         pending_scanout_id: AtomicU32::new(0),
@@ -417,6 +425,17 @@ unsafe extern "system" fn ddi_start_device(
             kdiag_u32(&DIAG_STAGE, 5);
             adapter.gpu = Some(gpu);
             adapter.isr_mmio_va.store(isr_va, Ordering::Release);
+            // Start a 60 Hz (~16 ms) Ring 0 VSync timer at PASSIVE_LEVEL so `dxgkrnl` / `dwm.exe`
+            // receive timely `DXGK_INTERRUPT_CRTC_VSYNC` ticks whenever `DxgkDdiControlInterrupt`
+            // enables VSync (prevents Present / Flip / RDP session switch VSync stalls).
+            KeInitializeTimer(&mut adapter.vsync_timer);
+            KeInitializeDpc(
+                &mut adapter.vsync_dpc,
+                vsync_dpc_routine,
+                (adapter as *mut ViogpuAdapter) as PVOID,
+            );
+            adapter.vsync_active.store(true, Ordering::Release);
+            let _ = KeSetTimerEx(&mut adapter.vsync_timer, -160_000, 16, &mut adapter.vsync_dpc);
             klog_info(b"[viogpu3d] VirtIO-GPU 3D hardware initialized successfully\n\0");
             STATUS_SUCCESS
         }
@@ -435,6 +454,11 @@ unsafe extern "system" fn ddi_stop_device(miniport_device_context: PVOID) -> NTS
         adapter
             .isr_mmio_va
             .store(core::ptr::null_mut(), Ordering::SeqCst);
+        if adapter.vsync_active.swap(false, Ordering::SeqCst) {
+            adapter.vsync_enabled.store(false, Ordering::SeqCst);
+            let _ = KeCancelTimer(&mut adapter.vsync_timer);
+            KeFlushQueuedDpcs();
+        }
         // Take ownership under the spinlock, then drop at PASSIVE_LEVEL so VirtIO hardware reset
         // and MmFreeContiguousMemory / MmUnmapIoSpace never execute while holding a DISPATCH_LEVEL lock.
         let old_gpu = {
@@ -448,6 +472,12 @@ unsafe extern "system" fn ddi_stop_device(miniport_device_context: PVOID) -> NTS
 
 unsafe extern "system" fn ddi_remove_device(miniport_device_context: PVOID) -> NTSTATUS {
     if !miniport_device_context.is_null() {
+        let adapter = &mut *(miniport_device_context as *mut ViogpuAdapter);
+        if adapter.vsync_active.swap(false, Ordering::SeqCst) {
+            adapter.vsync_enabled.store(false, Ordering::SeqCst);
+            let _ = KeCancelTimer(&mut adapter.vsync_timer);
+            KeFlushQueuedDpcs();
+        }
         let _ = Box::from_raw(miniport_device_context as *mut ViogpuAdapter);
     }
     STATUS_SUCCESS
@@ -530,6 +560,57 @@ unsafe fn notify_dma_completed_at_dirql(
         );
     } else if let Some(notify_int) = adapter.dxgk_interface.DxgkCbNotifyInterrupt {
         notify_int(adapter.dxgk_interface.DeviceHandle, &data);
+    }
+}
+
+/// Safely signals a 60 Hz `DXGK_INTERRUPT_CRTC_VSYNC` interrupt at DIRQL so `dxgkrnl` retires
+/// queued VSync flips and wakes `dwm.exe` / DXGI `WaitForVBlank` promptly.
+unsafe fn notify_vsync_at_dirql(adapter: &ViogpuAdapter, target_id: u32) {
+    let mut data: DXGKARGCB_NOTIFY_INTERRUPT_DATA = core::mem::zeroed();
+    data.InterruptType = interrupt_type::CRTC_VSYNC;
+    data.u.CrtcVsync = DXGK_INTERRUPT_CRTC_VSYNC {
+        VidPnTargetId: target_id,
+        PhysicalAddress: adapter.last_primary_address.load(Ordering::Acquire) as PHYSICAL_ADDRESS,
+        PhysicalAdapterMask: 1,
+    };
+    data.Flags = 1; // ValidPhysicalAdapterMask
+
+    if let Some(sync_exec) = adapter.dxgk_interface.DxgkCbSynchronizeExecution {
+        let mut ctx = NotifyInterruptCtx {
+            dxgk_interface: &adapter.dxgk_interface,
+            data,
+        };
+        let mut ret: BOOLEAN = 0;
+        let _ = sync_exec(
+            adapter.dxgk_interface.DeviceHandle,
+            sync_notify_interrupt_cb,
+            (&mut ctx as *mut NotifyInterruptCtx) as PVOID,
+            0,
+            &mut ret,
+        );
+    } else if let Some(notify_int) = adapter.dxgk_interface.DxgkCbNotifyInterrupt {
+        notify_int(adapter.dxgk_interface.DeviceHandle, &data);
+    }
+}
+
+unsafe extern "system" fn vsync_dpc_routine(
+    _dpc: *mut KDPC,
+    deferred_context: PVOID,
+    _sys_arg1: PVOID,
+    _sys_arg2: PVOID,
+) {
+    if deferred_context.is_null() {
+        return;
+    }
+    let adapter = &*(deferred_context as *const ViogpuAdapter);
+    if !adapter.vsync_active.load(Ordering::Acquire) {
+        return;
+    }
+    if adapter.vsync_enabled.load(Ordering::Acquire) {
+        notify_vsync_at_dirql(adapter, 0);
+        if let Some(notify_dpc) = adapter.dxgk_interface.DxgkCbNotifyDpc {
+            notify_dpc(adapter.dxgk_interface.DeviceHandle);
+        }
     }
 }
 
@@ -1610,6 +1691,9 @@ unsafe extern "system" fn ddi_set_vidpn_source_address(
     }
     let adapter = &*(h_adapter as *const ViogpuAdapter);
     let sa = &*args;
+    adapter
+        .last_primary_address
+        .store(sa.PrimaryAddress as u64, Ordering::Release);
     if sa.hAllocation.is_null() {
         return STATUS_SUCCESS;
     }
@@ -1949,23 +2033,45 @@ unsafe extern "system" fn ddi_query_vidpn_hw_capability(
     STATUS_SUCCESS
 }
 
-unsafe extern "system" fn ddi_get_scanline(_h_adapter: HANDLE, args: PVOID) -> NTSTATUS {
+unsafe extern "system" fn ddi_get_scanline(h_adapter: HANDLE, args: PVOID) -> NTSTATUS {
     if !args.is_null() {
         let sl = &mut *(args as *mut DXGKARG_GETSCANLINE);
-        sl.InVerticalBlank = 1;
-        sl.ScanLine = 0;
+        let mut freq: LARGE_INTEGER = 0;
+        let now = KeQueryPerformanceCounter(&mut freq) as u64;
+        let f = (freq.max(1)) as u64;
+        // Simulate a 60 Hz raster scanline phase (95% active scan, 5% VBlank) so callers
+        // waiting on either InVerticalBlank transitions or advancing scanlines never spin.
+        let frame_ticks = (f / 60).max(1);
+        let pos = now % frame_ticks;
+        let active_ticks = (frame_ticks * 19) / 20;
+        let height = if !h_adapter.is_null() {
+            let adapter = &*(h_adapter as *const ViogpuAdapter);
+            adapter.pending_scanout_height.load(Ordering::Relaxed).max(768)
+        } else {
+            768
+        };
+        if pos >= active_ticks {
+            sl.InVerticalBlank = 1;
+            sl.ScanLine = 0;
+        } else {
+            sl.InVerticalBlank = 0;
+            sl.ScanLine = ((pos * (height as u64)) / active_ticks.max(1)) as UINT;
+        }
     }
     STATUS_SUCCESS
 }
 
 unsafe extern "system" fn ddi_control_interrupt(
     h_adapter: HANDLE,
-    _interrupt_type: u32,
+    interrupt_type: u32,
     enable: BOOLEAN,
 ) -> NTSTATUS {
     if !h_adapter.is_null() {
         let adapter = &*(h_adapter as *const ViogpuAdapter);
-        adapter.vsync_enabled.store(enable != 0, Ordering::Release);
+        if interrupt_type == interrupt_type::CRTC_VSYNC || interrupt_type == 5 || interrupt_type == 7
+        {
+            adapter.vsync_enabled.store(enable != 0, Ordering::Release);
+        }
     }
     STATUS_SUCCESS
 }

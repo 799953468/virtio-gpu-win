@@ -216,6 +216,39 @@ pub struct CM_RESOURCE_LIST {
     pub List: [CM_FULL_RESOURCE_DESCRIPTOR; 1],
 }
 
+/// Opaque Windows kernel `KTIMER` (64 bytes, 8-byte aligned on x64 WDK 10.0.26100).
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct KTIMER {
+    pub raw: [u64; 8],
+}
+
+impl Default for KTIMER {
+    fn default() -> Self {
+        Self { raw: [0; 8] }
+    }
+}
+
+/// Opaque Windows kernel `KDPC` (64 bytes, 8-byte aligned on x64 WDK 10.0.26100).
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct KDPC {
+    pub raw: [u64; 8],
+}
+
+impl Default for KDPC {
+    fn default() -> Self {
+        Self { raw: [0; 8] }
+    }
+}
+
+pub type PKDEFERRED_ROUTINE = unsafe extern "system" fn(
+    Dpc: *mut KDPC,
+    DeferredContext: PVOID,
+    SystemArgument1: PVOID,
+    SystemArgument2: PVOID,
+);
+
 // Real Windows Kernel & Display Port imports linked only when `kernel-imports` feature is active.
 #[cfg(feature = "kernel-imports")]
 extern "system" {
@@ -233,6 +266,20 @@ extern "system" {
     pub fn KeReleaseSpinLock(SpinLock: *mut KSPIN_LOCK, NewIrql: KIRQL);
     pub fn KeStallExecutionProcessor(MicroSeconds: u32);
     pub fn KeQueryPerformanceCounter(PerformanceFrequency: *mut LARGE_INTEGER) -> LARGE_INTEGER;
+    pub fn KeInitializeTimer(Timer: *mut KTIMER);
+    pub fn KeInitializeDpc(
+        Dpc: *mut KDPC,
+        DeferredRoutine: PKDEFERRED_ROUTINE,
+        DeferredContext: PVOID,
+    );
+    pub fn KeSetTimerEx(
+        Timer: *mut KTIMER,
+        DueTime: LARGE_INTEGER,
+        Period: LONG,
+        Dpc: *mut KDPC,
+    ) -> BOOLEAN;
+    pub fn KeCancelTimer(Timer: *mut KTIMER) -> BOOLEAN;
+    pub fn KeFlushQueuedDpcs();
 
     pub fn MmMapIoSpaceEx(
         PhysicalAddress: PHYSICAL_ADDRESS,
@@ -264,4 +311,6 @@ const _: () = {
     assert!(core::mem::size_of::<GUID>() == 16);
     assert!(core::mem::size_of::<LUID>() == 8);
     assert!(core::mem::size_of::<CM_PARTIAL_RESOURCE_DESCRIPTOR>() == 20);
+    assert!(core::mem::size_of::<KTIMER>() == 64);
+    assert!(core::mem::size_of::<KDPC>() == 64);
 };
