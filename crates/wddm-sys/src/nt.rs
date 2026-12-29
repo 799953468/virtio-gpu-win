@@ -207,7 +207,7 @@ pub struct CM_RESOURCE_LIST {
     pub List: [CM_FULL_RESOURCE_DESCRIPTOR; 1],
 }
 
-/// Real Windows Kernel & Display Port imports linked only when `kernel-imports` feature is active.
+// Real Windows Kernel & Display Port imports linked only when `kernel-imports` feature is active.
 #[cfg(feature = "kernel-imports")]
 extern "system" {
     pub fn DxgkInitialize(

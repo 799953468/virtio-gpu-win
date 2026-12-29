@@ -1,3 +1,4 @@
+#![allow(non_upper_case_globals)]
 //! WDDM 2.0 (`0x5023`) Kernel-Mode Display Miniport Driver (KMD) FFI definitions.
 //!
 //! All structure sizes and key field offsets match Microsoft WDK 10.0.26100

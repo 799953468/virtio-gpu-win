@@ -1,0 +1,18 @@
+[package]
+name = "viogpu3d-kmd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows WDDM 2.0 VirtIO-GPU 3D Kernel-Mode Display Miniport Driver (viogpu3d.sys)"
+
+[[bin]]
+name = "viogpu3d"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+virtio-gpu-proto = { workspace = true, features = ["alloc"] }
+viogpu-abi = { workspace = true }
+wddm-sys = { workspace = true, features = ["kernel-imports"] }
+virtio-gpu-device = { workspace = true }
