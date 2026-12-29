@@ -80,6 +80,10 @@ pub const MM_NON_CACHED: u32 = 0;
 pub const MM_CACHED: u32 = 1;
 pub const MM_WRITE_COMBINED: u32 = 2;
 
+// Registry constants for `RtlWriteRegistryValue`
+pub const RTL_REGISTRY_SERVICES: u32 = 1;
+pub const REG_DWORD: u32 = 4;
+
 // DbgPrintEx component/level constants
 pub const DPFLTR_IHVVIDEO_ID: u32 = 77;
 pub const DPFLTR_ERROR_LEVEL: u32 = 0;
@@ -244,6 +248,14 @@ extern "system" {
     ) -> PVOID;
     pub fn MmFreeContiguousMemory(BaseAddress: PVOID);
     pub fn MmGetPhysicalAddress(BaseAddress: PVOID) -> PHYSICAL_ADDRESS;
+    pub fn RtlWriteRegistryValue(
+        RelativeTo: u32,
+        Path: *const u16,
+        ValueName: *const u16,
+        ValueType: u32,
+        ValueData: PVOID,
+        ValueLength: u32,
+    ) -> NTSTATUS;
     pub fn DbgPrintEx(ComponentId: u32, Level: u32, Format: *const u8, ...) -> u32;
 }
 

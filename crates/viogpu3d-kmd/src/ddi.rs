@@ -8,7 +8,7 @@ use viogpu_abi::{
     ViogpuAllocationPrivateData, ViogpuContextPrivateData, ViogpuEscapeAdapterCaps,
     ViogpuEscapeHeader, ViogpuEscapeOpcode, ViogpuStatus, VIOGPU_ABI_MAGIC,
 };
-use virtio_gpu_device::VirtioGpuDevice;
+use virtio_gpu_device::{DeviceError, VirtioBusError, VirtioGpuDevice};
 use virtio_gpu_proto::gpu::VirtioGpuRect;
 use virtio_gpu_proto::pci::isr_status;
 use wddm_sys::kmd::*;
@@ -94,6 +94,81 @@ impl Drop for SpinLockGuard {
     }
 }
 
+/// Writes a diagnostic `REG_DWORD` value under `HKLM\SYSTEM\CurrentControlSet\Services\viogpu3d`
+/// at `PASSIVE_LEVEL` so boot/start failures can be diagnosed without a live kernel debugger.
+unsafe fn kdiag_u32(name_utf16_nul: &[u16], val: u32) {
+    const SVC_PATH: [u16; 9] = [
+        b'v' as u16,
+        b'i' as u16,
+        b'o' as u16,
+        b'g' as u16,
+        b'p' as u16,
+        b'u' as u16,
+        b'3' as u16,
+        b'd' as u16,
+        0,
+    ];
+    let mut v = val;
+    let _ = RtlWriteRegistryValue(
+        RTL_REGISTRY_SERVICES,
+        SVC_PATH.as_ptr(),
+        name_utf16_nul.as_ptr(),
+        REG_DWORD,
+        (&mut v as *mut u32) as PVOID,
+        4,
+    );
+}
+
+fn encode_device_error(e: DeviceError) -> u32 {
+    match e {
+        DeviceError::Bus(VirtioBusError::PciConfigReadFailed) => 0x101,
+        DeviceError::Bus(VirtioBusError::BarNotMapped(b)) => 0x110 | (b as u32),
+        DeviceError::Bus(VirtioBusError::OutOfBoundsAccess) => 0x120,
+        DeviceError::Bus(VirtioBusError::DmaAllocationFailed) => 0x130,
+        DeviceError::Virtqueue(_) => 0x200,
+        DeviceError::MissingCapability(c) => {
+            let tag = c.as_bytes().first().copied().unwrap_or(0) as u32;
+            0x300 | tag
+        }
+        DeviceError::FeatureNegotiationFailed => 0x400,
+        DeviceError::DeviceRejectedCommand(code) => 0x5000_0000 | (code & 0x0FFF_FFFF),
+        DeviceError::InvalidResponseType(t) => 0x6000_0000 | (t & 0x0FFF_FFFF),
+        DeviceError::CommandTimeout => 0x700,
+        DeviceError::NotSupported => 0x800,
+        DeviceError::InvalidParameter => 0x900,
+        DeviceError::NotFound => 0xA00,
+        DeviceError::OutOfShmSpace => 0xB00,
+    }
+}
+
+const DIAG_STAGE: [u16; 10] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'S' as u16, b't' as u16, b'a' as u16,
+    b'g' as u16, b'e' as u16, 0,
+];
+const DIAG_BAR_MASK: [u16; 12] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'B' as u16, b'a' as u16, b'r' as u16,
+    b'M' as u16, b'a' as u16, b's' as u16, b'k' as u16, 0,
+];
+const DIAG_INIT_ERR: [u16; 12] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'I' as u16, b'n' as u16, b'i' as u16,
+    b't' as u16, b'E' as u16, b'r' as u16, b'r' as u16, 0,
+];
+const DIAG_FEAT_LO: [u16; 11] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'F' as u16, b'e' as u16, b'a' as u16,
+    b't' as u16, b'L' as u16, b'o' as u16, 0,
+];
+const DIAG_FEAT_HI: [u16; 11] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'F' as u16, b'e' as u16, b'a' as u16,
+    b't' as u16, b'H' as u16, b'i' as u16, 0,
+];
+const DIAG_CAPS: [u16; 9] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'C' as u16, b'a' as u16, b'p' as u16,
+    b's' as u16, 0,
+];
+const DIAG_QAI: [u16; 8] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'Q' as u16, b'a' as u16, b'i' as u16, 0,
+];
+
 /// Registers all WDDM 2.0 DDI callbacks with `dxgkrnl.sys` via `DxgkInitialize`.
 pub unsafe fn driver_entry(
     driver_object: *mut DRIVER_OBJECT,
@@ -104,6 +179,9 @@ pub unsafe fn driver_entry(
     }
 
     klog_info(b"[viogpu3d] DriverEntry: initializing Rust WDDM 1.3 VirtIO-GPU 3D driver\n\0");
+    kdiag_u32(&DIAG_STAGE, 1);
+    kdiag_u32(&DIAG_INIT_ERR, 0);
+    kdiag_u32(&DIAG_QAI, 0);
 
     let mut init = Box::new(DRIVER_INITIALIZATION_DATA::default());
     init.Version = DXGKDDI_INTERFACE_VERSION_WDDM1_3;
@@ -212,6 +290,7 @@ unsafe extern "system" fn ddi_add_device(
     });
     KeInitializeSpinLock(&mut adapter.lock);
 
+    kdiag_u32(&DIAG_STAGE, 2);
     *miniport_device_context = Box::into_raw(adapter) as PVOID;
     STATUS_SUCCESS
 }
@@ -252,15 +331,29 @@ unsafe extern "system" fn ddi_start_device(
         iface_bytes,
     );
 
+    kdiag_u32(&DIAG_STAGE, 3);
     if let Some(get_info) = adapter.dxgk_interface.DxgkCbGetDeviceInformation {
         let status = get_info(adapter.dxgk_interface.DeviceHandle, &mut adapter.device_info);
         if status != STATUS_SUCCESS {
+            kdiag_u32(&DIAG_INIT_ERR, status as u32);
             klog_err(b"[viogpu3d] DxgkCbGetDeviceInformation failed\n\0");
             return status;
         }
     }
 
     let pci_bus = KernelPciBus::from_device_info(adapter.dxgk_interface, &adapter.device_info);
+    let mut bar_mask = 0u32;
+    for (idx, b) in pci_bus.bars.iter().enumerate() {
+        if b.length > 0 {
+            bar_mask |= 1u32 << idx;
+        }
+        if b.mapped {
+            bar_mask |= 1u32 << (idx + 8);
+        }
+    }
+    kdiag_u32(&DIAG_BAR_MASK, bar_mask);
+    kdiag_u32(&DIAG_STAGE, 4);
+
     match VirtioGpuDevice::init(pci_bus) {
         Ok(gpu) => {
             let scanouts = gpu.config.num_scanouts.clamp(1, 16);
@@ -271,12 +364,22 @@ unsafe extern "system" fn ddi_start_device(
                 .unwrap_or(core::ptr::null_mut());
             *number_of_video_present_sources = scanouts;
             *number_of_children = scanouts;
+            kdiag_u32(&DIAG_FEAT_LO, (gpu.negotiated_features & 0xFFFF_FFFF) as u32);
+            kdiag_u32(&DIAG_FEAT_HI, (gpu.negotiated_features >> 32) as u32);
+            kdiag_u32(
+                &DIAG_CAPS,
+                (scanouts & 0xFF)
+                    | ((gpu.config.num_capsets & 0xFF) << 8)
+                    | (((gpu.capsets.len() as u32) & 0xFF) << 16),
+            );
+            kdiag_u32(&DIAG_STAGE, 5);
             adapter.gpu = Some(gpu);
             adapter.isr_mmio_va.store(isr_va, Ordering::Release);
             klog_info(b"[viogpu3d] VirtIO-GPU 3D hardware initialized successfully\n\0");
             STATUS_SUCCESS
         }
-        Err(_) => {
+        Err(e) => {
+            kdiag_u32(&DIAG_INIT_ERR, encode_device_error(e));
             klog_err(b"[viogpu3d] VirtioGpuDevice::init failed\n\0");
             STATUS_UNSUCCESSFUL
         }
@@ -572,6 +675,7 @@ unsafe extern "system" fn ddi_query_adapter_info(
     }
     let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
     let q = &*args;
+    kdiag_u32(&DIAG_QAI, q.Type);
 
     match q.Type {
         query_adapter_info::UMDRIVERPRIVATE => {

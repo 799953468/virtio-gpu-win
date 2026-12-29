@@ -77,9 +77,12 @@ if ($Install) {
     Write-Host "`n[2/4] Installing latest viogpu3d.inf via pnputil..." -ForegroundColor Cyan
     pnputil /add-driver "$InfPath" /install
 
-    Write-Host "`n[3/4] Checking VirtIO-GPU PnP device status..." -ForegroundColor Cyan
+    Write-Host "`n[3/4] Checking VirtIO-GPU PnP device status & Ring 0 boot telemetry..." -ForegroundColor Cyan
     Get-PnpDevice | Where-Object { $_.InstanceId -match "VEN_1AF4&DEV_1050" } |
         Format-Table Status, Problem, FriendlyName, InstanceId -AutoSize
+    Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\viogpu3d" -ErrorAction SilentlyContinue |
+        Select-Object DiagStage, DiagBarMask, DiagInitErr, DiagFeatLo, DiagFeatHi, DiagCaps, DiagQai |
+        Format-List
 
     Write-Host "`n[4/4] Querying live viogpu3d.sys via viogpu-ctl..." -ForegroundColor Cyan
     & $CtlPath info
