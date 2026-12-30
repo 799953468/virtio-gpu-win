@@ -1117,6 +1117,27 @@ pub struct D3DDDI_DESTROYPAGINGQUEUE {
     pub hPagingQueue: D3DKMT_HANDLE,
 }
 
+/// `D3DDDICB_LOCK` (48 bytes on x64, WDDM 1.x fallback for `pfnLockCb`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_LOCK {
+    pub hAllocation: D3DKMT_HANDLE,
+    pub PrivateDriverData: UINT,
+    pub NumPages: UINT,
+    pub pPages: *const UINT,
+    pub pData: PVOID,
+    pub Flags: UINT,
+    pub GpuVirtualAddress: u64,
+}
+
+/// `D3DDDICB_UNLOCK` (16 bytes on x64, WDDM 1.x fallback for `pfnUnlockCb`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct D3DDDICB_UNLOCK {
+    pub NumAllocations: UINT,
+    pub phAllocations: *const D3DKMT_HANDLE,
+}
+
 /// `D3DDDICB_LOCK2` (16 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

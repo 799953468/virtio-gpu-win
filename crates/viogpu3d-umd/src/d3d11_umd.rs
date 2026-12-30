@@ -1229,21 +1229,49 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
     }
     let _ = dev.finish_for_readback(2000);
     let kt = &*dev.kt_callbacks;
-    let (Some(lock2_fn), Some(unlock2_fn)) = (kt.pfnLock2Cb, kt.pfnUnlock2Cb) else {
-        return;
-    };
+    let mut used_lock1 = false;
+    let mut lock_data_ptr: PVOID = core::ptr::null_mut();
+    let mut last_lock_hr: HRESULT = E_INVALIDARG;
 
-    let mut lock_req = D3DDDICB_LOCK2 {
-        hAllocation: res.km_alloc_handle,
-        Flags: 0,
-        pData: core::ptr::null_mut(),
-    };
-    let lock_hr = lock2_fn(dev.h_rt_device, &mut lock_req);
-    if lock_hr != S_OK || lock_req.pData.is_null() {
+    if let Some(lock2_fn) = kt.pfnLock2Cb {
+        let mut lock_req = D3DDDICB_LOCK2 {
+            hAllocation: res.km_alloc_handle,
+            Flags: 0,
+            pData: core::ptr::null_mut(),
+        };
+        let lock_hr = lock2_fn(dev.h_rt_device, &mut lock_req);
+        last_lock_hr = lock_hr;
+        if lock_hr == S_OK && !lock_req.pData.is_null() {
+            lock_data_ptr = lock_req.pData;
+        }
+    }
+    // WDDM 1.x devices (or legacy DXGI paths) reject `pfnLock2Cb` with `E_INVALIDARG`;
+    // fall back seamlessly to `pfnLockCb` / `pfnUnlockCb`.
+    if lock_data_ptr.is_null() {
+        if let Some(lock1_fn) = kt.pfnLockCb {
+            let mut lock1 = D3DDDICB_LOCK {
+                hAllocation: res.km_alloc_handle,
+                PrivateDriverData: 0,
+                NumPages: 0,
+                pPages: core::ptr::null(),
+                pData: core::ptr::null_mut(),
+                Flags: 0,
+                GpuVirtualAddress: 0,
+            };
+            let lock_hr = lock1_fn(dev.h_rt_device, (&mut lock1 as *mut D3DDDICB_LOCK) as PVOID);
+            if lock_hr == S_OK && !lock1.pData.is_null() {
+                lock_data_ptr = lock1.pData;
+                used_lock1 = true;
+            } else if last_lock_hr == S_OK {
+                last_lock_hr = lock_hr;
+            }
+        }
+    }
+    if lock_data_ptr.is_null() {
         dev.report_diag(
             viogpu_abi::umd_diag_flags::LOCK2_FAIL,
-            if lock_hr != S_OK {
-                lock_hr as u32
+            if last_lock_hr != S_OK {
+                last_lock_hr as u32
             } else {
                 0xDEAD_0002
             },
@@ -1252,7 +1280,7 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
         return;
     }
 
-    let dst_ptr = lock_req.pData as *mut u8;
+    let dst_ptr = lock_data_ptr as *mut u8;
     let total_len = res.byte_size;
     let layout = dxgi_format_surface_layout(res.raw_dxgi_format, res.width, res.height);
     let rp = (res.row_pitch as usize).max(1);
@@ -1330,10 +1358,24 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
         row += chunk_rows;
     }
 
-    let unlock_req = D3DDDICB_UNLOCK2 {
-        hAllocation: res.km_alloc_handle,
-    };
-    let _ = unlock2_fn(dev.h_rt_device, &unlock_req);
+    if used_lock1 {
+        if let Some(unlock1_fn) = kt.pfnUnlockCb {
+            let handles = [res.km_alloc_handle];
+            let mut unlock1 = D3DDDICB_UNLOCK {
+                NumAllocations: 1,
+                phAllocations: handles.as_ptr(),
+            };
+            let _ = unlock1_fn(
+                dev.h_rt_device,
+                (&mut unlock1 as *mut D3DDDICB_UNLOCK) as PVOID,
+            );
+        }
+    } else if let Some(unlock2_fn) = kt.pfnUnlock2Cb {
+        let unlock_req = D3DDDICB_UNLOCK2 {
+            hAllocation: res.km_alloc_handle,
+        };
+        let _ = unlock2_fn(dev.h_rt_device, &unlock_req);
+    }
     res.aperture_synced_once = true;
     let mut df = viogpu_abi::umd_diag_flags::LOCK2_OK;
     if transfer_failed {
@@ -5039,7 +5081,11 @@ unsafe extern "system" fn umd_create_blend_state(
         state.alpha_to_coverage = d.AlphaToCoverageEnable != 0;
         state.independent_blend_enable = d.IndependentBlendEnable != 0;
         for i in 0..VIRGL_MAX_COLOR_BUFS {
-            let rt = &d.RenderTarget[i];
+            let rt = if state.independent_blend_enable {
+                &d.RenderTarget[i]
+            } else {
+                &d.RenderTarget[0]
+            };
             state.rt[i] = VirglRtBlendState {
                 blend_enable: rt.BlendEnable != 0,
                 rgb_func: map_d3d_blend_op(rt.BlendOp),
@@ -5073,7 +5119,11 @@ unsafe extern "system" fn umd_create_blend_state_11_1(
         state.logicop_enable = d.RenderTarget[0].LogicOpEnable != 0;
         state.logicop_func = map_d3d_logic_op(d.RenderTarget[0].LogicOp);
         for i in 0..VIRGL_MAX_COLOR_BUFS {
-            let rt = &d.RenderTarget[i];
+            let rt = if state.independent_blend_enable {
+                &d.RenderTarget[i]
+            } else {
+                &d.RenderTarget[0]
+            };
             state.rt[i] = VirglRtBlendState {
                 blend_enable: rt.BlendEnable != 0,
                 rgb_func: map_d3d_blend_op(rt.BlendOp),
@@ -6586,6 +6636,16 @@ unsafe extern "system" fn umd_clear_view(
         }
         if !prev_scissors.is_empty() {
             dev.encoder.set_scissor_state(0, &prev_scissors);
+        } else {
+            dev.encoder.set_scissor_state(
+                0,
+                &[VirglScissor {
+                    minx: 0,
+                    miny: 0,
+                    maxx: 16384,
+                    maxy: 16384,
+                }],
+            );
         }
     } else {
         do_clear(dev);

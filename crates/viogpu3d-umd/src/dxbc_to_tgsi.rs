@@ -343,7 +343,7 @@ impl ResTarget {
             Self::Cube => "CUBE",
             Self::Tex1dArray => "1D_ARRAY",
             Self::Tex2dArray => "2D_ARRAY",
-            Self::CubeArray => "CUBE_ARRAY",
+            Self::CubeArray => "CUBEARRAY",
         }
     }
 
@@ -354,7 +354,7 @@ impl ResTarget {
             Self::Cube => "SHADOWCUBE",
             Self::Tex1dArray => "SHADOW1D_ARRAY",
             Self::Tex2dArray => "SHADOW2D_ARRAY",
-            Self::CubeArray => "SHADOWCUBE_ARRAY",
+            Self::CubeArray => "SHADOWCUBEARRAY",
             _ => "SHADOW2D",
         }
     }
@@ -640,7 +640,7 @@ impl DecodedOperand {
                 }
             }
             sm_reg::INPUT_PRIMITIVEID => {
-                let sv = ctx.alloc_sv("PRIMID");
+                let sv = ctx.alloc_sv("PRIM_ID");
                 format!("SV[{sv}]")
             }
             sm_reg::INPUT_THREAD_ID => {
@@ -912,7 +912,7 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                             ctx.sv_input_map.push((op.index, sv_idx));
                         }
                         sm_sv::PRIMITIVE_ID => {
-                            let sv_idx = ctx.alloc_sv("PRIMID");
+                            let sv_idx = ctx.alloc_sv("PRIM_ID");
                             ctx.sv_input_map.push((op.index, sv_idx));
                         }
                         _ => {
@@ -972,7 +972,7 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                         sm_sv::PRIMITIVE_ID => {
                             if op.index < 64 && (ctx.declared_in_mask & (1u64 << op.index)) == 0 {
                                 ctx.declared_in_mask |= 1u64 << op.index;
-                                writeln!(&mut io_decls, "DCL IN[{}], PRIMID, CONSTANT", op.index)
+                                writeln!(&mut io_decls, "DCL IN[{}], PRIM_ID, CONSTANT", op.index)
                                     .ok();
                             }
                         }
@@ -1179,11 +1179,13 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                 emitted_ops += 1;
             }
             sm_opcode::F32TOF16 => {
-                emit_unary("F2H", inst, op_idx, &mut ctx, &mut body, false);
+                // `virglrenderer` TGSI does not implement `F2H`; preserve bits via `MOV`.
+                emit_unary("MOV", inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::F16TOF32 => {
-                emit_unary("H2F", inst, op_idx, &mut ctx, &mut body, true);
+                // `virglrenderer` TGSI does not implement `H2F`; preserve bits via `MOV`.
+                emit_unary("MOV", inst, op_idx, &mut ctx, &mut body, true);
                 emitted_ops += 1;
             }
             sm_opcode::COUNTBITS => {
@@ -1696,6 +1698,8 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                     if let Some((coord, n2)) = decode_operand(inst, n1, &mut ctx, true) {
                         if let Some((res, _)) = decode_operand(inst, n2, &mut ctx, false) {
                             let res_slot = res.index.min(31);
+                            ctx.declared_samps |= 1u32 << res_slot;
+                            ctx.declared_sviews |= 1u32 << res_slot;
                             let tgt = ctx.res_targets[res_slot as usize].tgsi_name();
                             let d = dst.fmt_dst(&mut ctx, &mut body);
                             let c = coord.fmt_src(&mut ctx, &mut body);
@@ -1719,6 +1723,8 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                     if let Some((lod, n2)) = decode_operand(inst, n1, &mut ctx, true) {
                         if let Some((res, _)) = decode_operand(inst, n2, &mut ctx, false) {
                             let res_slot = res.index.min(31);
+                            ctx.declared_samps |= 1u32 << res_slot;
+                            ctx.declared_sviews |= 1u32 << res_slot;
                             let tgt = ctx.res_targets[res_slot as usize].tgsi_name();
                             let d = dst.fmt_dst(&mut ctx, &mut body);
                             let l = lod.fmt_src(&mut ctx, &mut body);
@@ -1742,6 +1748,8 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                                     writeln!(&mut body, "  0: LOAD {d}, BUFFER[{b}], {a}").ok();
                                 } else {
                                     let slot = src_buf.index.min(31);
+                                    ctx.declared_samps |= 1u32 << slot;
+                                    ctx.declared_sviews |= 1u32 << slot;
                                     writeln!(&mut body, "  0: TXF {d}, {a}, SAMP[{slot}], BUFFER")
                                         .ok();
                                 }
@@ -1773,6 +1781,8 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                                         .ok();
                                     } else {
                                         let slot = src_buf.index.min(31);
+                                        ctx.declared_samps |= 1u32 << slot;
+                                        ctx.declared_sviews |= 1u32 << slot;
                                         writeln!(
                                             &mut body,
                                             "  0: TXF {d}, TEMP[{s0}].xxxx, SAMP[{slot}], BUFFER"
@@ -1954,7 +1964,8 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
     //   Header + Properties -> IN/OUT/SV -> SAMP/SVIEW -> CONST -> TEMP/ARRAY -> ADDR -> IMM -> Body
     decls.push_str(&io_decls);
     if let Some(d_idx) = ctx.depth_out_idx {
-        writeln!(&mut decls, "DCL OUT[{d_idx}], DEPTH").ok();
+        // In Gallium TGSI fragment shaders, `gl_FragDepth` uses semantic `POSITION` (`.z`).
+        writeln!(&mut decls, "DCL OUT[{d_idx}], POSITION").ok();
     }
     for &(sv_idx, sem) in &ctx.sv_decls {
         writeln!(&mut decls, "DCL SV[{sv_idx}], {sem}").ok();
@@ -2012,13 +2023,23 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
     for (idx, imm) in ctx.immediates.iter().enumerate() {
         match *imm {
             ImmEntry::Flt32(bits) => {
+                let sanitize = |b: u32| -> f32 {
+                    let f = f32::from_bits(b);
+                    if f.is_finite() {
+                        f
+                    } else if f.is_sign_negative() {
+                        -3.4028235e38
+                    } else {
+                        3.4028235e38
+                    }
+                };
                 writeln!(
                     &mut decls,
                     "IMM[{idx}] FLT32 {{ {:.9e}, {:.9e}, {:.9e}, {:.9e} }}",
-                    f32::from_bits(bits[0]),
-                    f32::from_bits(bits[1]),
-                    f32::from_bits(bits[2]),
-                    f32::from_bits(bits[3]),
+                    sanitize(bits[0]),
+                    sanitize(bits[1]),
+                    sanitize(bits[2]),
+                    sanitize(bits[3]),
                 )
                 .ok();
             }
@@ -2035,12 +2056,19 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
 
     decls.push_str(&body);
 
+    // Compute a guaranteed-safe binary `struct tgsi_token` budget for `virglrenderer`'s
+    // `vrend_shader_assign_tgsi` (`calloc(num_tokens + 10, sizeof(struct tgsi_token))`).
+    // Each `DCL` takes up to 5 tokens, each `IMM` takes 5 tokens, and each instruction with
+    // 2D `CONST[b][i]` / indirect `ADDR[0]` operands can take up to 12 tokens.
+    let line_count = decls.lines().count() as u32;
+    let safe_num_tokens = line_count.saturating_mul(12).saturating_add(64);
+
     Ok(TranslatedShader {
         stage,
         major_version: major,
         minor_version: minor,
         tgsi_text: decls,
-        num_tokens: (emitted_ops + 16) * 4,
+        num_tokens: safe_num_tokens,
         sampler_pairs: ctx.sampler_pairs,
     })
 }

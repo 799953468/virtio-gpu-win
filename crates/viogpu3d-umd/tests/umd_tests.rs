@@ -1111,7 +1111,8 @@ fn test_dxbc_to_tgsi_sm5_integer_bitwise_and_compute_opcodes() {
     assert!(translated.tgsi_text.contains("RCP TEMP[1], TEMP[0]"));
     assert!(translated.tgsi_text.contains("UMAD TEMP[2], TEMP[0], TEMP[1], TEMP[2]"));
     assert!(translated.tgsi_text.contains("USLT TEMP[0], TEMP[1], TEMP[2]"));
-    assert!(translated.tgsi_text.contains("F2H TEMP[1], TEMP[0]"));
+    assert!(!translated.tgsi_text.contains("F2H "));
+    assert!(translated.tgsi_text.contains("MOV TEMP[1], TEMP[0]"));
     assert!(translated.tgsi_text.contains("POPC TEMP[2], TEMP[1]"));
 }
 
