@@ -22,7 +22,7 @@ use wddm_sys::nt::{
 };
 use wddm_sys::umd::*;
 
-use crate::dxbc_to_tgsi::{translate_dxbc_to_tgsi, ShaderTranslateError};
+use crate::dxbc_to_tgsi::{translate_dxbc_to_tgsi_with_sigs, ShaderTranslateError};
 use crate::transport::{
     escape_attach_resource, escape_create_context, escape_create_resource_3d,
     escape_create_resource_3d_ex, escape_destroy_context, escape_destroy_resource,
@@ -164,6 +164,7 @@ pub struct UmdDevice {
     pub encoder: VirglEncoder,
     pub next_obj_handle: u32,
     pub current_topology: PipePrimType,
+    pub current_vertices_per_patch: u32,
     pub current_index_size: u32,
     pub bound_ib_res: u32,
     pub bound_ib_base_offset: u32,
@@ -238,6 +239,7 @@ impl UmdDevice {
             encoder,
             next_obj_handle: 4,
             current_topology: PipePrimType::Triangles,
+            current_vertices_per_patch: 0,
             current_index_size: 4,
             bound_ib_res: 0,
             bound_ib_base_offset: 0,
@@ -388,7 +390,18 @@ impl UmdDevice {
 
     /// Translates a DXBC SM4/SM5 shader blob (or raw SM4/SM5 token bytes) to Gallium TGSI and encodes `VIRGL_OBJECT_SHADER`.
     pub fn create_shader_from_dxbc(&mut self, dxbc: &[u8]) -> Result<u32, ShaderTranslateError> {
-        let translated = translate_dxbc_to_tgsi(dxbc)?;
+        self.create_shader_from_dxbc_with_sigs(dxbc, &[])
+    }
+
+    /// Translates a DXBC or raw SM4/SM5 shader token stream with optional DDI input signature
+    /// `(register, D3D10_SB_NAME)` metadata (essential for Hull/Geometry shaders whose input
+    /// system-value semantics like `SV_Position`/`SV_ClipDistance` live in the DDI signature).
+    pub fn create_shader_from_dxbc_with_sigs(
+        &mut self,
+        dxbc: &[u8],
+        input_sys_values: &[(u32, u32)],
+    ) -> Result<u32, ShaderTranslateError> {
+        let translated = translate_dxbc_to_tgsi_with_sigs(dxbc, input_sys_values)?;
         let handle = self.alloc_handle();
         self.encoder.create_shader(
             handle,
@@ -488,14 +501,24 @@ impl UmdDevice {
     }
 
     pub fn set_topology(&mut self, d3d_topology: u32) {
-        self.current_topology = match d3d_topology {
-            1 => PipePrimType::Points,
-            2 => PipePrimType::Lines,
-            3 => PipePrimType::LineStrip,
-            4 => PipePrimType::Triangles,
-            5 => PipePrimType::TriangleStrip,
-            _ => PipePrimType::Triangles,
-        };
+        if (33..=64).contains(&d3d_topology) {
+            self.current_topology = PipePrimType::Patches;
+            self.current_vertices_per_patch = d3d_topology - 32;
+        } else {
+            self.current_vertices_per_patch = 0;
+            self.current_topology = match d3d_topology {
+                1 => PipePrimType::Points,
+                2 => PipePrimType::Lines,
+                3 => PipePrimType::LineStrip,
+                4 => PipePrimType::Triangles,
+                5 => PipePrimType::TriangleStrip,
+                10 => PipePrimType::LinesAdjacency,
+                11 => PipePrimType::LineStripAdjacency,
+                12 => PipePrimType::TrianglesAdjacency,
+                13 => PipePrimType::TriangleStripAdjacency,
+                _ => PipePrimType::Triangles,
+            };
+        }
     }
 
     pub fn clear_render_target(&mut self, color: [f32; 4]) {
@@ -563,6 +586,7 @@ impl UmdDevice {
             mode: self.current_topology,
             indexed: false,
             instance_count: 1,
+            vertices_per_patch: self.current_vertices_per_patch,
             ..VirglDrawVbo::default()
         });
     }
@@ -594,6 +618,7 @@ impl UmdDevice {
             indexed: true,
             instance_count: 1,
             index_bias: base_vertex,
+            vertices_per_patch: self.current_vertices_per_patch,
             ..VirglDrawVbo::default()
         });
     }
@@ -613,6 +638,7 @@ impl UmdDevice {
             indexed: false,
             instance_count,
             start_instance,
+            vertices_per_patch: self.current_vertices_per_patch,
             ..VirglDrawVbo::default()
         });
     }
@@ -1682,7 +1708,10 @@ unsafe extern "system" fn umd_get_caps(
                 if data_size >= size_of::<D3D11_1DDI_D3D11_OPTIONS_DATA>() =>
             {
                 let out = &mut *(q.pData as *mut D3D11_1DDI_D3D11_OPTIONS_DATA);
-                out.OutputMergerLogicOp = 1;
+                // VirGL does not implement mixed-sample `ForcedSampleCount=16` TIR (`GL_NV_framebuffer_mixed_samples`),
+                // so reporting `OutputMergerLogicOp = 0` keeps Direct2D on full-opacity analytic AA instead of the
+                // 16-bit `vCoverage` + `LogicOp XOR` TIR mask path (where single-sampled `gl_SampleMaskIn[0]` only sets 1/16 bits).
+                out.OutputMergerLogicOp = 0;
                 out.AssignDebugBinarySupport = 0;
             }
             D3D11_1DDICAPS_ARCHITECTURE_INFO
@@ -1815,6 +1844,7 @@ unsafe extern "system" fn umd_create_device(
                 encoder: VirglEncoder::new(),
                 next_obj_handle: 1,
                 current_topology: PipePrimType::Triangles,
+                current_vertices_per_patch: 0,
                 current_index_size: 4,
                 bound_ib_res: 0,
                 bound_ib_base_offset: 0,
@@ -5109,15 +5139,24 @@ unsafe extern "system" fn umd_create_element_layout(
                 src_format: PipeFormat::R32G32B32A32Float,
             },
         );
+        let mut running_offsets = [0u32; 32];
         for i in 0..(desc.NumElements as usize) {
             let el = &*desc.pVertexElements.add(i);
             let fmt = match DxgiFormat::from_u32(el.Format).to_pipe_format() {
                 PipeFormat::None => PipeFormat::R32G32B32A32Float,
                 f => f,
             };
+            let slot_idx = (el.InputSlot as usize).min(31);
+            let byte_offset = if el.AlignedByteOffset == 0xFFFF_FFFF {
+                running_offsets[slot_idx]
+            } else {
+                el.AlignedByteOffset
+            };
+            let elem_bytes = fmt.bytes_per_pixel().max(1);
+            running_offsets[slot_idx] = byte_offset.saturating_add(elem_bytes);
             let reg_idx = (el.InputRegister as usize).min(slot_count - 1);
             elements[reg_idx] = VirglVertexElement {
-                src_offset: el.AlignedByteOffset,
+                src_offset: byte_offset,
                 instance_divisor: if el.InputSlotClass == 1 {
                     el.InstanceDataStepRate
                 } else {
@@ -5558,10 +5597,66 @@ unsafe extern "system" fn umd_destroy_sampler(
     }
 }
 
+#[repr(C)]
+struct D3d10SignatureEntry {
+    system_value: u32,
+    register: u32,
+    mask: u8,
+    _pad: [u8; 3],
+}
+
+#[repr(C)]
+struct D3d11_1SignatureEntry {
+    system_value: u32,
+    register: u32,
+    mask: u8,
+    stream: u8,
+    _pad: u16,
+    component_type: u32,
+    min_precision: u32,
+}
+
+#[repr(C)]
+struct StageIoSignaturesHeader {
+    p_input_signature: *const u8,
+    num_input_entries: u32,
+}
+
+unsafe fn extract_input_sys_values(interface_version: u32, sigs: PVOID) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    if sigs.is_null() {
+        return out;
+    }
+    let hdr = &*(sigs as *const StageIoSignaturesHeader);
+    if hdr.p_input_signature.is_null() || hdr.num_input_entries == 0 {
+        return out;
+    }
+    let count = (hdr.num_input_entries as usize).min(64);
+    if interface_version >= D3D11_1_DDI_INTERFACE_VERSION {
+        let ptr = hdr.p_input_signature as *const D3d11_1SignatureEntry;
+        for i in 0..count {
+            let e = &*ptr.add(i);
+            if e.system_value != 0 {
+                out.push((e.register, e.system_value));
+            }
+        }
+    } else {
+        let ptr = hdr.p_input_signature as *const D3d10SignatureEntry;
+        for i in 0..count {
+            let e = &*ptr.add(i);
+            if e.system_value != 0 {
+                out.push((e.register, e.system_value));
+            }
+        }
+    }
+    out
+}
+
 unsafe fn create_shader_common(
     h_dev: D3D10DDI_HDEVICE,
     shader_code: *const UINT,
     h_shader: D3D10DDI_HSHADER,
+    sigs: PVOID,
 ) {
     if shader_code.is_null() {
         write_handle_u32(h_shader.pDrvPrivate, 0);
@@ -5573,7 +5668,8 @@ unsafe fn create_shader_common(
     };
     let num_dwords = (*shader_code.add(1) as usize).clamp(2, 65536);
     let raw_bytes = core::slice::from_raw_parts(shader_code as *const u8, num_dwords * 4);
-    let handle = match dev.create_shader_from_dxbc(raw_bytes) {
+    let input_sys_values = extract_input_sys_values(dev.interface_version, sigs);
+    let handle = match dev.create_shader_from_dxbc_with_sigs(raw_bytes, &input_sys_values) {
         Ok(h) if h != 0 => {
             dev.report_diag(viogpu_abi::umd_diag_flags::SHADER_OK, 0, 0);
             h
@@ -5591,9 +5687,9 @@ unsafe extern "system" fn umd_create_vertex_shader(
     shader_code: *const UINT,
     h_shader: D3D10DDI_HSHADER,
     _h_rt_shader: D3D10DDI_HRTSHADER,
-    _sigs: PVOID,
+    sigs: PVOID,
 ) {
-    create_shader_common(h_dev, shader_code, h_shader);
+    create_shader_common(h_dev, shader_code, h_shader, sigs);
 }
 
 unsafe extern "system" fn umd_create_pixel_shader(
@@ -5601,9 +5697,9 @@ unsafe extern "system" fn umd_create_pixel_shader(
     shader_code: *const UINT,
     h_shader: D3D10DDI_HSHADER,
     _h_rt_shader: D3D10DDI_HRTSHADER,
-    _sigs: PVOID,
+    sigs: PVOID,
 ) {
-    create_shader_common(h_dev, shader_code, h_shader);
+    create_shader_common(h_dev, shader_code, h_shader, sigs);
 }
 
 unsafe extern "system" fn umd_create_compute_shader(
@@ -5612,7 +5708,7 @@ unsafe extern "system" fn umd_create_compute_shader(
     h_shader: D3D10DDI_HSHADER,
     _h_rt_shader: D3D10DDI_HRTSHADER,
 ) {
-    create_shader_common(h_dev, shader_code, h_shader);
+    create_shader_common(h_dev, shader_code, h_shader, core::ptr::null_mut());
 }
 
 unsafe extern "system" fn umd_create_geometry_shader(
@@ -5620,9 +5716,9 @@ unsafe extern "system" fn umd_create_geometry_shader(
     shader_code: *const UINT,
     h_shader: D3D10DDI_HSHADER,
     _h_rt_shader: D3D10DDI_HRTSHADER,
-    _sigs: PVOID,
+    sigs: PVOID,
 ) {
-    create_shader_common(h_dev, shader_code, h_shader);
+    create_shader_common(h_dev, shader_code, h_shader, sigs);
 }
 
 unsafe extern "system" fn umd_create_gs_with_so(
@@ -5641,9 +5737,9 @@ unsafe extern "system" fn umd_create_hull_shader(
     shader_code: *const UINT,
     h_shader: D3D10DDI_HSHADER,
     _h_rt_shader: D3D10DDI_HRTSHADER,
-    _sigs: PVOID,
+    sigs: PVOID,
 ) {
-    create_shader_common(h_dev, shader_code, h_shader);
+    create_shader_common(h_dev, shader_code, h_shader, sigs);
 }
 
 unsafe extern "system" fn umd_create_domain_shader(
@@ -5651,9 +5747,9 @@ unsafe extern "system" fn umd_create_domain_shader(
     shader_code: *const UINT,
     h_shader: D3D10DDI_HSHADER,
     _h_rt_shader: D3D10DDI_HRTSHADER,
-    _sigs: PVOID,
+    sigs: PVOID,
 ) {
-    create_shader_common(h_dev, shader_code, h_shader);
+    create_shader_common(h_dev, shader_code, h_shader, sigs);
 }
 
 unsafe extern "system" fn umd_create_query(
@@ -6343,6 +6439,7 @@ unsafe extern "system" fn umd_draw_indexed_instanced(
             instance_count: inst_count,
             index_bias: base_vtx,
             start_instance: start_inst,
+            vertices_per_patch: dev.current_vertices_per_patch,
             ..VirglDrawVbo::default()
         });
         mark_active_rtvs_dirty_for_aperture(dev);
@@ -7168,11 +7265,20 @@ unsafe extern "system" fn umd_check_format_support(
         DxgiFormat::R32G32B32A32Float
         | DxgiFormat::R32G32Float
         | DxgiFormat::R32Float
+        | DxgiFormat::R16G16B16A16Unorm
+        | DxgiFormat::R16G16B16A16Snorm
         | DxgiFormat::R16G16Float
+        | DxgiFormat::R16G16Unorm
+        | DxgiFormat::R16G16Snorm
         | DxgiFormat::R16Float
+        | DxgiFormat::R16Unorm
+        | DxgiFormat::R16Snorm
         | DxgiFormat::R11G11B10Float
+        | DxgiFormat::R8G8B8A8Snorm
         | DxgiFormat::R8G8Unorm
+        | DxgiFormat::R8G8Snorm
         | DxgiFormat::R8Unorm
+        | DxgiFormat::R8Snorm
         | DxgiFormat::A8Unorm
         | DxgiFormat::B5G6R5Unorm
         | DxgiFormat::B5G5R5A1Unorm => {
@@ -7188,20 +7294,33 @@ unsafe extern "system" fn umd_check_format_support(
         DxgiFormat::R32G32B32A32Uint
         | DxgiFormat::R32G32B32A32Sint
         | DxgiFormat::R16G16B16A16Uint
+        | DxgiFormat::R16G16B16A16Sint
         | DxgiFormat::R32G32Uint
         | DxgiFormat::R32G32Sint
+        | DxgiFormat::R10G10B10A2Uint
         | DxgiFormat::R8G8B8A8Uint
+        | DxgiFormat::R8G8B8A8Sint
         | DxgiFormat::R16G16Uint
+        | DxgiFormat::R16G16Sint
         | DxgiFormat::R32Uint
         | DxgiFormat::R32Sint
         | DxgiFormat::R8G8Uint
+        | DxgiFormat::R8G8Sint
         | DxgiFormat::R16Uint
-        | DxgiFormat::R8Uint => {
+        | DxgiFormat::R16Sint
+        | DxgiFormat::R8Uint
+        | DxgiFormat::R8Sint => {
             caps = D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET;
             if is_11_1 {
                 caps |= D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER
                     | D3D11_1DDI_FORMAT_SUPPORT_BUFFER
                     | 0x0000_2000;
+            }
+        }
+        DxgiFormat::R32G32B32Uint | DxgiFormat::R32G32B32Sint => {
+            caps = 0;
+            if is_11_1 {
+                caps |= D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER | D3D11_1DDI_FORMAT_SUPPORT_BUFFER;
             }
         }
         DxgiFormat::Bc1Unorm
@@ -7347,5 +7466,37 @@ mod virgl_regression_tests {
         assert_eq!(map_d3d_blend_factor(17), PipeBlendFactor::InvSrc1Color);
         assert_eq!(map_d3d_blend_factor(18), PipeBlendFactor::Src1Alpha);
         assert_eq!(map_d3d_blend_factor(19), PipeBlendFactor::InvSrc1Alpha);
+    }
+
+    #[test]
+    fn dxgi_sint_unorm_snorm_formats_map_to_exact_virgl_pipe_formats() {
+        // Direct2D/DirectWrite vertex layouts rely on DXGI_FORMAT_R16G16_SINT (38) -> PIPE_FORMAT 190.
+        assert_eq!(DxgiFormat::from_u32(38), DxgiFormat::R16G16Sint);
+        assert_eq!(DxgiFormat::R16G16Sint.to_pipe_format(), PipeFormat::R16G16Sint);
+        assert_eq!(PipeFormat::R16G16Sint as u32, 190);
+        assert_eq!(PipeFormat::R16G16Sint.bytes_per_pixel(), 4);
+        assert_eq!(DxgiFormat::from_u32(56).to_pipe_format(), PipeFormat::R16Unorm);
+        assert_eq!(DxgiFormat::from_u32(35).to_pipe_format(), PipeFormat::R16G16Unorm);
+        assert_eq!(DxgiFormat::from_u32(11).to_pipe_format(), PipeFormat::R16G16B16A16Unorm);
+        assert_eq!(DxgiFormat::from_u32(63).to_pipe_format(), PipeFormat::R8Snorm);
+        assert_eq!(DxgiFormat::from_u32(31).to_pipe_format(), PipeFormat::R8G8B8A8Snorm);
+        assert_eq!(DxgiFormat::from_u32(25).to_pipe_format(), PipeFormat::R10G10B10A2Uint);
+    }
+
+    #[test]
+    fn patch_list_topology_encodes_14_dword_tess_draw_vbo() {
+        let mut dev = UmdDevice::new(Box::new(MockEscapeTransport)).unwrap();
+        // D3D11_PRIMITIVE_TOPOLOGY_5_CONTROL_POINT_PATCHLIST = 37
+        dev.set_topology(37);
+        assert_eq!(dev.current_topology, PipePrimType::Patches);
+        assert_eq!(dev.current_vertices_per_patch, 5);
+        dev.encoder.clear_buffer();
+        dev.draw(15, 0);
+        let dwords = dev.encoder.as_dwords();
+        assert_eq!(dwords.len(), 15); // 1 header + 14 payload (VIRGL_DRAW_VBO_SIZE_TESS)
+        assert_eq!((dwords[0] >> 16) & 0xffff, 14);
+        assert_eq!(dwords[3], PipePrimType::Patches as u32);
+        assert_eq!(dwords[13], 5); // vertices_per_patch
+        assert_eq!(dwords[14], 0); // drawid
     }
 }

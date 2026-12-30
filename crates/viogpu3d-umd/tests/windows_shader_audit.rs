@@ -146,7 +146,12 @@ fn audit_real_windows_dwm_and_d2d_shaders() {
                                     errors.push(format!("{dll}#{i} L{li}: dup IO `{t}`"));
                                     dll_err_count += 1;
                                 }
-                                if let Some(idx) = reg.split('[').nth(1).and_then(|s| s.split(']').next()).and_then(|s| s.parse::<u32>().ok()) {
+                                let idx_opt = if let Some(after) = reg.split("][").nth(1) {
+                                    after.split(']').next().and_then(|s| s.parse::<u32>().ok())
+                                } else {
+                                    reg.split('[').nth(1).and_then(|s| s.split(']').next()).and_then(|s| s.parse::<u32>().ok())
+                                };
+                                if let Some(idx) = idx_opt {
                                     if reg.starts_with("IN[") { decl_in.insert(idx); } else { decl_out.insert(idx); }
                                 }
                                 if parts.len() >= 2 {
@@ -343,7 +348,14 @@ fn audit_real_windows_dwm_and_d2d_shaders() {
                             let is_word = pos == 0 || !scan.as_bytes()[pos - 1].is_ascii_alphanumeric();
                             let rest = &scan[pos + 3..];
                             if is_word {
-                                if let Some(idx) = rest.split(']').next().and_then(|s| s.parse::<u32>().ok()) {
+                                // Handle 2D `IN[vert][attr]` (TCS/TES/GS) where the declared index is the 2nd bracket.
+                                let after_first = rest.split_once(']').map(|(_, r)| r).unwrap_or("");
+                                let idx_opt = if let Some(dim2) = after_first.strip_prefix('[') {
+                                    dim2.split(']').next().and_then(|s| s.parse::<u32>().ok())
+                                } else {
+                                    rest.split(']').next().and_then(|s| s.parse::<u32>().ok())
+                                };
+                                if let Some(idx) = idx_opt {
                                     if !decl_in.contains(&idx) {
                                         errors.push(format!("{dll}#{i} L{li}: UNDECLARED IN[{idx}] in `{t}`"));
                                         dll_err_count += 1;

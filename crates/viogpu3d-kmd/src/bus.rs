@@ -7,7 +7,7 @@ use wddm_sys::nt::{
     KeStallExecutionProcessor, MmAllocateContiguousMemorySpecifyCache, MmFreeContiguousMemory,
     MmGetPhysicalAddress, MmMapIoSpaceEx, MmUnmapIoSpace, CM_RESOURCE_MEMORY_LARGE_40,
     CM_RESOURCE_MEMORY_LARGE_48, CM_RESOURCE_MEMORY_LARGE_64, CM_RESOURCE_TYPE_MEMORY,
-    CM_RESOURCE_TYPE_MEMORY_LARGE, DXGK_WHICHSPACE_CONFIG, MM_NON_CACHED, PAGE_NOCACHE,
+    CM_RESOURCE_TYPE_MEMORY_LARGE, DXGK_WHICHSPACE_CONFIG, MM_CACHED, PAGE_NOCACHE,
     PAGE_READWRITE, PVOID, STATUS_SUCCESS,
 };
 
@@ -337,13 +337,16 @@ impl VirtioHardwareBus for KernelPciBus {
 
     fn alloc_dma(&mut self, size: usize) -> Result<DmaAllocation, VirtioBusError> {
         let alloc_size = (size.max(4096) + 4095) & !4095;
+        // PCIe / VirtIO DMA on x86_64/KVM is hardware cache-coherent; allocating DMA backing
+        // as write-back cached (`MM_CACHED`) avoids uncacheable (UC) ~58 MB/s CPU readback
+        // stalls on 4K RDP frames and staging transfers.
         let va = unsafe {
             MmAllocateContiguousMemorySpecifyCache(
                 alloc_size,
                 0,
                 self.highest_physical_address,
                 0,
-                MM_NON_CACHED,
+                MM_CACHED,
             )
         };
         if va.is_null() {

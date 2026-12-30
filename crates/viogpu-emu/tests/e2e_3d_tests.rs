@@ -460,8 +460,8 @@ fn test_4k_scatter_gather_backing_and_chunked_strip_transfer() {
     let chunks = gpu.ensure_backing(res_4k).expect("scatter-gather 4K backing");
     let allocs_after = bus_obs.stats().dma_alloc_count;
     assert!(
-        chunks.len() > 100,
-        "4K 33 MiB surface must use 256 KiB scatter-gather DMA chunks (got {})",
+        chunks.len() >= 16,
+        "4K 33 MiB surface must use scatter-gather DMA chunks (got {})",
         chunks.len()
     );
     assert_eq!(allocs_after - allocs_before, chunks.len() as u64);
@@ -595,7 +595,7 @@ fn test_wddm2_submit_private_data_and_in_flight_fence_linking() {
             caps.driver_version_minor,
             caps.driver_version_patch
         ),
-        (0, 7, 9)
+        (0, 7, 10)
     );
 
     // Verify ViogpuSubmitPrivateData constructors & attach_wddm_fence_to_in_flight

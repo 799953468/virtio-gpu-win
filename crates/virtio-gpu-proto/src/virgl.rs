@@ -437,6 +437,7 @@ pub struct VirglDrawVbo {
     pub min_index: u32,
     pub max_index: u32,
     pub count_from_so: u32,
+    pub vertices_per_patch: u32,
 }
 
 impl Default for VirglDrawVbo {
@@ -454,6 +455,7 @@ impl Default for VirglDrawVbo {
             min_index: 0,
             max_index: u32::MAX,
             count_from_so: 0,
+            vertices_per_patch: 0,
         }
     }
 }
@@ -1119,8 +1121,12 @@ impl VirglEncoder {
 
     /// `VIRGL_CCMD_DRAW_VBO`
     pub fn draw_vbo(&mut self, info: &VirglDrawVbo) {
-        self.dwords
-            .push(virgl_cmd0(VirglCmd::DrawVbo, VirglObjectType::Null, 12));
+        let payload_len = if info.vertices_per_patch > 0 { 14 } else { 12 };
+        self.dwords.push(virgl_cmd0(
+            VirglCmd::DrawVbo,
+            VirglObjectType::Null,
+            payload_len,
+        ));
         self.dwords.push(info.start);
         self.dwords.push(info.count);
         self.dwords.push(info.mode as u32);
@@ -1133,6 +1139,10 @@ impl VirglEncoder {
         self.dwords.push(info.min_index);
         self.dwords.push(info.max_index);
         self.dwords.push(info.count_from_so);
+        if info.vertices_per_patch > 0 {
+            self.dwords.push(info.vertices_per_patch);
+            self.dwords.push(0); // VIRGL_DRAW_VBO_DRAWID
+        }
     }
 
     /// `VIRGL_CCMD_BLIT`

@@ -1306,20 +1306,30 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             }
         }
         if chunks.is_empty() {
-            const CHUNK_BYTES: usize = 256 * 1024;
+            // Try progressively smaller contiguous chunk sizes (1 MiB -> 256 KiB -> 64 KiB -> 4 KiB)
+            // so 4K/8K textures use ~33 scatter-gather entries instead of thousands while remaining
+            // resilient to physical memory fragmentation.
+            const CHUNK_TIERS: [usize; 4] = [1024 * 1024, 256 * 1024, 64 * 1024, 4096];
             let mut remaining = total_aligned;
             while remaining > 0 {
-                let want = remaining.min(CHUNK_BYTES);
-                match self.bus.alloc_dma(want) {
-                    Ok(dma) => {
+                let mut allocated = None;
+                for &tier in &CHUNK_TIERS {
+                    let want = remaining.min(tier);
+                    if let Ok(dma) = self.bus.alloc_dma(want) {
+                        allocated = Some(dma);
+                        break;
+                    }
+                }
+                match allocated {
+                    Some(dma) => {
                         remaining = remaining.saturating_sub(dma.size);
                         chunks.push(dma);
                     }
-                    Err(e) => {
+                    None => {
                         for c in chunks {
                             self.bus.free_dma(c);
                         }
-                        return Err(DeviceError::Bus(e));
+                        return Err(DeviceError::Bus(VirtioBusError::DmaAllocationFailed));
                     }
                 }
             }

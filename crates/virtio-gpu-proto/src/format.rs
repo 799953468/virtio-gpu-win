@@ -42,6 +42,12 @@ pub enum PipeFormat {
     R32G32Float = 29,
     R32G32B32Float = 30,
     R32G32B32A32Float = 31,
+    R16Unorm = 48,
+    R16G16Unorm = 49,
+    R16G16B16A16Unorm = 51,
+    R16Snorm = 56,
+    R16G16Snorm = 57,
+    R16G16B16A16Snorm = 59,
     R16Float = 91,
     R16G16Float = 92,
     R16G16B16Float = 93,
@@ -50,6 +56,9 @@ pub enum PipeFormat {
     R8G8Unorm = 65,
     R8G8B8Unorm = 66,
     R8G8B8A8Unorm = 67,
+    R8Snorm = 74,
+    R8G8Snorm = 75,
+    R8G8B8A8Snorm = 77,
     R8G8B8X8Unorm = 134,
     R8G8B8A8Srgb = 104,
     B8G8R8A8Srgb = 100,
@@ -69,11 +78,18 @@ pub enum PipeFormat {
     R16Uint = 185,
     R16G16Uint = 186,
     R16G16B16A16Uint = 188,
+    R16Sint = 189,
+    R16G16Sint = 190,
+    R16G16B16A16Sint = 192,
     R8Uint = 177,
     R8G8Uint = 178,
     R8G8B8A8Uint = 180,
+    R8Sint = 181,
+    R8G8Sint = 182,
+    R8G8B8A8Sint = 184,
     Z32FloatS8X24Uint = 126,
     R11G11B10Float = 124,
+    R10G10B10A2Uint = 253,
     BptcRgbaUnorm = 255,
     BptcSrgba = 256,
 }
@@ -96,31 +112,46 @@ impl PipeFormat {
     pub const fn bytes_per_pixel(self) -> u32 {
         match self {
             Self::None => 0,
-            Self::L8Unorm | Self::A8Unorm | Self::I8Unorm | Self::R8Unorm | Self::R8Uint => 1,
+            Self::L8Unorm
+            | Self::A8Unorm
+            | Self::I8Unorm
+            | Self::R8Unorm
+            | Self::R8Snorm
+            | Self::R8Uint
+            | Self::R8Sint => 1,
             Self::B5G5R5A1Unorm
             | Self::B4G4R4A4Unorm
             | Self::B5G6R5Unorm
             | Self::L8A8Unorm
             | Self::L16Unorm
             | Self::Z16Unorm
+            | Self::R16Unorm
+            | Self::R16Snorm
             | Self::R16Float
             | Self::R8G8Unorm
+            | Self::R8G8Snorm
             | Self::R16Uint
-            | Self::R8G8Uint => 2,
+            | Self::R16Sint
+            | Self::R8G8Uint
+            | Self::R8G8Sint => 2,
             Self::R8G8B8Unorm => 3,
             Self::B8G8R8A8Unorm
             | Self::B8G8R8X8Unorm
             | Self::A8R8G8B8Unorm
             | Self::X8R8G8B8Unorm
             | Self::R10G10B10A2Unorm
+            | Self::R10G10B10A2Uint
             | Self::Z32Unorm
             | Self::Z32Float
             | Self::Z24UnormS8Uint
             | Self::S8UintZ24Unorm
             | Self::Z24X8Unorm
             | Self::R32Float
+            | Self::R16G16Unorm
+            | Self::R16G16Snorm
             | Self::R16G16Float
             | Self::R8G8B8A8Unorm
+            | Self::R8G8B8A8Snorm
             | Self::R8G8B8X8Unorm
             | Self::R8G8B8A8Srgb
             | Self::B8G8R8A8Srgb
@@ -128,14 +159,19 @@ impl PipeFormat {
             | Self::R32Uint
             | Self::R32Sint
             | Self::R16G16Uint
+            | Self::R16G16Sint
             | Self::R8G8B8A8Uint
+            | Self::R8G8B8A8Sint
             | Self::R11G11B10Float => 4,
             Self::R16G16B16Float => 6,
             Self::R32G32Float
+            | Self::R16G16B16A16Unorm
+            | Self::R16G16B16A16Snorm
             | Self::R16G16B16A16Float
             | Self::R32G32Uint
             | Self::R32G32Sint
             | Self::R16G16B16A16Uint
+            | Self::R16G16B16A16Sint
             | Self::Z32FloatS8X24Uint
             | Self::Dxt1Rgb
             | Self::Dxt1Rgba => 8,
@@ -170,10 +206,19 @@ impl PipeFormat {
             29 => Some(Self::R32G32Float),
             30 => Some(Self::R32G32B32Float),
             31 => Some(Self::R32G32B32A32Float),
+            48 => Some(Self::R16Unorm),
+            49 => Some(Self::R16G16Unorm),
+            51 => Some(Self::R16G16B16A16Unorm),
+            56 => Some(Self::R16Snorm),
+            57 => Some(Self::R16G16Snorm),
+            59 => Some(Self::R16G16B16A16Snorm),
             64 => Some(Self::R8Unorm),
             65 => Some(Self::R8G8Unorm),
             66 => Some(Self::R8G8B8Unorm),
             67 => Some(Self::R8G8B8A8Unorm),
+            74 => Some(Self::R8Snorm),
+            75 => Some(Self::R8G8Snorm),
+            77 => Some(Self::R8G8B8A8Snorm),
             91 => Some(Self::R16Float),
             92 => Some(Self::R16G16Float),
             94 => Some(Self::R16G16B16A16Float),
@@ -190,9 +235,15 @@ impl PipeFormat {
             177 => Some(Self::R8Uint),
             178 => Some(Self::R8G8Uint),
             180 => Some(Self::R8G8B8A8Uint),
+            181 => Some(Self::R8Sint),
+            182 => Some(Self::R8G8Sint),
+            184 => Some(Self::R8G8B8A8Sint),
             185 => Some(Self::R16Uint),
             186 => Some(Self::R16G16Uint),
             188 => Some(Self::R16G16B16A16Uint),
+            189 => Some(Self::R16Sint),
+            190 => Some(Self::R16G16Sint),
+            192 => Some(Self::R16G16B16A16Sint),
             193 => Some(Self::R32Uint),
             194 => Some(Self::R32G32Uint),
             195 => Some(Self::R32G32B32Uint),
@@ -201,6 +252,7 @@ impl PipeFormat {
             198 => Some(Self::R32G32Sint),
             199 => Some(Self::R32G32B32Sint),
             200 => Some(Self::R32G32B32A32Sint),
+            253 => Some(Self::R10G10B10A2Uint),
             255 => Some(Self::BptcRgbaUnorm),
             256 => Some(Self::BptcSrgba),
             _ => None,
@@ -216,8 +268,13 @@ impl PipeFormat {
             Self::R8G8B8A8Unorm => DxgiFormat::R8G8B8A8Unorm,
             Self::R8G8B8A8Srgb => DxgiFormat::R8G8B8A8UnormSrgb,
             Self::R8G8B8A8Uint => DxgiFormat::R8G8B8A8Uint,
+            Self::R8G8B8A8Snorm => DxgiFormat::R8G8B8A8Snorm,
+            Self::R8G8B8A8Sint => DxgiFormat::R8G8B8A8Sint,
             Self::R16G16B16A16Float => DxgiFormat::R16G16B16A16Float,
+            Self::R16G16B16A16Unorm => DxgiFormat::R16G16B16A16Unorm,
             Self::R16G16B16A16Uint => DxgiFormat::R16G16B16A16Uint,
+            Self::R16G16B16A16Snorm => DxgiFormat::R16G16B16A16Snorm,
+            Self::R16G16B16A16Sint => DxgiFormat::R16G16B16A16Sint,
             Self::R32G32B32A32Float => DxgiFormat::R32G32B32A32Float,
             Self::R32G32B32A32Uint => DxgiFormat::R32G32B32A32Uint,
             Self::R32G32B32A32Sint => DxgiFormat::R32G32B32A32Sint,
@@ -231,15 +288,26 @@ impl PipeFormat {
             Self::R32Uint => DxgiFormat::R32Uint,
             Self::R32Sint => DxgiFormat::R32Sint,
             Self::R16G16Float => DxgiFormat::R16G16Float,
+            Self::R16G16Unorm => DxgiFormat::R16G16Unorm,
             Self::R16G16Uint => DxgiFormat::R16G16Uint,
+            Self::R16G16Snorm => DxgiFormat::R16G16Snorm,
+            Self::R16G16Sint => DxgiFormat::R16G16Sint,
             Self::R16Float => DxgiFormat::R16Float,
+            Self::R16Unorm => DxgiFormat::R16Unorm,
             Self::R16Uint => DxgiFormat::R16Uint,
+            Self::R16Snorm => DxgiFormat::R16Snorm,
+            Self::R16Sint => DxgiFormat::R16Sint,
             Self::R8G8Unorm => DxgiFormat::R8G8Unorm,
             Self::R8G8Uint => DxgiFormat::R8G8Uint,
+            Self::R8G8Snorm => DxgiFormat::R8G8Snorm,
+            Self::R8G8Sint => DxgiFormat::R8G8Sint,
             Self::R8Unorm => DxgiFormat::R8Unorm,
             Self::R8Uint => DxgiFormat::R8Uint,
+            Self::R8Snorm => DxgiFormat::R8Snorm,
+            Self::R8Sint => DxgiFormat::R8Sint,
             Self::A8Unorm => DxgiFormat::A8Unorm,
             Self::R10G10B10A2Unorm => DxgiFormat::R10G10B10A2Unorm,
+            Self::R10G10B10A2Uint => DxgiFormat::R10G10B10A2Uint,
             Self::R11G11B10Float => DxgiFormat::R11G11B10Float,
             Self::B5G6R5Unorm => DxgiFormat::B5G6R5Unorm,
             Self::B5G5R5A1Unorm => DxgiFormat::B5G5R5A1Unorm,
@@ -270,18 +338,27 @@ pub enum DxgiFormat {
     R32G32B32Uint = 7,
     R32G32B32Sint = 8,
     R16G16B16A16Float = 10,
+    R16G16B16A16Unorm = 11,
     R16G16B16A16Uint = 12,
+    R16G16B16A16Snorm = 13,
+    R16G16B16A16Sint = 14,
     R32G32Float = 16,
     R32G32Uint = 17,
     R32G32Sint = 18,
     D32FloatS8X24Uint = 20,
     R10G10B10A2Unorm = 24,
+    R10G10B10A2Uint = 25,
     R11G11B10Float = 26,
     R8G8B8A8Unorm = 28,
     R8G8B8A8UnormSrgb = 29,
     R8G8B8A8Uint = 30,
+    R8G8B8A8Snorm = 31,
+    R8G8B8A8Sint = 32,
     R16G16Float = 34,
+    R16G16Unorm = 35,
     R16G16Uint = 36,
+    R16G16Snorm = 37,
+    R16G16Sint = 38,
     D32Float = 40,
     R32Float = 41,
     R32Uint = 42,
@@ -289,11 +366,18 @@ pub enum DxgiFormat {
     D24UnormS8Uint = 45,
     R8G8Unorm = 49,
     R8G8Uint = 50,
+    R8G8Snorm = 51,
+    R8G8Sint = 52,
     R16Float = 54,
     D16Unorm = 55,
+    R16Unorm = 56,
     R16Uint = 57,
+    R16Snorm = 58,
+    R16Sint = 59,
     R8Unorm = 61,
     R8Uint = 62,
+    R8Snorm = 63,
+    R8Sint = 64,
     A8Unorm = 65,
     Bc1Unorm = 71,
     Bc2Unorm = 74,
@@ -319,18 +403,27 @@ impl DxgiFormat {
             7 => Self::R32G32B32Uint,
             8 => Self::R32G32B32Sint,
             9 | 10 => Self::R16G16B16A16Float, // 9 = R16G16B16A16_TYPELESS
+            11 => Self::R16G16B16A16Unorm,
             12 => Self::R16G16B16A16Uint,
+            13 => Self::R16G16B16A16Snorm,
+            14 => Self::R16G16B16A16Sint,
             15 | 16 => Self::R32G32Float, // 15 = R32G32_TYPELESS
             17 => Self::R32G32Uint,
             18 => Self::R32G32Sint,
             19 | 20 => Self::D32FloatS8X24Uint, // 19 = R32G8X24_TYPELESS
             23 | 24 => Self::R10G10B10A2Unorm, // 23 = R10G10B10A2_TYPELESS
+            25 => Self::R10G10B10A2Uint,
             26 => Self::R11G11B10Float,
             27 | 28 => Self::R8G8B8A8Unorm, // 27 = R8G8B8A8_TYPELESS
             29 => Self::R8G8B8A8UnormSrgb,
             30 => Self::R8G8B8A8Uint,
+            31 => Self::R8G8B8A8Snorm,
+            32 => Self::R8G8B8A8Sint,
             33 | 34 => Self::R16G16Float, // 33 = R16G16_TYPELESS
+            35 => Self::R16G16Unorm,
             36 => Self::R16G16Uint,
+            37 => Self::R16G16Snorm,
+            38 => Self::R16G16Sint,
             39 | 41 => Self::R32Float, // 39 = R32_TYPELESS
             40 => Self::D32Float,
             42 => Self::R32Uint,
@@ -338,11 +431,18 @@ impl DxgiFormat {
             44 | 45 => Self::D24UnormS8Uint, // 44 = R24G8_TYPELESS
             48 | 49 => Self::R8G8Unorm, // 48 = R8G8_TYPELESS
             50 => Self::R8G8Uint,
+            51 => Self::R8G8Snorm,
+            52 => Self::R8G8Sint,
             53 | 54 => Self::R16Float, // 53 = R16_TYPELESS
             55 => Self::D16Unorm,
+            56 => Self::R16Unorm,
             57 => Self::R16Uint,
+            58 => Self::R16Snorm,
+            59 => Self::R16Sint,
             60 | 61 => Self::R8Unorm, // 60 = R8_TYPELESS
             62 => Self::R8Uint,
+            63 => Self::R8Snorm,
+            64 => Self::R8Sint,
             65 => Self::A8Unorm,
             70 | 71 | 72 => Self::Bc1Unorm, // BC1_TYPELESS / UNORM / UNORM_SRGB
             73 | 74 | 75 => Self::Bc2Unorm,
@@ -370,18 +470,27 @@ impl DxgiFormat {
             Self::R32G32B32Uint => PipeFormat::R32G32B32Uint,
             Self::R32G32B32Sint => PipeFormat::R32G32B32Sint,
             Self::R16G16B16A16Float => PipeFormat::R16G16B16A16Float,
+            Self::R16G16B16A16Unorm => PipeFormat::R16G16B16A16Unorm,
             Self::R16G16B16A16Uint => PipeFormat::R16G16B16A16Uint,
+            Self::R16G16B16A16Snorm => PipeFormat::R16G16B16A16Snorm,
+            Self::R16G16B16A16Sint => PipeFormat::R16G16B16A16Sint,
             Self::R32G32Float => PipeFormat::R32G32Float,
             Self::R32G32Uint => PipeFormat::R32G32Uint,
             Self::R32G32Sint => PipeFormat::R32G32Sint,
             Self::D32FloatS8X24Uint => PipeFormat::Z32FloatS8X24Uint,
             Self::R10G10B10A2Unorm => PipeFormat::R10G10B10A2Unorm,
+            Self::R10G10B10A2Uint => PipeFormat::R10G10B10A2Uint,
             Self::R11G11B10Float => PipeFormat::R11G11B10Float,
             Self::R8G8B8A8Unorm => PipeFormat::R8G8B8A8Unorm,
             Self::R8G8B8A8UnormSrgb => PipeFormat::R8G8B8A8Srgb,
             Self::R8G8B8A8Uint => PipeFormat::R8G8B8A8Uint,
+            Self::R8G8B8A8Snorm => PipeFormat::R8G8B8A8Snorm,
+            Self::R8G8B8A8Sint => PipeFormat::R8G8B8A8Sint,
             Self::R16G16Float => PipeFormat::R16G16Float,
+            Self::R16G16Unorm => PipeFormat::R16G16Unorm,
             Self::R16G16Uint => PipeFormat::R16G16Uint,
+            Self::R16G16Snorm => PipeFormat::R16G16Snorm,
+            Self::R16G16Sint => PipeFormat::R16G16Sint,
             Self::D32Float => PipeFormat::Z32Float,
             Self::R32Float => PipeFormat::R32Float,
             Self::R32Uint => PipeFormat::R32Uint,
@@ -389,11 +498,18 @@ impl DxgiFormat {
             Self::D24UnormS8Uint => PipeFormat::Z24UnormS8Uint,
             Self::R8G8Unorm => PipeFormat::R8G8Unorm,
             Self::R8G8Uint => PipeFormat::R8G8Uint,
+            Self::R8G8Snorm => PipeFormat::R8G8Snorm,
+            Self::R8G8Sint => PipeFormat::R8G8Sint,
             Self::R16Float => PipeFormat::R16Float,
             Self::D16Unorm => PipeFormat::Z16Unorm,
+            Self::R16Unorm => PipeFormat::R16Unorm,
             Self::R16Uint => PipeFormat::R16Uint,
+            Self::R16Snorm => PipeFormat::R16Snorm,
+            Self::R16Sint => PipeFormat::R16Sint,
             Self::R8Unorm => PipeFormat::R8Unorm,
             Self::R8Uint => PipeFormat::R8Uint,
+            Self::R8Snorm => PipeFormat::R8Snorm,
+            Self::R8Sint => PipeFormat::R8Sint,
             Self::A8Unorm => PipeFormat::A8Unorm,
             Self::Bc1Unorm => PipeFormat::Dxt1Rgba,
             Self::Bc2Unorm => PipeFormat::Dxt3Rgba,

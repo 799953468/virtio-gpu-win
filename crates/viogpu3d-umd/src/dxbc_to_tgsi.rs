@@ -154,6 +154,10 @@ pub mod sm_opcode {
     pub const GATHER4: u32 = 109;
     pub const SAMPLE_POS: u32 = 110;
     pub const SAMPLE_INFO: u32 = 111;
+    pub const HS_DECLS: u32 = 113;
+    pub const HS_CONTROL_POINT_PHASE: u32 = 114;
+    pub const HS_FORK_PHASE: u32 = 115;
+    pub const HS_JOIN_PHASE: u32 = 116;
     pub const DERIV_RTX_COARSE: u32 = 122;
     pub const DERIV_RTX_FINE: u32 = 123;
     pub const DERIV_RTY_COARSE: u32 = 124;
@@ -175,6 +179,14 @@ pub mod sm_opcode {
     pub const BFI: u32 = 140;
     pub const BFREV: u32 = 141;
     pub const SWAPC: u32 = 142;
+    pub const DCL_INPUT_CONTROL_POINT_COUNT: u32 = 147;
+    pub const DCL_OUTPUT_CONTROL_POINT_COUNT: u32 = 148;
+    pub const DCL_TESS_DOMAIN: u32 = 149;
+    pub const DCL_TESS_PARTITIONING: u32 = 150;
+    pub const DCL_TESS_OUTPUT_PRIMITIVE: u32 = 151;
+    pub const DCL_HS_MAX_TESSFACTOR: u32 = 152;
+    pub const DCL_HS_FORK_PHASE_INSTANCE_COUNT: u32 = 153;
+    pub const DCL_HS_JOIN_PHASE_INSTANCE_COUNT: u32 = 154;
     pub const SYNC: u32 = 190;
     pub const DCL_THREAD_GROUP: u32 = 155;
     pub const DCL_UAV_TYPED: u32 = 156;
@@ -249,15 +261,41 @@ mod sm_sv {
     pub const INSTANCE_ID: u32 = 8;
     pub const IS_FRONT_FACE: u32 = 9;
     pub const SAMPLE_INDEX: u32 = 10;
+    pub const FINAL_QUAD_U_EQ_0_EDGE_TESSFACTOR: u32 = 11;
+    pub const FINAL_QUAD_V_EQ_0_EDGE_TESSFACTOR: u32 = 12;
+    pub const FINAL_QUAD_U_EQ_1_EDGE_TESSFACTOR: u32 = 13;
+    pub const FINAL_QUAD_V_EQ_1_EDGE_TESSFACTOR: u32 = 14;
+    pub const FINAL_QUAD_U_INSIDE_TESSFACTOR: u32 = 15;
+    pub const FINAL_QUAD_V_INSIDE_TESSFACTOR: u32 = 16;
+    pub const FINAL_TRI_U_EQ_0_EDGE_TESSFACTOR: u32 = 17;
+    pub const FINAL_TRI_V_EQ_0_EDGE_TESSFACTOR: u32 = 18;
+    pub const FINAL_TRI_W_EQ_0_EDGE_TESSFACTOR: u32 = 19;
+    pub const FINAL_TRI_INSIDE_TESSFACTOR: u32 = 20;
+    pub const FINAL_LINE_DETAIL_TESSFACTOR: u32 = 21;
+    pub const FINAL_LINE_DENSITY_TESSFACTOR: u32 = 22;
 }
 
 /// Translates either a full DXBC container (`b"DXBC"`) or raw SM4/SM5 DWORD token stream into TGSI.
 pub fn translate_dxbc_to_tgsi(bytecode: &[u8]) -> Result<TranslatedShader, ShaderTranslateError> {
+    translate_dxbc_to_tgsi_with_sigs(bytecode, &[])
+}
+
+/// Translates a DXBC container or raw SM4/SM5 DWORD token stream into TGSI using optional
+/// `(register, D3D10_SB_NAME)` input signature overrides (from `D3D10DDIARG_STAGE_IO_SIGNATURES`
+/// or `D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES`).
+pub fn translate_dxbc_to_tgsi_with_sigs(
+    bytecode: &[u8],
+    input_sys_values: &[(u32, u32)],
+) -> Result<TranslatedShader, ShaderTranslateError> {
     if bytecode.len() < 8 {
         return Err(ShaderTranslateError::TooShort);
     }
 
+    let mut extracted_sigs: Vec<(u32, u32)> = Vec::new();
     let shader_dwords = if &bytecode[0..4] == b"DXBC" {
+        if input_sys_values.is_empty() {
+            extracted_sigs = extract_dxbc_input_sys_values(bytecode);
+        }
         extract_dxbc_shader_chunk(bytecode)?
     } else if bytecode.len() % 4 == 0 {
         bytes_to_dwords(bytecode)
@@ -265,7 +303,58 @@ pub fn translate_dxbc_to_tgsi(bytecode: &[u8]) -> Result<TranslatedShader, Shade
         return Err(ShaderTranslateError::InvalidMagic);
     };
 
-    translate_sm_tokens(&shader_dwords)
+    let sigs = if input_sys_values.is_empty() {
+        extracted_sigs.as_slice()
+    } else {
+        input_sys_values
+    };
+
+    translate_sm_tokens(&shader_dwords, sigs)
+}
+
+fn extract_dxbc_input_sys_values(data: &[u8]) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    if data.len() < 32 {
+        return out;
+    }
+    let chunk_count = u32::from_le_bytes(data[28..32].try_into().unwrap()) as usize;
+    if 32 + chunk_count * 4 > data.len() {
+        return out;
+    }
+    for i in 0..chunk_count {
+        let off_pos = 32 + i * 4;
+        let chunk_off =
+            u32::from_le_bytes(data[off_pos..off_pos + 4].try_into().unwrap()) as usize;
+        if chunk_off + 8 > data.len() {
+            continue;
+        }
+        let fourcc = &data[chunk_off..chunk_off + 4];
+        let chunk_len =
+            u32::from_le_bytes(data[chunk_off + 4..chunk_off + 8].try_into().unwrap()) as usize;
+        if (fourcc == b"ISGN" || fourcc == b"ISG1")
+            && chunk_off + 8 + chunk_len <= data.len()
+            && chunk_len >= 8
+        {
+            let payload = &data[chunk_off + 8..chunk_off + 8 + chunk_len];
+            let elem_count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+            let stride = if fourcc == b"ISG1" { 32 } else { 24 };
+            let sv_off = if fourcc == b"ISG1" { 12 } else { 8 };
+            let reg_off = if fourcc == b"ISG1" { 20 } else { 16 };
+            for e in 0..elem_count.min(64) {
+                let base = 8 + e * stride;
+                if base + stride > payload.len() {
+                    break;
+                }
+                let sv = u32::from_le_bytes(payload[base + sv_off..base + sv_off + 4].try_into().unwrap());
+                let reg = u32::from_le_bytes(payload[base + reg_off..base + reg_off + 4].try_into().unwrap());
+                if sv != 0 {
+                    out.push((reg, sv));
+                }
+            }
+            break;
+        }
+    }
+    out
 }
 
 fn extract_dxbc_shader_chunk(data: &[u8]) -> Result<Vec<u32>, ShaderTranslateError> {
@@ -373,8 +462,23 @@ struct IndexableTempInfo {
     len: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HsPhase {
+    None,
+    Decls,
+    ControlPoint,
+    Fork,
+    Join,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PcOutTarget {
+    TessOuter(u8), // channel 0..=3 (.x, .y, .z, .w)
+    TessInner(u8), // channel 0..=1 (.x, .y)
+    Patch(u32),    // PATCH[idx]
+}
+
 struct TranslateCtx {
-    #[allow(dead_code)]
     stage: PipeShaderType,
     immediates: Vec<ImmEntry>,
     zero_imm_idx: Option<u32>,
@@ -385,7 +489,14 @@ struct TranslateCtx {
     scratch0: u32,
     scratch1: u32,
     scratch2: u32,
+    fork_inst_temp: u32,
+    pc_base_temp: u32,
+    pc_out_count: u32,
+    pc_array_id: u32,
+    hs_phase: HsPhase,
+    pc_out_targets: Vec<(u32, PcOutTarget)>,
     depth_out_idx: Option<u32>,
+    sample_mask_out_idx: Option<u32>,
     max_out_idx: u32,
     res_targets: [ResTarget; 32],
     res_ret_types: [&'static str; 32],
@@ -406,6 +517,8 @@ struct TranslateCtx {
     sampler_pairs: Vec<(u32, u32)>,
     clip_count: u32,
     cull_count: u32,
+    input_clip_count: u32,
+    input_cull_count: u32,
 }
 
 impl TranslateCtx {
@@ -421,7 +534,14 @@ impl TranslateCtx {
             scratch0: 0,
             scratch1: 1,
             scratch2: 2,
+            fork_inst_temp: 3,
+            pc_base_temp: 0,
+            pc_out_count: 0,
+            pc_array_id: 0,
+            hs_phase: HsPhase::None,
+            pc_out_targets: Vec::new(),
             depth_out_idx: None,
+            sample_mask_out_idx: None,
             max_out_idx: 0,
             res_targets: [ResTarget::Tex2d; 32],
             res_ret_types: ["FLOAT"; 32],
@@ -440,6 +560,8 @@ impl TranslateCtx {
             sampler_pairs: Vec::new(),
             clip_count: 0,
             cull_count: 0,
+            input_clip_count: 0,
+            input_cull_count: 0,
         }
     }
 
@@ -513,6 +635,26 @@ impl TranslateCtx {
         idx
     }
 
+    fn get_or_alloc_sample_mask_out(&mut self) -> u32 {
+        if let Some(idx) = self.sample_mask_out_idx {
+            return idx;
+        }
+        let idx = self.max_out_idx.saturating_add(1);
+        self.max_out_idx = idx;
+        self.sample_mask_out_idx = Some(idx);
+        idx
+    }
+
+    fn record_pc_out(&mut self, reg_idx: u32, target: PcOutTarget) {
+        for (existing_reg, existing_target) in &mut self.pc_out_targets {
+            if *existing_reg == reg_idx {
+                *existing_target = target;
+                return;
+            }
+        }
+        self.pc_out_targets.push((reg_idx, target));
+    }
+
     fn lookup_xtemp(&self, x_idx: u32) -> Option<&IndexableTempInfo> {
         for (k, info) in &self.xtemps {
             if *k == x_idx {
@@ -540,6 +682,7 @@ struct RelIndex {
 #[derive(Debug, Clone)]
 struct DecodedOperand {
     reg_type: u32,
+    index_dim: u8,
     index: u32,
     secondary_index: u32,
     rel_dim0: Option<RelIndex>,
@@ -560,32 +703,112 @@ impl DecodedOperand {
     fn materialize_base(&self, ctx: &mut TranslateCtx, body: &mut String) -> String {
         match self.reg_type {
             sm_reg::TEMP => format!("TEMP[{}]", self.index),
-            sm_reg::INPUT => {
-                if let Some(sv_idx) = ctx.lookup_sv_for_input(self.index) {
-                    format!("SV[{sv_idx}]")
-                } else if let Some(rel) = &self.rel_dim0 {
-                    ctx.use_addr = true;
-                    writeln!(body, "  0: UARL ADDR[0].x, {}", rel.reg_expr).ok();
-                    if self.index == 0 {
-                        "IN[ADDR[0].x]".to_string()
+            sm_reg::INPUT | sm_reg::INPUT_CONTROL_POINT => {
+                if self.index_dim >= 2
+                    && matches!(
+                        ctx.stage,
+                        PipeShaderType::TessCtrl
+                            | PipeShaderType::TessEval
+                            | PipeShaderType::Geometry
+                    )
+                {
+                    if let Some(rel) = &self.rel_dim0 {
+                        ctx.use_addr = true;
+                        if self.index == 0 {
+                            writeln!(body, "  0: UARL ADDR[0].x, {}", rel.reg_expr).ok();
+                        } else {
+                            let off_imm = ctx.add_imm_raw([self.index; 4], true);
+                            let sc2 = ctx.scratch2;
+                            writeln!(
+                                body,
+                                "  0: UADD TEMP[{sc2}].x, {}, IMM[{off_imm}].xxxx",
+                                rel.reg_expr
+                            )
+                            .ok();
+                            writeln!(body, "  0: UARL ADDR[0].x, TEMP[{sc2}].xxxx").ok();
+                        }
+                        format!("IN[ADDR[0].x][{}]", self.secondary_index)
                     } else {
-                        format!("IN[ADDR[0].x+{}]", self.index)
+                        format!("IN[{}][{}]", self.index, self.secondary_index)
+                    }
+                } else if self.reg_type == sm_reg::INPUT {
+                    if let Some(sv_idx) = ctx.lookup_sv_for_input(self.index) {
+                        format!("SV[{sv_idx}]")
+                    } else if let Some(rel) = &self.rel_dim0 {
+                        ctx.use_addr = true;
+                        writeln!(body, "  0: UARL ADDR[0].x, {}", rel.reg_expr).ok();
+                        if self.index == 0 {
+                            "IN[ADDR[0].x]".to_string()
+                        } else {
+                            format!("IN[ADDR[0].x+{}]", self.index)
+                        }
+                    } else {
+                        format!("IN[{}]", self.index)
                     }
                 } else {
                     format!("IN[{}]", self.index)
                 }
             }
-            sm_reg::OUTPUT => {
-                if self.index > ctx.max_out_idx {
-                    ctx.max_out_idx = self.index;
+            sm_reg::OUTPUT_CONTROL_POINT => {
+                if self.index_dim >= 2 {
+                    if let Some(rel) = &self.rel_dim0 {
+                        ctx.use_addr = true;
+                        writeln!(body, "  0: UARL ADDR[0].x, {}", rel.reg_expr).ok();
+                        format!("OUT[ADDR[0].x][{}]", self.secondary_index)
+                    } else {
+                        format!("OUT[{}][{}]", self.index, self.secondary_index)
+                    }
+                } else {
+                    format!("OUT[{}]", self.index)
                 }
-                format!("OUT[{}]", self.index)
+            }
+            sm_reg::OUTPUT => {
+                if ctx.stage == PipeShaderType::TessCtrl
+                    && matches!(ctx.hs_phase, HsPhase::Fork | HsPhase::Join)
+                    && ctx.pc_out_count > 0
+                {
+                    let base = ctx.pc_base_temp;
+                    let arr_id = ctx.pc_array_id;
+                    if let Some(rel) = &self.rel_dim0 {
+                        ctx.use_addr = true;
+                        writeln!(body, "  0: UARL ADDR[0].x, {}", rel.reg_expr).ok();
+                        let off = base + self.index;
+                        format!("TEMP[ADDR[0].x+{off}]({arr_id})")
+                    } else {
+                        let clamped = self.index.min(ctx.pc_out_count.saturating_sub(1));
+                        format!("TEMP[{}]", base + clamped)
+                    }
+                } else {
+                    if self.index > ctx.max_out_idx {
+                        ctx.max_out_idx = self.index;
+                    }
+                    format!("OUT[{}]", self.index)
+                }
             }
             sm_reg::OUTPUT_DEPTH
             | sm_reg::OUTPUT_DEPTH_GREATER_EQUAL
             | sm_reg::OUTPUT_DEPTH_LESS_EQUAL => {
                 let d_idx = ctx.get_or_alloc_depth_out();
                 format!("OUT[{d_idx}]")
+            }
+            sm_reg::OUTPUT_COVERAGE_MASK => {
+                let m_idx = ctx.get_or_alloc_sample_mask_out();
+                format!("OUT[{m_idx}]")
+            }
+            sm_reg::INPUT_COVERAGE_MASK => {
+                let sv = ctx.alloc_sv("SAMPLEMASK");
+                format!("SV[{sv}]")
+            }
+            sm_reg::OUTPUT_CONTROL_POINT_ID => {
+                let sv = ctx.alloc_sv("INVOCATIONID");
+                format!("SV[{sv}]")
+            }
+            sm_reg::INPUT_FORK_INSTANCE_ID | sm_reg::INPUT_JOIN_INSTANCE_ID => {
+                format!("TEMP[{}]", ctx.fork_inst_temp)
+            }
+            sm_reg::INPUT_DOMAIN_POINT => {
+                let sv = ctx.alloc_sv("TESSCOORD");
+                format!("SV[{sv}]")
             }
             sm_reg::IMMEDIATE32 => format!("IMM[{}]", self.index),
             sm_reg::SAMPLER => format!("SAMP[{}]", self.index),
@@ -735,7 +958,19 @@ impl DecodedOperand {
     }
 }
 
-fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTranslateError> {
+fn lookup_input_sv(input_sys_values: &[(u32, u32)], reg: u32) -> u32 {
+    for &(r, sv) in input_sys_values {
+        if r == reg {
+            return sv;
+        }
+    }
+    0
+}
+
+fn translate_sm_tokens(
+    tokens: &[u32],
+    input_sys_values: &[(u32, u32)],
+) -> Result<TranslatedShader, ShaderTranslateError> {
     if tokens.len() < 2 {
         return Err(ShaderTranslateError::InvalidTokenStream);
     }
@@ -759,10 +994,19 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
     let limit = declared_len.min(tokens.len());
     let mut ctx = TranslateCtx::new(stage);
 
-    // Pass 1: Pre-scan declarations (`DCL_TEMPS`, `DCL_INDEXABLE_TEMP`, `CUSTOMDATA` ICB)
-    // so scratch TEMPs, indexable TEMP arrays, and ICB arrays get non-overlapping TEMP indices!
+    let mut tcs_vertices_out = 1u32;
+    let mut tes_prim_mode = 4u32; // PIPE_PRIM_TRIANGLES
+    let mut tes_spacing = 2u32; // PIPE_TESS_SPACING_EQUAL
+    let mut tes_vertex_order_cw = 1u32;
+    let mut tes_point_mode = false;
+    let mut has_hs_join_phase = false;
+
+    // Pass 1: Pre-scan declarations (`DCL_TEMPS`, `DCL_INDEXABLE_TEMP`, `CUSTOMDATA` ICB,
+    // and tessellation properties / patch-constant output register count) so scratch TEMPs,
+    // indexable TEMP arrays, patch-constant arrays, and ICB arrays never overlap.
     {
         let mut scan_pos = 2usize;
+        let mut scan_phase = HsPhase::None;
         while scan_pos < limit {
             let op_tok = tokens[scan_pos];
             let opcode = op_tok & 0x7ff;
@@ -782,6 +1026,51 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
             scan_pos += inst_len;
 
             match opcode {
+                sm_opcode::HS_DECLS => scan_phase = HsPhase::Decls,
+                sm_opcode::HS_CONTROL_POINT_PHASE => scan_phase = HsPhase::ControlPoint,
+                sm_opcode::HS_FORK_PHASE => scan_phase = HsPhase::Fork,
+                sm_opcode::HS_JOIN_PHASE => {
+                    scan_phase = HsPhase::Join;
+                    has_hs_join_phase = true;
+                }
+                sm_opcode::DCL_OUTPUT_CONTROL_POINT_COUNT => {
+                    tcs_vertices_out = ((op_tok >> 11) & 0x3f).max(1);
+                }
+                sm_opcode::DCL_TESS_DOMAIN => {
+                    tes_prim_mode = match (op_tok >> 11) & 0x3 {
+                        1 => 1, // PIPE_PRIM_LINES (isolines)
+                        2 => 4, // PIPE_PRIM_TRIANGLES
+                        3 => 7, // PIPE_PRIM_QUADS
+                        _ => 4,
+                    };
+                }
+                sm_opcode::DCL_TESS_PARTITIONING => {
+                    tes_spacing = match (op_tok >> 11) & 0x7 {
+                        3 => 0, // PIPE_TESS_SPACING_FRACTIONAL_ODD
+                        4 => 1, // PIPE_TESS_SPACING_FRACTIONAL_EVEN
+                        _ => 2, // PIPE_TESS_SPACING_EQUAL (integer / pow2)
+                    };
+                }
+                sm_opcode::DCL_TESS_OUTPUT_PRIMITIVE => {
+                    match (op_tok >> 11) & 0x7 {
+                        1 => tes_point_mode = true,
+                        4 => tes_vertex_order_cw = 0, // triangle_ccw
+                        _ => tes_vertex_order_cw = 1, // triangle_cw
+                    }
+                }
+                sm_opcode::DCL_OUTPUT | sm_opcode::DCL_OUTPUT_SIV | sm_opcode::DCL_OUTPUT_SGV
+                    if stage == PipeShaderType::TessCtrl
+                        && matches!(scan_phase, HsPhase::Fork | HsPhase::Join) =>
+                {
+                    if let Some((op, _)) = decode_operand(inst, 1, &mut ctx, false) {
+                        if op.reg_type == sm_reg::OUTPUT {
+                            let need = op.index.saturating_add(1).min(32);
+                            if need > ctx.pc_out_count {
+                                ctx.pc_out_count = need;
+                            }
+                        }
+                    }
+                }
                 sm_opcode::DCL_TEMPS => {
                     if inst.len() >= 2 && inst[1] > ctx.num_temps_declared {
                         ctx.num_temps_declared = inst[1];
@@ -826,15 +1115,28 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
     // Assign non-overlapping TEMP ranges:
     //   [0 .. num_temps_declared)       -> shader's r0..rN
     //   [scratch0..scratch2]            -> 3 internal scratch registers
+    //   [fork_inst_temp]                -> TCS fork/join loop counter (if TessCtrl)
     //   [xtemp arrays ...]              -> each DCL_INDEXABLE_TEMP as TEMP(array_id)
-    //   [icb_base_temp .. +icb.len()]   -> DCL_IMMEDIATE_CONSTANT_BUFFER as TEMP(99)
+    //   [pc_base_temp .. +pc_out_count] -> TCS patch-constant TEMP array
+    //   [icb_base_temp .. +icb.len()]   -> DCL_IMMEDIATE_CONSTANT_BUFFER as TEMP(array_id)
     ctx.scratch0 = ctx.num_temps_declared;
     ctx.scratch1 = ctx.num_temps_declared + 1;
     ctx.scratch2 = ctx.num_temps_declared + 2;
     let mut next_temp = ctx.num_temps_declared + 3;
+    if stage == PipeShaderType::TessCtrl {
+        ctx.fork_inst_temp = next_temp;
+        next_temp += 1;
+    }
+    let total_plain_temps = next_temp;
     for (_, info) in &mut ctx.xtemps {
         info.base_temp = next_temp;
         next_temp += info.len;
+    }
+    if ctx.pc_out_count > 0 {
+        ctx.pc_base_temp = next_temp;
+        ctx.pc_array_id = ctx.next_xtemp_array_id;
+        ctx.next_xtemp_array_id += 1;
+        next_temp += ctx.pc_out_count;
     }
     ctx.icb_base_temp = next_temp;
     ctx.icb_array_id = ctx.next_xtemp_array_id;
@@ -844,10 +1146,24 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
     let mut body = String::new();
 
     writeln!(&mut decls, "{header_tag}").ok();
-    if stage == PipeShaderType::Fragment {
-        // Direct3D 11 SV_Position uses upper-left origin and half-integer pixel centers (0.5, 0.5).
-        writeln!(&mut decls, "PROPERTY FS_COORD_ORIGIN UPPER_LEFT").ok();
-        writeln!(&mut decls, "PROPERTY FS_COORD_PIXEL_CENTER HALF_INTEGER").ok();
+    match stage {
+        PipeShaderType::Fragment => {
+            // Direct3D 11 SV_Position uses upper-left origin and half-integer pixel centers (0.5, 0.5).
+            writeln!(&mut decls, "PROPERTY FS_COORD_ORIGIN UPPER_LEFT").ok();
+            writeln!(&mut decls, "PROPERTY FS_COORD_PIXEL_CENTER HALF_INTEGER").ok();
+        }
+        PipeShaderType::TessCtrl => {
+            writeln!(&mut decls, "PROPERTY TCS_VERTICES_OUT {tcs_vertices_out}").ok();
+        }
+        PipeShaderType::TessEval => {
+            writeln!(&mut decls, "PROPERTY TES_PRIM_MODE {tes_prim_mode}").ok();
+            writeln!(&mut decls, "PROPERTY TES_SPACING {tes_spacing}").ok();
+            writeln!(&mut decls, "PROPERTY TES_VERTEX_ORDER_CW {tes_vertex_order_cw}").ok();
+            if tes_point_mode {
+                writeln!(&mut decls, "PROPERTY TES_POINT_MODE 1").ok();
+            }
+        }
+        _ => {}
     }
 
     // Populate ICB temp array at entry of shader if `DCL_IMMEDIATE_CONSTANT_BUFFER` was present.
@@ -862,6 +1178,10 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
     let mut pos = 2usize;
     let mut emitted_ops = 0u32;
     let mut cf_depth = 0u32;
+    let mut in_fork_guard = false;
+    let mut in_fork_loop = false;
+    let mut has_cp_phase = false;
+    let mut emitted_barrier = false;
 
     while pos < limit {
         let op_tok = tokens[pos];
@@ -912,18 +1232,127 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
             | sm_opcode::DCL_GS_INPUT_PRIMITIVE
             | sm_opcode::DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY
             | sm_opcode::DCL_MAX_OUTPUT_VERTEX_COUNT
+            | sm_opcode::DCL_INPUT_CONTROL_POINT_COUNT
+            | sm_opcode::DCL_OUTPUT_CONTROL_POINT_COUNT
+            | sm_opcode::DCL_TESS_DOMAIN
+            | sm_opcode::DCL_TESS_PARTITIONING
+            | sm_opcode::DCL_TESS_OUTPUT_PRIMITIVE
+            | sm_opcode::DCL_HS_MAX_TESSFACTOR
             | sm_opcode::DCL_TGSM_RAW
             | sm_opcode::DCL_TGSM_STRUCTURED
             | sm_opcode::SYNC => {}
 
+            sm_opcode::HS_DECLS => {
+                ctx.hs_phase = HsPhase::Decls;
+            }
+            sm_opcode::HS_CONTROL_POINT_PHASE => {
+                ctx.hs_phase = HsPhase::ControlPoint;
+                has_cp_phase = true;
+            }
+            sm_opcode::HS_FORK_PHASE | sm_opcode::HS_JOIN_PHASE => {
+                if in_fork_loop {
+                    let one_imm = ctx.add_imm_raw([1, 1, 1, 1], true);
+                    let ft = ctx.fork_inst_temp;
+                    writeln!(
+                        &mut body,
+                        "  0: UADD TEMP[{ft}].x, TEMP[{ft}].xxxx, IMM[{one_imm}].xxxx\n  0: ENDLOOP"
+                    )
+                    .ok();
+                    in_fork_loop = false;
+                }
+                if opcode == sm_opcode::HS_JOIN_PHASE && has_cp_phase && !emitted_barrier && !in_fork_guard {
+                    writeln!(&mut body, "  0: BARRIER").ok();
+                    emitted_barrier = true;
+                } else if has_hs_join_phase && has_cp_phase && !emitted_barrier && !in_fork_guard {
+                    writeln!(&mut body, "  0: BARRIER").ok();
+                    emitted_barrier = true;
+                }
+                if !in_fork_guard {
+                    let inv_sv = ctx.alloc_sv("INVOCATIONID");
+                    let zero = ctx.zero_imm();
+                    let sc2 = ctx.scratch2;
+                    writeln!(
+                        &mut body,
+                        "  0: USEQ TEMP[{sc2}].x, SV[{inv_sv}].xxxx, IMM[{zero}].xxxx\n  0: UIF TEMP[{sc2}].xxxx"
+                    )
+                    .ok();
+                    in_fork_guard = true;
+                }
+                ctx.hs_phase = if opcode == sm_opcode::HS_JOIN_PHASE {
+                    HsPhase::Join
+                } else {
+                    HsPhase::Fork
+                };
+            }
+            sm_opcode::DCL_HS_FORK_PHASE_INSTANCE_COUNT
+            | sm_opcode::DCL_HS_JOIN_PHASE_INSTANCE_COUNT => {
+                let count = inst.get(op_idx).copied().unwrap_or(1);
+                if count > 1 && stage == PipeShaderType::TessCtrl {
+                    let zero = ctx.zero_imm();
+                    let lim_imm = ctx.add_imm_raw([count, count, count, count], true);
+                    let ft = ctx.fork_inst_temp;
+                    let sc2 = ctx.scratch2;
+                    writeln!(
+                        &mut body,
+                        "  0: MOV TEMP[{ft}].x, IMM[{zero}].xxxx\n  0: BGNLOOP\n  0: USGE TEMP[{sc2}].x, TEMP[{ft}].xxxx, IMM[{lim_imm}].xxxx\n  0: UIF TEMP[{sc2}].xxxx\n  0: BRK\n  0: ENDIF"
+                    )
+                    .ok();
+                    in_fork_loop = true;
+                }
+            }
+
             sm_opcode::DCL_INPUT => {
                 if let Some((op, _)) = decode_operand(inst, op_idx, &mut ctx, false) {
-                    if op.reg_type == sm_reg::INPUT && op.index < 64 {
-                        let bit = 1u64 << op.index;
-                        if (ctx.declared_in_mask & bit) == 0 {
-                            ctx.declared_in_mask |= bit;
-                            writeln!(&mut io_decls, "DCL IN[{}]", op.index).ok();
+                    match op.reg_type {
+                        sm_reg::INPUT_COVERAGE_MASK => {
+                            let _ = ctx.alloc_sv("SAMPLEMASK");
                         }
+                        sm_reg::OUTPUT_CONTROL_POINT_ID => {
+                            let _ = ctx.alloc_sv("INVOCATIONID");
+                        }
+                        sm_reg::INPUT_DOMAIN_POINT => {
+                            let _ = ctx.alloc_sv("TESSCOORD");
+                        }
+                        sm_reg::INPUT | sm_reg::INPUT_CONTROL_POINT => {
+                            let is_2d_stage = matches!(
+                                stage,
+                                PipeShaderType::TessCtrl
+                                    | PipeShaderType::TessEval
+                                    | PipeShaderType::Geometry
+                            );
+                            let attr = if is_2d_stage && op.index_dim >= 2 {
+                                op.secondary_index
+                            } else {
+                                op.index
+                            };
+                            if attr < 64 {
+                                let bit = 1u64 << attr;
+                                if (ctx.declared_in_mask & bit) == 0 {
+                                    ctx.declared_in_mask |= bit;
+                                    if is_2d_stage {
+                                        let sv = lookup_input_sv(input_sys_values, attr);
+                                        let sem = match sv {
+                                            sm_sv::POSITION => "POSITION".to_string(),
+                                            sm_sv::CLIP_DISTANCE => {
+                                                let c = ctx.input_clip_count;
+                                                ctx.input_clip_count += 1;
+                                                format!("CLIPDIST[{c}]")
+                                            }
+                                            sm_sv::CULL_DISTANCE => {
+                                                let c = ctx.input_cull_count;
+                                                ctx.input_cull_count += 1;
+                                                format!("CULLDIST[{c}]")
+                                            }
+                                            _ => format!("GENERIC[{attr}]"),
+                                        };
+                                        writeln!(&mut io_decls, "DCL IN[][{attr}], {sem}").ok();
+                                    } else {
+                                        writeln!(&mut io_decls, "DCL IN[{attr}]").ok();
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1031,28 +1460,43 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                             | sm_reg::OUTPUT_DEPTH_LESS_EQUAL
                     ) {
                         let _ = ctx.get_or_alloc_depth_out();
+                    } else if op.reg_type == sm_reg::OUTPUT_COVERAGE_MASK {
+                        let _ = ctx.get_or_alloc_sample_mask_out();
                     } else if op.reg_type == sm_reg::OUTPUT {
-                        if op.index > ctx.max_out_idx {
-                            ctx.max_out_idx = op.index;
-                        }
-                        if op.index < 64 && (ctx.declared_out_mask & (1u64 << op.index)) == 0 {
-                            ctx.declared_out_mask |= 1u64 << op.index;
-                            if stage == PipeShaderType::Fragment {
-                                writeln!(
-                                    &mut io_decls,
-                                    "DCL OUT[{}], COLOR[{}]",
-                                    op.index, op.index
-                                )
-                                .ok();
-                            } else {
-                                // Use exact register index `op.index` for GENERIC[op.index] so VS OUT[k]
-                                // matches PS IN[k] even if SV_Position is not in o0!
-                                writeln!(
-                                    &mut io_decls,
-                                    "DCL OUT[{}], GENERIC[{}]",
-                                    op.index, op.index
-                                )
-                                .ok();
+                        if stage == PipeShaderType::TessCtrl
+                            && matches!(ctx.hs_phase, HsPhase::Fork | HsPhase::Join)
+                        {
+                            ctx.record_pc_out(op.index, PcOutTarget::Patch(op.index));
+                        } else {
+                            if op.index > ctx.max_out_idx {
+                                ctx.max_out_idx = op.index;
+                            }
+                            if op.index < 64 && (ctx.declared_out_mask & (1u64 << op.index)) == 0 {
+                                ctx.declared_out_mask |= 1u64 << op.index;
+                                if stage == PipeShaderType::Fragment {
+                                    writeln!(
+                                        &mut io_decls,
+                                        "DCL OUT[{}], COLOR[{}]",
+                                        op.index, op.index
+                                    )
+                                    .ok();
+                                } else if stage == PipeShaderType::TessCtrl {
+                                    writeln!(
+                                        &mut io_decls,
+                                        "DCL OUT[][{}], GENERIC[{}]",
+                                        op.index, op.index
+                                    )
+                                    .ok();
+                                } else {
+                                    // Use exact register index `op.index` for GENERIC[op.index] so VS OUT[k]
+                                    // matches PS IN[k] even if SV_Position is not in o0!
+                                    writeln!(
+                                        &mut io_decls,
+                                        "DCL OUT[{}], GENERIC[{}]",
+                                        op.index, op.index
+                                    )
+                                    .ok();
+                                }
                             }
                         }
                     }
@@ -1061,32 +1505,57 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
             sm_opcode::DCL_OUTPUT_SIV | sm_opcode::DCL_OUTPUT_SGV => {
                 if let Some((op, next_idx)) = decode_operand(inst, op_idx, &mut ctx, false) {
                     let sv = inst.get(next_idx).copied().unwrap_or(0);
-                    if op.index > ctx.max_out_idx {
-                        ctx.max_out_idx = op.index;
-                    }
-                    if op.index < 64 && (ctx.declared_out_mask & (1u64 << op.index)) == 0 {
-                        ctx.declared_out_mask |= 1u64 << op.index;
-                        let sem = if stage == PipeShaderType::Fragment {
-                            "COLOR[0]".to_string()
-                        } else {
-                            match sv {
-                                sm_sv::POSITION => "POSITION".to_string(),
-                                sm_sv::CLIP_DISTANCE => {
-                                    let c = ctx.clip_count;
-                                    ctx.clip_count += 1;
-                                    format!("CLIPDIST[{c}]")
-                                }
-                                sm_sv::CULL_DISTANCE => {
-                                    let c = ctx.cull_count;
-                                    ctx.cull_count += 1;
-                                    format!("CULLDIST[{c}]")
-                                }
-                                sm_sv::RENDER_TARGET_ARRAY_INDEX => "LAYER".to_string(),
-                                sm_sv::VIEWPORT_ARRAY_INDEX => "VIEWPORT_INDEX".to_string(),
-                                _ => format!("GENERIC[{}]", op.index),
-                            }
+                    if stage == PipeShaderType::TessCtrl
+                        && matches!(ctx.hs_phase, HsPhase::Fork | HsPhase::Join)
+                    {
+                        let target = match sv {
+                            sm_sv::FINAL_TRI_U_EQ_0_EDGE_TESSFACTOR
+                            | sm_sv::FINAL_QUAD_U_EQ_0_EDGE_TESSFACTOR
+                            | sm_sv::FINAL_LINE_DENSITY_TESSFACTOR => PcOutTarget::TessOuter(0),
+                            sm_sv::FINAL_TRI_V_EQ_0_EDGE_TESSFACTOR
+                            | sm_sv::FINAL_QUAD_V_EQ_0_EDGE_TESSFACTOR
+                            | sm_sv::FINAL_LINE_DETAIL_TESSFACTOR => PcOutTarget::TessOuter(1),
+                            sm_sv::FINAL_TRI_W_EQ_0_EDGE_TESSFACTOR
+                            | sm_sv::FINAL_QUAD_U_EQ_1_EDGE_TESSFACTOR => PcOutTarget::TessOuter(2),
+                            sm_sv::FINAL_QUAD_V_EQ_1_EDGE_TESSFACTOR => PcOutTarget::TessOuter(3),
+                            sm_sv::FINAL_TRI_INSIDE_TESSFACTOR
+                            | sm_sv::FINAL_QUAD_U_INSIDE_TESSFACTOR => PcOutTarget::TessInner(0),
+                            sm_sv::FINAL_QUAD_V_INSIDE_TESSFACTOR => PcOutTarget::TessInner(1),
+                            _ => PcOutTarget::Patch(op.index),
                         };
-                        writeln!(&mut io_decls, "DCL OUT[{}], {sem}", op.index).ok();
+                        ctx.record_pc_out(op.index, target);
+                    } else {
+                        if op.index > ctx.max_out_idx {
+                            ctx.max_out_idx = op.index;
+                        }
+                        if op.index < 64 && (ctx.declared_out_mask & (1u64 << op.index)) == 0 {
+                            ctx.declared_out_mask |= 1u64 << op.index;
+                            let sem = if stage == PipeShaderType::Fragment {
+                                "COLOR[0]".to_string()
+                            } else {
+                                match sv {
+                                    sm_sv::POSITION => "POSITION".to_string(),
+                                    sm_sv::CLIP_DISTANCE => {
+                                        let c = ctx.clip_count;
+                                        ctx.clip_count += 1;
+                                        format!("CLIPDIST[{c}]")
+                                    }
+                                    sm_sv::CULL_DISTANCE => {
+                                        let c = ctx.cull_count;
+                                        ctx.cull_count += 1;
+                                        format!("CULLDIST[{c}]")
+                                    }
+                                    sm_sv::RENDER_TARGET_ARRAY_INDEX => "LAYER".to_string(),
+                                    sm_sv::VIEWPORT_ARRAY_INDEX => "VIEWPORT_INDEX".to_string(),
+                                    _ => format!("GENERIC[{}]", op.index),
+                                }
+                            };
+                            if stage == PipeShaderType::TessCtrl {
+                                writeln!(&mut io_decls, "DCL OUT[][{}], {sem}", op.index).ok();
+                            } else {
+                                writeln!(&mut io_decls, "DCL OUT[{}], {sem}", op.index).ok();
+                            }
+                        }
                     }
                 }
             }
@@ -1979,16 +2448,98 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                 emitted_ops += 1;
             }
             sm_opcode::RET => {
-                // Mid-shader `RET` (e.g., inside `IF`/`LOOP`/`SWITCH` or before remaining blocks)
-                // MUST emit TGSI `RET`, never `END` (which terminates `tgsi_text` parsing!).
-                if cf_depth > 0 || pos < limit {
-                    writeln!(&mut body, "  0: RET").ok();
+                if stage == PipeShaderType::TessCtrl {
+                    if cf_depth > 0 {
+                        writeln!(&mut body, "  0: RET").ok();
+                    } else if in_fork_loop {
+                        let one_imm = ctx.add_imm_raw([1, 1, 1, 1], true);
+                        let ft = ctx.fork_inst_temp;
+                        writeln!(
+                            &mut body,
+                            "  0: UADD TEMP[{ft}].x, TEMP[{ft}].xxxx, IMM[{one_imm}].xxxx\n  0: ENDLOOP"
+                        )
+                        .ok();
+                        in_fork_loop = false;
+                    }
                 } else {
-                    writeln!(&mut body, "  0: END").ok();
+                    // Mid-shader `RET` (e.g., inside `IF`/`LOOP`/`SWITCH` or before remaining blocks)
+                    // MUST emit TGSI `RET`, never `END` (which terminates `tgsi_text` parsing!).
+                    if cf_depth > 0 || pos < limit {
+                        writeln!(&mut body, "  0: RET").ok();
+                    } else {
+                        writeln!(&mut body, "  0: END").ok();
+                    }
                 }
                 emitted_ops += 1;
             }
             _ => {}
+        }
+    }
+
+    if stage == PipeShaderType::TessCtrl {
+        if in_fork_loop {
+            let one_imm = ctx.add_imm_raw([1, 1, 1, 1], true);
+            let ft = ctx.fork_inst_temp;
+            writeln!(
+                &mut body,
+                "  0: UADD TEMP[{ft}].x, TEMP[{ft}].xxxx, IMM[{one_imm}].xxxx\n  0: ENDLOOP"
+            )
+            .ok();
+        }
+        let mut tess_outer_out: Option<u32> = None;
+        let mut tess_inner_out: Option<u32> = None;
+        let mut patch_outs: Vec<(u32, u32)> = Vec::new();
+        for &(reg_idx, target) in &ctx.pc_out_targets {
+            let src_temp = ctx.pc_base_temp + reg_idx.min(ctx.pc_out_count.saturating_sub(1));
+            match target {
+                PcOutTarget::TessOuter(ch) => {
+                    let out_idx = match tess_outer_out {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = ctx.max_out_idx.saturating_add(1);
+                            ctx.max_out_idx = idx;
+                            tess_outer_out = Some(idx);
+                            writeln!(&mut io_decls, "DCL OUT[{idx}], TESSOUTER").ok();
+                            idx
+                        }
+                    };
+                    let comp = ['x', 'y', 'z', 'w'][(ch & 3) as usize];
+                    writeln!(
+                        &mut body,
+                        "  0: MOV OUT[{out_idx}].{comp}, TEMP[{src_temp}].xxxx"
+                    )
+                    .ok();
+                }
+                PcOutTarget::TessInner(ch) => {
+                    let out_idx = match tess_inner_out {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = ctx.max_out_idx.saturating_add(1);
+                            ctx.max_out_idx = idx;
+                            tess_inner_out = Some(idx);
+                            writeln!(&mut io_decls, "DCL OUT[{idx}], TESSINNER").ok();
+                            idx
+                        }
+                    };
+                    let comp = ['x', 'y'][(ch & 1) as usize];
+                    writeln!(
+                        &mut body,
+                        "  0: MOV OUT[{out_idx}].{comp}, TEMP[{src_temp}].xxxx"
+                    )
+                    .ok();
+                }
+                PcOutTarget::Patch(patch_id) => {
+                    let out_idx = ctx.max_out_idx.saturating_add(1);
+                    ctx.max_out_idx = out_idx;
+                    patch_outs.push((out_idx, patch_id));
+                    writeln!(&mut io_decls, "DCL OUT[{out_idx}], PATCH[{patch_id}]").ok();
+                    writeln!(&mut body, "  0: MOV OUT[{out_idx}], TEMP[{src_temp}]").ok();
+                }
+            }
+        }
+        let _ = patch_outs;
+        if in_fork_guard {
+            writeln!(&mut body, "  0: ENDIF").ok();
         }
     }
 
@@ -2002,6 +2553,9 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
     if let Some(d_idx) = ctx.depth_out_idx {
         // In Gallium TGSI fragment shaders, `gl_FragDepth` uses semantic `POSITION` (`.z`).
         writeln!(&mut decls, "DCL OUT[{d_idx}], POSITION").ok();
+    }
+    if let Some(m_idx) = ctx.sample_mask_out_idx {
+        writeln!(&mut decls, "DCL OUT[{m_idx}], SAMPLEMASK").ok();
     }
     for &(sv_idx, sem) in &ctx.sv_decls {
         writeln!(&mut decls, "DCL SV[{sv_idx}], {sem}").ok();
@@ -2024,8 +2578,7 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
         }
     }
 
-    // Declare scalar/vector TEMPs (r0..rN + 3 internal scratch TEMPs)
-    let total_plain_temps = ctx.num_temps_declared + 3;
+    // Declare scalar/vector TEMPs (r0..rN + scratch TEMPs + optional TCS fork loop temp)
     writeln!(&mut decls, "DCL TEMP[0..{}]", total_plain_temps - 1).ok();
 
     // Declare indexable TEMP arrays (`x0`, `x1`, ...)
@@ -2040,9 +2593,21 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
         .ok();
     }
 
+    // Declare TCS patch-constant TEMP array if present
+    if ctx.pc_out_count > 0 {
+        writeln!(
+            &mut decls,
+            "DCL TEMP[{}..{}], ARRAY({})",
+            ctx.pc_base_temp,
+            ctx.pc_base_temp + ctx.pc_out_count - 1,
+            ctx.pc_array_id
+        )
+        .ok();
+    }
+
     // Declare ICB array with the next sequential ArrayID (>= 1)
     if !ctx.icb_values.is_empty() {
-        let icb_array_id = ctx.next_xtemp_array_id;
+        let icb_array_id = ctx.icb_array_id;
         writeln!(
             &mut decls,
             "DCL TEMP[{}..{}], ARRAY({icb_array_id})",
@@ -2247,6 +2812,7 @@ fn decode_operand(
         return Some((
             DecodedOperand {
                 reg_type,
+                index_dim: 0,
                 index: imm_idx,
                 secondary_index: 0,
                 rel_dim0: None,
@@ -2268,6 +2834,7 @@ fn decode_operand(
         return Some((
             DecodedOperand {
                 reg_type: sm_reg::IMMEDIATE32,
+                index_dim: 0,
                 index: z,
                 secondary_index: 0,
                 rel_dim0: None,
@@ -2307,6 +2874,7 @@ fn decode_operand(
     Some((
         DecodedOperand {
             reg_type,
+            index_dim: index_dim as u8,
             index,
             secondary_index,
             rel_dim0,
@@ -2546,4 +3114,235 @@ pub fn build_sample_color_ps_dxbc() -> Vec<u8> {
     ];
     toks[1] = toks.len() as u32;
     wrap_sm_tokens_in_dxbc(&toks)
+}
+
+#[cfg(test)]
+mod tess_and_coverage_tests {
+    use super::*;
+
+    #[test]
+    fn translates_input_coverage_mask_to_samplemask_sv() {
+        let op = |code: u32, len: u32| -> u32 { (code & 0x7ff) | ((len & 0x7f) << 24) };
+        let dst_reg = |reg_type: u32, mask: u32| -> u32 {
+            2 | (0 << 2) | ((mask & 0xf) << 4) | ((reg_type & 0xff) << 12) | (1 << 20)
+        };
+        // 0-dim scalar operand for vCoverage (sm_reg::INPUT_COVERAGE_MASK = 35)
+        let cov_op = 1 | ((sm_reg::INPUT_COVERAGE_MASK & 0xff) << 12);
+        let mut toks = vec![
+            ((PROG_PIXEL as u32) << 16) | (5 << 4),
+            0,
+            op(sm_opcode::DCL_INPUT, 2),
+            cov_op,
+            op(sm_opcode::DCL_OUTPUT, 3),
+            dst_reg(sm_reg::OUTPUT, 0x1),
+            0,
+            op(sm_opcode::MOV, 4),
+            dst_reg(sm_reg::OUTPUT, 0x1),
+            0,
+            cov_op,
+            op(sm_opcode::RET, 1),
+        ];
+        toks[1] = toks.len() as u32;
+        let dxbc = wrap_sm_tokens_in_dxbc(&toks);
+        let res = translate_dxbc_to_tgsi(&dxbc).expect("vCoverage PS must translate");
+        assert!(res.tgsi_text.contains("DCL SV[0], SAMPLEMASK"), "{}", res.tgsi_text);
+        assert!(res.tgsi_text.contains("MOV OUT[0].x, SV[0]"), "{}", res.tgsi_text);
+    }
+
+    #[test]
+    fn translates_sm5_hull_and_domain_shaders_with_tess_properties() {
+        let op = |code: u32, len: u32| -> u32 { (code & 0x7ff) | ((len & 0x7f) << 24) };
+        let dst_1d = |reg_type: u32, mask: u32| -> u32 {
+            2 | (0 << 2) | ((mask & 0xf) << 4) | ((reg_type & 0xff) << 12) | (1 << 20)
+        };
+        let imm_f = |f: f32| -> [u32; 2] { [1 | ((sm_reg::IMMEDIATE32 & 0xff) << 12), f.to_bits()] };
+        let inv_id = 1 | ((sm_reg::OUTPUT_CONTROL_POINT_ID & 0xff) << 12);
+        let domain_op = 2 | (1 << 2) | (0xE4 << 4) | ((sm_reg::INPUT_DOMAIN_POINT & 0xff) << 12);
+
+        // Minimal Hull Shader (5 control points, tri domain, fork phase writing TESSOUTER + TESSINNER)
+        let mut hs = vec![
+            ((PROG_HULL as u32) << 16) | (5 << 4),
+            0,
+            op(sm_opcode::HS_DECLS, 1),
+            op(sm_opcode::DCL_OUTPUT_CONTROL_POINT_COUNT, 1) | (5 << 11),
+            op(sm_opcode::DCL_TESS_DOMAIN, 1) | (2 << 11),
+            op(sm_opcode::HS_CONTROL_POINT_PHASE, 1),
+            op(sm_opcode::DCL_INPUT, 2),
+            inv_id,
+            op(sm_opcode::DCL_OUTPUT, 3),
+            dst_1d(sm_reg::OUTPUT, 0x3),
+            0,
+            op(sm_opcode::RET, 1),
+            op(sm_opcode::HS_FORK_PHASE, 1),
+            op(sm_opcode::DCL_OUTPUT_SIV, 4),
+            dst_1d(sm_reg::OUTPUT, 0x1),
+            0,
+            sm_sv::FINAL_TRI_U_EQ_0_EDGE_TESSFACTOR,
+            op(sm_opcode::DCL_OUTPUT_SIV, 4),
+            dst_1d(sm_reg::OUTPUT, 0x1),
+            1,
+            sm_sv::FINAL_TRI_INSIDE_TESSFACTOR,
+            op(sm_opcode::MOV, 5),
+            dst_1d(sm_reg::OUTPUT, 0x1),
+            0,
+            imm_f(4.0)[0],
+            imm_f(4.0)[1],
+            op(sm_opcode::MOV, 5),
+            dst_1d(sm_reg::OUTPUT, 0x1),
+            1,
+            imm_f(2.0)[0],
+            imm_f(2.0)[1],
+            op(sm_opcode::RET, 1),
+        ];
+        hs[1] = hs.len() as u32;
+        let hs_res = translate_dxbc_to_tgsi(&wrap_sm_tokens_in_dxbc(&hs)).expect("HS must translate");
+        assert!(hs_res.tgsi_text.contains("TESS_CTRL\n"), "{}", hs_res.tgsi_text);
+        assert!(hs_res.tgsi_text.contains("PROPERTY TCS_VERTICES_OUT 5"), "{}", hs_res.tgsi_text);
+        assert!(hs_res.tgsi_text.contains("DCL OUT[][0], GENERIC[0]"), "{}", hs_res.tgsi_text);
+        assert!(hs_res.tgsi_text.contains("TESSOUTER"), "{}", hs_res.tgsi_text);
+        assert!(hs_res.tgsi_text.contains("TESSINNER"), "{}", hs_res.tgsi_text);
+        assert!(hs_res.tgsi_text.contains("DCL SV[0], INVOCATIONID"), "{}", hs_res.tgsi_text);
+
+        // Minimal Domain Shader (tri domain, reading vDomain -> TESSCOORD)
+        let mut ds = vec![
+            ((PROG_DOMAIN as u32) << 16) | (5 << 4),
+            0,
+            op(sm_opcode::DCL_TESS_DOMAIN, 1) | (2 << 11),
+            op(sm_opcode::DCL_INPUT, 2),
+            domain_op,
+            op(sm_opcode::DCL_OUTPUT_SIV, 4),
+            dst_1d(sm_reg::OUTPUT, 0xf),
+            0,
+            sm_sv::POSITION,
+            op(sm_opcode::MOV, 4),
+            dst_1d(sm_reg::OUTPUT, 0xf),
+            0,
+            domain_op,
+            op(sm_opcode::RET, 1),
+        ];
+        ds[1] = ds.len() as u32;
+        let ds_res = translate_dxbc_to_tgsi(&wrap_sm_tokens_in_dxbc(&ds)).expect("DS must translate");
+        assert!(ds_res.tgsi_text.contains("TESS_EVAL\n"), "{}", ds_res.tgsi_text);
+        assert!(ds_res.tgsi_text.contains("PROPERTY TES_PRIM_MODE 4"), "{}", ds_res.tgsi_text);
+        assert!(ds_res.tgsi_text.contains("DCL SV[0], TESSCOORD"), "{}", ds_res.tgsi_text);
+        assert!(ds_res.tgsi_text.contains("MOV OUT[0], SV[0]"), "{}", ds_res.tgsi_text);
+    }
+
+    #[test]
+    fn optional_live_dxbc_virgl_verification() {
+        let Ok(dir) = std::env::var("VIOGPU_LIVE_DXBC_DIR") else {
+            return;
+        };
+        let Some((transport, _)) = crate::transport::D3dkmtTransport::open_first_viogpu() else {
+            return;
+        };
+        let mut dev = crate::d3d11_umd::UmdDevice::new(Box::new(transport))
+            .expect("open live UmdDevice");
+        let mut handles = Vec::new();
+        for name in [
+            "ell_vs_1.dxbc",
+            "ell_hs.dxbc",
+            "ell_ds.dxbc",
+            "ell_ps_2.dxbc",
+            "ell_vs_3.dxbc",
+            "ell_ps_4.dxbc",
+        ] {
+            let path = format!("{dir}\\{name}");
+            let bytes = std::fs::read(&path).expect("read captured dxbc");
+            let tr = translate_dxbc_to_tgsi(&bytes).expect("translate captured dxbc");
+            println!("=== {name} ===\n{}", tr.tgsi_text);
+            let h = dev.create_shader_from_dxbc(&bytes).expect("create shader");
+            assert_ne!(h, 0);
+            handles.push(h);
+        }
+        // Actually bind and execute a 5-control-point PATCH draw (`VS + TCS + TES + FS`) to force
+        // QEMU virglrenderer to compile & link all 4 GLSL stages via `glLinkProgram`!
+        let cov_rt = dev
+            .create_texture_2d(
+                64,
+                64,
+                virtio_gpu_proto::format::DxgiFormat::R16Uint,
+                virtio_gpu_proto::format::PipeBindFlags::RENDER_TARGET
+                    | virtio_gpu_proto::format::PipeBindFlags::SAMPLER_VIEW,
+            )
+            .expect("create R16_UINT rt");
+        let cov_rtv = dev.create_render_target_view(cov_rt, virtio_gpu_proto::format::DxgiFormat::R16Uint);
+        let vb = dev
+            .create_buffer(
+                256,
+                virtio_gpu_proto::format::PipeBindFlags::VERTEX_BUFFER,
+                Some(&[0u8; 256]),
+            )
+            .expect("create vb");
+        let cb = dev
+            .create_buffer(
+                4800,
+                virtio_gpu_proto::format::PipeBindFlags::CONSTANT_BUFFER,
+                Some(&[0u8; 4800]),
+            )
+            .expect("create cb");
+        let il = dev.create_input_layout(&[
+            virtio_gpu_proto::virgl::VirglVertexElement {
+                src_offset: 0,
+                instance_divisor: 0,
+                vertex_buffer_index: 0,
+                src_format: virtio_gpu_proto::format::PipeFormat::R32G32Float,
+            },
+            virtio_gpu_proto::virgl::VirglVertexElement {
+                src_offset: 8,
+                instance_divisor: 0,
+                vertex_buffer_index: 0,
+                src_format: virtio_gpu_proto::format::PipeFormat::R16G16Sint,
+            },
+        ]);
+        dev.set_render_targets(&[cov_rtv], 0);
+        dev.set_viewport(0.0, 0.0, 64.0, 64.0);
+        dev.encoder.bind_object(virtio_gpu_proto::virgl::VirglObjectType::VertexElements, il);
+        dev.set_vertex_buffers(&[virtio_gpu_proto::virgl::VirglVertexBuffer {
+            stride: 12,
+            offset: 0,
+            res_handle: vb,
+        }]);
+        dev.encoder.set_uniform_buffer(PipeShaderType::Vertex, 1, 0, 4800, cb);
+        dev.encoder.bind_shader(handles[0], PipeShaderType::Vertex);
+        dev.encoder.bind_shader(handles[1], PipeShaderType::TessCtrl);
+        dev.encoder.bind_shader(handles[2], PipeShaderType::TessEval);
+        dev.encoder.bind_shader(handles[3], PipeShaderType::Fragment);
+        dev.set_topology(37); // 5_CONTROL_POINT_PATCHLIST
+        dev.draw(5, 0);
+        dev.encoder.bind_shader(0, PipeShaderType::TessCtrl);
+        dev.encoder.bind_shader(0, PipeShaderType::TessEval);
+        dev.set_topology(4);
+        dev.flush().expect("flush captured shaders + tess draw");
+        // Verify context is STILL alive (ctx->in_error == false) by clearing a 16x16 RT to green!
+        let rt = dev
+            .create_texture_2d(
+                16,
+                16,
+                virtio_gpu_proto::format::DxgiFormat::B8G8R8A8Unorm,
+                virtio_gpu_proto::format::PipeBindFlags::RENDER_TARGET
+                    | virtio_gpu_proto::format::PipeBindFlags::SAMPLER_VIEW,
+            )
+            .expect("create probe rt");
+        let rtv = dev.create_render_target_view(rt, virtio_gpu_proto::format::DxgiFormat::B8G8R8A8Unorm);
+        dev.set_render_targets(&[rtv], 0);
+        dev.clear_render_target([0.0, 1.0, 0.0, 1.0]);
+        dev.finish(2000).expect("finish probe");
+        let mut buf = vec![0u8; 16 * 16 * 4];
+        crate::transport::escape_transfer_from_host_3d(
+            dev.transport.as_mut(),
+            dev.ctx_id,
+            rt,
+            virtio_gpu_proto::gpu::VirtioGpuBox { x: 0, y: 0, z: 0, w: 16, h: 16, d: 1 },
+            0,
+            0,
+            16 * 4,
+            16 * 16 * 4,
+            &mut buf,
+        )
+        .expect("readback probe");
+        let px = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        println!("LIVE VIRGL CONTEXT PROBE PIXEL = 0x{px:08X} (expected 0xFF00FF00)");
+        assert_eq!(px, 0xFF00FF00, "virglrenderer set ctx->in_error = true!");
+    }
 }
