@@ -609,7 +609,9 @@ fn test_wddm2_0_d3d11_1_dxgi1_4_directflip_paging_and_gpuva_lifecycle() {
     // 1. OpenAdapter10_2 & verify all WDDM 2.0 / D3D11.1+ GetCaps queries
     let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
     let mut open_args = D3D10DDIARG_OPENADAPTER {
-        hRTAdapter: D3D10DDI_HRTADAPTER::default(),
+        hRTAdapter: D3D10DDI_HRTADAPTER {
+            handle: 0x1111_2222usize as HANDLE,
+        },
         hAdapter: D3D10DDI_HADAPTER::default(),
         Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
         Version: D3DWDDM2_0_DDI_BUILD_VERSION << 16,
@@ -1484,7 +1486,9 @@ fn test_v051_dxgi_formats_mandatory_primary_retrieve_subobject_and_blt_present()
 
     let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
     let mut open_args = D3D10DDIARG_OPENADAPTER {
-        hRTAdapter: D3D10DDI_HRTADAPTER::default(),
+        hRTAdapter: D3D10DDI_HRTADAPTER {
+            handle: 0x1111_2222usize as HANDLE,
+        },
         hAdapter: D3D10DDI_HADAPTER::default(),
         Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
         Version: D3DWDDM2_0_DDI_BUILD_VERSION << 16,
@@ -1959,12 +1963,14 @@ fn test_virgl_chunked_large_shader_encoding() {
 
 #[test]
 fn test_gen_mips_compute_uav_and_subresource_map_ddi() {
-    use wddm_sys::nt::{PVOID, UINT};
+    use wddm_sys::nt::{HANDLE, PVOID, UINT};
     use wddm_sys::umd::*;
 
     let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
     let mut open_args = D3D10DDIARG_OPENADAPTER {
-        hRTAdapter: D3D10DDI_HRTADAPTER::default(),
+        hRTAdapter: D3D10DDI_HRTADAPTER {
+            handle: 0x1111_2222usize as HANDLE,
+        },
         hAdapter: D3D10DDI_HADAPTER::default(),
         Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
         Version: (9 << 16) | 4,

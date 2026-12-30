@@ -590,6 +590,25 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         Ok(self.bus.bar_read_u8(isr.bar, isr.offset)?)
     }
 
+    /// Monotonically advances `last_completed_wddm_fence` (32-bit wrap-safe) so out-of-order
+    /// or post-reset completions never regress the reported WDDM fence backwards.
+    #[inline]
+    fn advance_wddm_fence(&mut self, wf: u32) {
+        if wf == 0 {
+            return;
+        }
+        let cur = self.last_completed_wddm_fence;
+        if cur == 0 || (wf.wrapping_sub(cur) as i32) > 0 {
+            self.last_completed_wddm_fence = wf;
+        }
+    }
+
+    /// Returns `true` if there are still in-flight async commands queued in `controlq`.
+    #[inline]
+    pub fn has_in_flight(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
     /// Drains all completed entries from `controlq` and `cursorq` (called in `DxgkDdiDpcRoutine`).
     pub fn process_completed_queues(&mut self) -> Vec<CompletedFence> {
         let mut completed = Vec::new();
@@ -600,7 +619,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
                     self.last_completed_fence = sub.virtio_fence_id;
                 }
                 if let Some(wf) = sub.wddm_submission_fence {
-                    self.last_completed_wddm_fence = wf;
+                    self.advance_wddm_fence(wf);
                 }
                 completed.push(CompletedFence {
                     virtio_fence_id: sub.virtio_fence_id,
@@ -750,7 +769,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
                         self.last_completed_fence = sub.virtio_fence_id;
                     }
                     if let Some(wf) = sub.wddm_submission_fence {
-                        self.last_completed_wddm_fence = wf;
+                        self.advance_wddm_fence(wf);
                     }
                     self.bus.free_dma(sub.cmd_dma);
                     self.bus.free_dma(sub.resp_dma);
@@ -1398,6 +1417,45 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             layer_stride,
         };
         self.send_control_async_fenced(as_bytes(&cmd), None, None)
+    }
+
+    /// Submits an asynchronous fenced `VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D` command so the
+    /// KMD can release its `DISPATCH_LEVEL` spinlock and wait cooperatively at `PASSIVE_LEVEL`
+    /// while the host performs `glReadPixels`, then copy bytes via `read_resource_backing`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_transfer_from_host_3d_async(
+        &mut self,
+        ctx_id: u32,
+        res_id: u32,
+        box3d: VirtioGpuBox,
+        offset: u64,
+        level: u32,
+        stride: u32,
+        layer_stride: u32,
+    ) -> Result<u64, DeviceError> {
+        let _ = self.ensure_backing(res_id)?;
+        let cmd = VirtioGpuTransferHost3d {
+            hdr: VirtioGpuCtrlHdr::with_ctx(VirtioGpuCtrlType::CmdTransferFromHost3d, ctx_id),
+            box3d,
+            offset,
+            resource_id: res_id,
+            level,
+            stride,
+            layer_stride,
+        };
+        self.send_control_async_fenced(as_bytes(&cmd), None, None)
+    }
+
+    /// Reads bytes from a resource's guest DMA backing after `submit_transfer_from_host_3d_async`
+    /// has completed its VirtIO fence.
+    pub fn read_resource_backing(
+        &self,
+        res_id: u32,
+        offset: usize,
+        out_buf: &mut [u8],
+    ) -> Result<(), DeviceError> {
+        let res = self.resources.get(&res_id).ok_or(DeviceError::NotFound)?;
+        read_backing_bytes(&res.backing, offset, out_buf)
     }
 
     /// Downloads host 3D resource contents back to guest memory (`VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D`).

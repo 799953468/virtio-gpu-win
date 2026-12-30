@@ -92,7 +92,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             last_completed_fence: self.last_completed_fence,
             driver_version_major: 0,
             driver_version_minor: 7,
-            driver_version_patch: 0,
+            driver_version_patch: 1,
             reserved: 0,
         };
         unsafe {

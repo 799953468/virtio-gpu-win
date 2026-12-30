@@ -51,6 +51,7 @@ pub struct UmdResource {
     pub is_resident: bool,
     pub hw_protected: bool,
     pub is_primary: bool,
+    pub is_shared: bool,
     pub is_dedicated_vram: bool,
     pub dimension: u32,
     pub target: PipeTextureTarget,
@@ -595,6 +596,26 @@ impl UmdDevice {
         }
         escape_wait_fence(self.transport.as_mut(), fence, timeout_ms)
     }
+
+    /// Synchronously flushes any pending VirGL commands directly through `DxgkDdiEscape(Submit3d)`
+    /// (bypassing async `pfnSubmitCommandCb`) and waits for host completion before CPU readback
+    /// (`Map(READ)` or Aperture `pfnLock2Cb`), preventing readback from racing VidSch dispatch.
+    pub fn finish_for_readback(&mut self, timeout_ms: u32) -> Result<bool, viogpu_abi::ViogpuStatus> {
+        if !self.encoder.is_empty() && self.ctx_id != 0 {
+            let cmd_bytes = self.encoder.to_bytes();
+            self.encoder.clear_buffer();
+            let fence = escape_submit_3d(self.transport.as_mut(), self.ctx_id, &cmd_bytes)?;
+            self.last_submitted_fence = fence;
+            if self.has_pending_virtual_submit {
+                self.has_pending_virtual_submit = false;
+            }
+            if fence != 0 {
+                return escape_wait_fence(self.transport.as_mut(), fence, timeout_ms);
+            }
+            return Ok(true);
+        }
+        self.finish(timeout_ms)
+    }
 }
 
 impl Drop for UmdDevice {
@@ -927,7 +948,7 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
     if res.host_res_id == 0 || res.shadow.is_empty() {
         return;
     }
-    let _ = dev.finish(2000);
+    let _ = dev.finish_for_readback(2000);
     let total_len = res.byte_size.min(res.shadow.len());
     if total_len == 0 {
         return;
@@ -1036,8 +1057,12 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
 }
 
 /// Synchronizes rendered host VirGL pixels back into a Windows WDDM Aperture (Segment 1)
-/// allocation via `pfnLock2Cb` / `pfnUnlock2Cb` so DWM, WARP, GDI, and RDP (`RdpIdd.dll`)
-/// immediately observe every frame rendered by VirtIO-GPU 3D.
+/// allocation via `pfnLock2Cb` / `pfnUnlock2Cb` for shared cross-process/cross-adapter
+/// (non-primary) surfaces so WARP / RDP (`RdpIdd.dll`) / GDI consumers observe live frames.
+///
+/// Primary scanout surfaces (`is_primary == true`) are skipped because VirtIO-GPU displays
+/// `host_res_id` directly via `SET_SCANOUT` + `RESOURCE_FLUSH` without CPU readback, and
+/// locking primaries inside `Present` would contend with DWM / `dxgmms2`.
 unsafe fn sync_virgl_to_aperture_via_lock2(
     dev: &mut UmdDevice,
     res: &UmdResource,
@@ -1045,6 +1070,8 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
 ) {
     if res.host_res_id == 0
         || res.km_alloc_handle == 0
+        || res.is_primary
+        || !res.is_shared
         || res.is_dedicated_vram
         || res.byte_size == 0
         || res.target == PipeTextureTarget::Buffer
@@ -1053,6 +1080,7 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
     {
         return;
     }
+    let _ = dev.finish_for_readback(2000);
     let kt = &*dev.kt_callbacks;
     let (Some(lock2_fn), Some(unlock2_fn)) = (kt.pfnLock2Cb, kt.pfnUnlock2Cb) else {
         return;
@@ -1925,8 +1953,7 @@ unsafe extern "system" fn dxgi_present(args: *mut DXGI_DDI_ARG_PRESENT) -> HRESU
 
         let _ = dev.finish(2000);
 
-        // Sync rendered VirGL pixels into the Windows Aperture allocation so DWM/RDP/WARP
-        // observe the live rendered frame without black rectangles.
+        // Sync rendered VirGL pixels into Aperture for non-primary shared surfaces (DWM/WARP/RDP).
         if p.hDstResource != 0 && p.hDstResource != p.hSurfaceToPresent {
             if let Some(dst) = get_res(h_dst) {
                 sync_virgl_to_aperture_via_lock2(dev, dst, None);
@@ -2870,6 +2897,7 @@ unsafe extern "system" fn umd_create_resource(
         is_resident: false,
         hw_protected: false,
         is_primary,
+        is_shared,
         dimension: desc.ResourceDimension,
         target,
         raw_dxgi_format: desc.Format,
@@ -3117,6 +3145,7 @@ unsafe extern "system" fn umd_open_resource(
         is_resident: false,
         hw_protected: false,
         is_primary,
+        is_shared: true,
         dimension,
         target,
         raw_dxgi_format: dxgi_format as u32,
