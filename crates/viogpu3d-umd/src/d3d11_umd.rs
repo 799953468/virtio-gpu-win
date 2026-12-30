@@ -11,10 +11,10 @@ use virtio_gpu_proto::format::{
 };
 use virtio_gpu_proto::gpu::{capset, VirtioGpuBox, VirtioGpuRect};
 use virtio_gpu_proto::virgl::{
-    VirglBlendState, VirglBlitInfo, VirglDrawVbo, VirglDsaState, VirglEncoder, VirglObjectType,
-    VirglRasterizerState, VirglRtBlendState, VirglSamplerState, VirglScissor, VirglShaderBuffer,
-    VirglShaderImage, VirglStencilFace, VirglVertexBuffer, VirglVertexElement, VirglViewport,
-    VIRGL_MAX_COLOR_BUFS,
+    virgl_unpack_cmd0, VirglBlendState, VirglBlitInfo, VirglDrawVbo, VirglDsaState, VirglEncoder,
+    VirglObjectType, VirglRasterizerState, VirglRtBlendState, VirglSamplerState, VirglScissor,
+    VirglShaderBuffer, VirglShaderImage, VirglStencilFace, VirglVertexBuffer, VirglVertexElement,
+    VirglViewport, VIRGL_MAX_COLOR_BUFS,
 };
 use wddm_sys::nt::{
     BOOL, DXGI_ERROR_UNSUPPORTED, E_INVALIDARG, E_NOINTERFACE, HANDLE, HRESULT, PVOID, RECT,
@@ -82,16 +82,33 @@ pub struct UmdResource {
     pub subres_mip_h: u32,
 }
 
-/// Metadata retained for each ShaderResourceView to support GPU `GenerateMips`.
+/// Metadata retained for each RenderTargetView so `RotateResourceIdentities` can cleanly
+/// rebind VirGL `Surface` objects to rotated swapchain backing `host_res_id`s.
+#[derive(Debug, Clone, Copy)]
+pub struct RtvMeta {
+    pub res_ptr: *mut UmdResource,
+    pub pipe_format: PipeFormat,
+    pub level: u32,
+    pub first_layer: u16,
+    pub last_layer: u16,
+}
+
+/// Metadata retained for each ShaderResourceView to support GPU `GenerateMips` and
+/// `RotateResourceIdentities` rebinding.
 #[derive(Debug, Clone, Copy)]
 pub struct SrvMeta {
+    pub res_ptr: *mut UmdResource,
     pub host_res_id: u32,
+    pub target: PipeTextureTarget,
     pub pipe_format: PipeFormat,
     pub width: u32,
     pub height: u32,
     pub mip_levels: u32,
+    pub first_level: u8,
+    pub last_level: u8,
     pub first_layer: u32,
     pub last_layer: u32,
+    pub swizzle: [u8; 4],
 }
 
 /// Metadata retained for each UnorderedAccessView (Buffer SSBO or Texture Image UAV).
@@ -156,6 +173,7 @@ pub struct UmdDevice {
     pub shaders: BTreeMap<u32, PipeShaderType>,
     pub surfaces: BTreeMap<u32, u32>, // surface_handle -> host_res_id
     pub rtv_resources: BTreeMap<u32, *mut UmdResource>, // rtv_handle -> UmdResource
+    pub rtv_metas: BTreeMap<u32, RtvMeta>, // rtv_handle -> RtvMeta (for RotateResourceIdentities)
     /// Shared/present Aperture resources rendered or copied to since the last Aperture sync
     /// so `Flush` (`IDXGIKeyedMutex::ReleaseSync` / DComp / WARP / RDP) sees live VirGL pixels.
     pub dirty_aperture_resources: Vec<*mut UmdResource>,
@@ -213,6 +231,7 @@ impl UmdDevice {
             shaders: BTreeMap::new(),
             surfaces: BTreeMap::new(),
             rtv_resources: BTreeMap::new(),
+            rtv_metas: BTreeMap::new(),
             dirty_aperture_resources: Vec::new(),
             srv_metas: BTreeMap::new(),
             uav_metas: BTreeMap::new(),
@@ -339,7 +358,18 @@ impl UmdDevice {
             self.shader_sampler_pairs
                 .insert(handle, translated.sampler_pairs);
         }
+        self.maybe_auto_flush();
         Ok(handle)
+    }
+
+    /// Automatically flushes `self.encoder` once it reaches 48 KiB so large shader / setup bursts
+    /// (e.g., `dwmcore.dll` / `d2d1.dll` startup) never exceed `VIOGPU_MAX_INLINE_SUBMIT_BYTES`.
+    #[inline]
+    pub fn maybe_auto_flush(&mut self) {
+        const AUTO_FLUSH_BYTES: usize = 48 * 1024;
+        if self.ctx_id != 0 && self.encoder.len_bytes() >= AUTO_FLUSH_BYTES {
+            let _ = self.flush();
+        }
     }
 
     /// Creates a VirGL blend state object.
@@ -535,11 +565,67 @@ impl UmdDevice {
         if self.encoder.is_empty() {
             return Ok(self.last_submitted_fence);
         }
-        let cmd_bytes = self.encoder.to_bytes();
+        // Snapshot and clear before submitting so re-entrant callers never double-submit.
+        let dwords: Vec<u32> = self.encoder.as_dwords().to_vec();
         self.encoder.clear_buffer();
 
-        let fence = escape_submit_3d(self.transport.as_mut(), self.ctx_id, &cmd_bytes)?;
-        self.last_submitted_fence = fence;
+        // Split strictly on VirGL packet boundaries into <= 48 KiB chunks (matching Mesa VirGL's
+        // 64 KiB command buffer discipline and staying safely below `VIOGPU_MAX_INLINE_SUBMIT_BYTES`).
+        // Never drop `CREATE_SUB_CTX` / `CREATE_SHADER` / `CREATE_SURFACE` streams when DWM/D2D
+        // queues > 256 KiB of commands before the first Present/Flush!
+        const MAX_CHUNK_DWORDS: usize = 12 * 1024; // 48 KiB
+        const HARD_LIMIT_DWORDS: usize = viogpu_abi::VIOGPU_MAX_INLINE_SUBMIT_BYTES / 4;
+
+        let mut cursor = 0usize;
+        let mut last_fence = self.last_submitted_fence;
+        let mut total_submitted_bytes = 0u32;
+
+        while cursor < dwords.len() {
+            let chunk_start = cursor;
+            while cursor < dwords.len() {
+                let (_, _, payload_len) = virgl_unpack_cmd0(dwords[cursor]);
+                let pkt_dwords = 1usize + (payload_len as usize);
+                if cursor + pkt_dwords > dwords.len() {
+                    // Safety guard against malformed tail
+                    cursor = dwords.len();
+                    break;
+                }
+                let next_chunk_len = (cursor + pkt_dwords) - chunk_start;
+                if next_chunk_len > MAX_CHUNK_DWORDS && cursor > chunk_start {
+                    break;
+                }
+                if next_chunk_len > HARD_LIMIT_DWORDS && cursor > chunk_start {
+                    break;
+                }
+                cursor += pkt_dwords;
+            }
+
+            let slice_dwords = &dwords[chunk_start..cursor];
+            if slice_dwords.is_empty() {
+                break;
+            }
+            let mut chunk_bytes = Vec::with_capacity(slice_dwords.len() * 4);
+            for &w in slice_dwords {
+                chunk_bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            total_submitted_bytes =
+                total_submitted_bytes.saturating_add(chunk_bytes.len() as u32);
+
+            match escape_submit_3d(self.transport.as_mut(), self.ctx_id, &chunk_bytes) {
+                Ok(fence) => {
+                    last_fence = fence;
+                    self.last_submitted_fence = fence;
+                }
+                Err(st) => {
+                    self.report_diag(
+                        viogpu_abi::umd_diag_flags::SUBMIT_3D_FAIL,
+                        (st as i32) as u32,
+                        0,
+                    );
+                    return Err(st);
+                }
+            }
+        }
 
         if self.interface_version >= D3DWDDM2_0_DDI_INTERFACE_VERSION
             && self.cmd_buf_gpu_va != 0
@@ -551,8 +637,8 @@ impl UmdDevice {
                 if let Some(submit_cb) = (*self.kt_callbacks).pfnSubmitCommandCb {
                     let mut submit_priv = viogpu_abi::ViogpuSubmitPrivateData::new(
                         self.ctx_id,
-                        cmd_bytes.len() as u32,
-                        fence,
+                        total_submitted_bytes,
+                        last_fence,
                     );
                     let mut req: D3DDDICB_SUBMITCOMMAND = core::mem::zeroed();
                     req.Commands = self.cmd_buf_gpu_va;
@@ -567,14 +653,14 @@ impl UmdDevice {
                     if hr != S_OK && umd_trace_enabled() {
                         eprintln!(
                             "[viogpu3d_umd] pfnSubmitCommandCb returned 0x{:08X} (va=0x{:X} len={} fence={})",
-                            hr as u32, req.Commands, req.CommandLength, fence
+                            hr as u32, req.Commands, req.CommandLength, last_fence
                         );
                     }
                 }
             }
         }
 
-        Ok(fence)
+        Ok(last_fence)
     }
 
     /// Flushes and waits for GPU completion of the submitted VirtIO fence.
@@ -791,6 +877,7 @@ fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
             1,
             &res.shadow,
         );
+        dev.maybe_auto_flush();
         return;
     }
 
@@ -1617,6 +1704,7 @@ unsafe extern "system" fn umd_create_device(
                 shaders: BTreeMap::new(),
                 surfaces: BTreeMap::new(),
                 rtv_resources: BTreeMap::new(),
+                rtv_metas: BTreeMap::new(),
                 dirty_aperture_resources: Vec::new(),
                 srv_metas: BTreeMap::new(),
                 uav_metas: BTreeMap::new(),
@@ -2276,7 +2364,150 @@ unsafe extern "system" fn dxgi_query_resource_residency(
     S_OK
 }
 
-unsafe extern "system" fn dxgi_rotate_resource_identities(_args: PVOID) -> HRESULT {
+unsafe extern "system" fn dxgi_rotate_resource_identities(
+    args: *mut DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES,
+) -> HRESULT {
+    if args.is_null() {
+        return E_INVALIDARG;
+    }
+    let rot = &*args;
+    let h_dev = D3D10DDI_HDEVICE {
+        pDrvPrivate: rot.hDevice as PVOID,
+    };
+    let Some(dev) = get_dev(h_dev) else {
+        return S_OK;
+    };
+    dev.report_diag(viogpu_abi::umd_diag_flags::ROTATE_CALLED, 0, 0);
+
+    let count = rot.Resources as usize;
+    if rot.pResources.is_null() || count < 2 {
+        return S_OK;
+    }
+
+    // Flush any queued VirGL commands referencing the pre-rotation resource identities first.
+    let _ = dev.flush();
+
+    let mut ptrs: Vec<*mut UmdResource> = Vec::with_capacity(count);
+    for i in 0..count {
+        let h_res = D3D10DDI_HRESOURCE {
+            pDrvPrivate: *rot.pResources.add(i) as PVOID,
+        };
+        if let Some(r) = get_res(h_res) {
+            ptrs.push(r as *mut UmdResource);
+        } else {
+            return S_OK;
+        }
+    }
+
+    // Rotate identities left by 1 (`0 <= 1, 1 <= 2, ..., N-1 <= 0`) per WDK `dxgiddi.h`.
+    let first = &mut *ptrs[0];
+    let saved_host_res_id = first.host_res_id;
+    let saved_km_alloc = first.km_alloc_handle;
+    let saved_km_res = first.km_resource_handle;
+    let saved_kmd_owns = first.kmd_owns_host_res;
+    let saved_gpu_va = first.gpu_va;
+    let saved_gpu_va_size = first.gpu_va_size;
+    let saved_is_resident = first.is_resident;
+    let saved_synced_once = first.aperture_synced_once;
+    let saved_shadow = core::mem::take(&mut first.shadow);
+
+    for i in 0..(count - 1) {
+        let dst = &mut *ptrs[i];
+        let src = &mut *ptrs[i + 1];
+        dst.host_res_id = src.host_res_id;
+        dst.km_alloc_handle = src.km_alloc_handle;
+        dst.km_resource_handle = src.km_resource_handle;
+        dst.kmd_owns_host_res = src.kmd_owns_host_res;
+        dst.gpu_va = src.gpu_va;
+        dst.gpu_va_size = src.gpu_va_size;
+        dst.is_resident = src.is_resident;
+        dst.aperture_synced_once = src.aperture_synced_once;
+        dst.shadow = core::mem::take(&mut src.shadow);
+    }
+
+    let last = &mut *ptrs[count - 1];
+    last.host_res_id = saved_host_res_id;
+    last.km_alloc_handle = saved_km_alloc;
+    last.km_resource_handle = saved_km_res;
+    last.kmd_owns_host_res = saved_kmd_owns;
+    last.gpu_va = saved_gpu_va;
+    last.gpu_va_size = saved_gpu_va_size;
+    last.is_resident = saved_is_resident;
+    last.aperture_synced_once = saved_synced_once;
+    last.shadow = saved_shadow;
+
+    // Rebind any existing VirGL RTV Surfaces pointing to rotated resources so subsequent
+    // clears/draws target the resource's new `host_res_id`.
+    let rtv_updates: Vec<(u32, RtvMeta, u32)> = dev
+        .rtv_metas
+        .iter()
+        .filter_map(|(&h, &meta)| {
+            if ptrs.contains(&meta.res_ptr) {
+                let new_id = (*meta.res_ptr).host_res_id;
+                Some((h, meta, new_id))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut need_rebind_fb = false;
+    for (handle, meta, new_id) in rtv_updates {
+        if new_id != 0 {
+            dev.encoder.destroy_object(VirglObjectType::Surface, handle);
+            dev.encoder.create_surface(
+                handle,
+                new_id,
+                meta.pipe_format,
+                meta.level,
+                meta.first_layer,
+                meta.last_layer,
+            );
+            dev.surfaces.insert(handle, new_id);
+            if dev.active_rtv_handles.contains(&handle) {
+                need_rebind_fb = true;
+            }
+        }
+    }
+    if need_rebind_fb {
+        let active_rtvs = dev.active_rtv_handles.clone();
+        let active_dsv = dev.active_dsv_handle;
+        dev.encoder.set_framebuffer_state(active_dsv, &active_rtvs);
+    }
+
+    // Rebind any existing VirGL SamplerViews pointing to rotated resources.
+    let srv_updates: Vec<(u32, SrvMeta, u32)> = dev
+        .srv_metas
+        .iter()
+        .filter_map(|(&h, &meta)| {
+            if ptrs.contains(&meta.res_ptr) {
+                let new_id = (*meta.res_ptr).host_res_id;
+                Some((h, meta, new_id))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (handle, mut meta, new_id) in srv_updates {
+        if new_id != 0 {
+            dev.encoder
+                .destroy_object(VirglObjectType::SamplerView, handle);
+            dev.encoder.create_sampler_view_with_target(
+                handle,
+                new_id,
+                meta.target,
+                meta.pipe_format,
+                meta.first_layer as u16,
+                meta.last_layer as u16,
+                meta.first_level,
+                meta.last_level,
+                meta.swizzle,
+            );
+            meta.host_res_id = new_id;
+            dev.srv_metas.insert(handle, meta);
+        }
+    }
+
     S_OK
 }
 
@@ -2883,7 +3114,7 @@ unsafe extern "system" fn umd_create_resource(
     };
 
     let mut host_res_id = if dev.ctx_id != 0 {
-        escape_create_resource_3d_ex(
+        match escape_create_resource_3d_ex(
             dev.transport.as_mut(),
             dev.ctx_id,
             target as u32,
@@ -2895,8 +3126,42 @@ unsafe extern "system" fn umd_create_resource(
             array_size,
             last_level,
             nr_samples,
-        )
-        .unwrap_or(0)
+        ) {
+            Ok(id) if id != 0 => id,
+            _ => {
+                // Retry with conservative VirGL bind flags (without SCANOUT/DISPLAY_TARGET/SHADER_BUFFER)
+                // so a host renderer rejecting auxiliary bind bits never degrades a 3D RT into a 2D surface.
+                let fallback_bind = if target == PipeTextureTarget::Buffer {
+                    PipeBindFlags::VERTEX_BUFFER | PipeBindFlags::CONSTANT_BUFFER
+                } else {
+                    PipeBindFlags::RENDER_TARGET | PipeBindFlags::SAMPLER_VIEW
+                };
+                match escape_create_resource_3d_ex(
+                    dev.transport.as_mut(),
+                    dev.ctx_id,
+                    target as u32,
+                    pipe_fmt as u32,
+                    fallback_bind,
+                    width,
+                    height,
+                    depth,
+                    array_size,
+                    last_level,
+                    0,
+                ) {
+                    Ok(id) if id != 0 => id,
+                    Err(st) => {
+                        dev.report_diag(
+                            viogpu_abi::umd_diag_flags::CREATE_RES3D_FAIL,
+                            ((pipe_fmt as u32) << 16) | (((st as i32) as u32) & 0xFFFF),
+                            0,
+                        );
+                        0
+                    }
+                    Ok(_) => 0,
+                }
+            }
+        }
     } else {
         0
     };
@@ -3389,6 +3654,8 @@ unsafe extern "system" fn umd_destroy_resource(
         if let Some(dev) = get_dev(h_dev) {
             dev.dirty_aperture_resources.retain(|&p| p != ptr);
             dev.rtv_resources.retain(|_, &mut p| p != ptr);
+            dev.rtv_metas.retain(|_, m| m.res_ptr != ptr);
+            dev.srv_metas.retain(|_, m| m.res_ptr != ptr);
             if res.host_res_id != 0 {
                 let _ = dev.flush();
                 if res.kmd_owns_host_res {
@@ -3718,6 +3985,7 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
                             1,
                             &res.shadow[start..start + len],
                         );
+                        dev.maybe_auto_flush();
                     } else {
                         let _ = dev.flush();
                         let mut off = 0usize;
@@ -4128,6 +4396,8 @@ unsafe extern "system" fn umd_resource_copy_region(
             );
         }
         mark_resource_dirty_for_aperture(dev, dst as *mut UmdResource);
+        dev.report_diag(viogpu_abi::umd_diag_flags::COPY_REGION_CALLED, 0, 0);
+        dev.maybe_auto_flush();
     }
 }
 
@@ -4250,6 +4520,16 @@ unsafe extern "system" fn umd_create_render_target_view(
             );
             dev.surfaces.insert(handle, res.host_res_id);
             dev.rtv_resources.insert(handle, res as *mut UmdResource);
+            dev.rtv_metas.insert(
+                handle,
+                RtvMeta {
+                    res_ptr: res as *mut UmdResource,
+                    pipe_format: fmt,
+                    level,
+                    first_layer: first_layer as u16,
+                    last_layer: last_layer as u16,
+                },
+            );
             write_handle_u32(h_rtv.pDrvPrivate, handle);
             return;
         }
@@ -4267,6 +4547,7 @@ unsafe extern "system" fn umd_destroy_render_target_view(
             dev.encoder.destroy_object(VirglObjectType::Surface, handle);
             dev.surfaces.remove(&handle);
             dev.rtv_resources.remove(&handle);
+            dev.rtv_metas.remove(&handle);
         }
         write_handle_u32(h_rtv.pDrvPrivate, 0);
     }
@@ -4411,13 +4692,18 @@ unsafe extern "system" fn umd_create_shader_resource_view(
                 dev.srv_metas.insert(
                     handle,
                     SrvMeta {
+                        res_ptr: res as *mut UmdResource,
                         host_res_id: res.host_res_id,
+                        target: res.target,
                         pipe_format: fmt,
                         width: res.width,
                         height: res.height,
                         mip_levels: res.mip_levels,
+                        first_level: first_level as u8,
+                        last_level: last_level as u8,
                         first_layer,
                         last_layer,
+                        swizzle,
                     },
                 );
             }
@@ -5699,6 +5985,7 @@ unsafe extern "system" fn umd_draw(h_dev: D3D10DDI_HDEVICE, count: UINT, start: 
         dev.draw(count, start);
         mark_active_rtvs_dirty_for_aperture(dev);
         dev.report_diag(viogpu_abi::umd_diag_flags::DRAW_CALLED, 0, 3);
+        dev.maybe_auto_flush();
     }
 }
 
@@ -5712,6 +5999,7 @@ unsafe extern "system" fn umd_draw_indexed(
         dev.draw_indexed(index_count, start_index, base_vertex);
         mark_active_rtvs_dirty_for_aperture(dev);
         dev.report_diag(viogpu_abi::umd_diag_flags::DRAW_CALLED, 0, 3);
+        dev.maybe_auto_flush();
     }
 }
 
@@ -5726,6 +6014,7 @@ unsafe extern "system" fn umd_draw_instanced(
         dev.draw_instanced(vtx_per_inst, inst_count, start_vtx, start_inst);
         mark_active_rtvs_dirty_for_aperture(dev);
         dev.report_diag(viogpu_abi::umd_diag_flags::DRAW_CALLED, 0, 3);
+        dev.maybe_auto_flush();
     }
 }
 
@@ -5751,6 +6040,7 @@ unsafe extern "system" fn umd_draw_indexed_instanced(
         });
         mark_active_rtvs_dirty_for_aperture(dev);
         dev.report_diag(viogpu_abi::umd_diag_flags::DRAW_CALLED, 0, 3);
+        dev.maybe_auto_flush();
     }
 }
 

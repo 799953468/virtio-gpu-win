@@ -487,6 +487,15 @@ pub struct DXGI_DDI_ARG_RESOLVESHAREDRESOURCE {
     pub hResource: DXGI_DDI_HRESOURCE,
 }
 
+/// `DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES` (24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES {
+    pub hDevice: DXGI_DDI_HDEVICE,
+    pub pResources: *const DXGI_DDI_HRESOURCE,
+    pub Resources: UINT,
+}
+
 /// `DXGIDDICB_PRESENT` (592 bytes on WDK 10.0.26100).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1206,7 +1215,9 @@ pub struct DXGI1_1_DDI_BASE_FUNCTIONS {
     pub pfnSetResourcePriority: Option<unsafe extern "system" fn(PVOID) -> HRESULT>,
     pub pfnQueryResourceResidency:
         Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_QUERYRESOURCERESIDENCY) -> HRESULT>,
-    pub pfnRotateResourceIdentities: Option<unsafe extern "system" fn(PVOID) -> HRESULT>,
+    pub pfnRotateResourceIdentities: Option<
+        unsafe extern "system" fn(*mut DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES) -> HRESULT,
+    >,
     pub pfnBlt: Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_BLT) -> HRESULT>,
     pub pfnResolveSharedResource:
         Option<unsafe extern "system" fn(*mut DXGI_DDI_ARG_RESOLVESHAREDRESOURCE) -> HRESULT>,

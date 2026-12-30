@@ -335,6 +335,10 @@ pub mod umd_diag_flags {
     pub const TRANSFER_FROM_HOST_FAIL: u32 = 1 << 23;
     pub const LOCK1_FALLBACK_OK: u32 = 1 << 24;
     pub const ALLOC_CB_FAIL: u32 = 1 << 25;
+    pub const CREATE_RES3D_FAIL: u32 = 1 << 26;
+    pub const SUBMIT_3D_FAIL: u32 = 1 << 27;
+    pub const ROTATE_CALLED: u32 = 1 << 28;
+    pub const COPY_REGION_CALLED: u32 = 1 << 29;
 }
 
 /// `ReportUmdDiag` escape payload (40 bytes).

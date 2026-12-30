@@ -2410,4 +2410,330 @@ fn test_rdp_indirect_flipmodel_and_flush_aperture_sync() {
     }
 }
 
+#[test]
+fn test_large_300kb_encoder_chunked_flush_and_rotate_resource_identities() {
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use viogpu3d_umd::d3d11_umd::UmdDevice;
+    use viogpu3d_umd::transport::EscapeTransport;
+    use viogpu_abi::{
+        ViogpuEscapeCreateContext, ViogpuEscapeCreateResource3d, ViogpuEscapeHeader,
+        ViogpuEscapeOpcode, ViogpuEscapeSubmit3d, ViogpuStatus, VIOGPU_MAX_INLINE_SUBMIT_BYTES,
+    };
+    use virtio_gpu_proto::virgl::{VirglCmd, VirglDecoder, VirglObjectType};
+    use wddm_sys::nt::{HANDLE, HRESULT, PVOID, SIZE_T, S_OK, UINT};
+    use wddm_sys::umd::*;
+
+    // Part 1: Verify UmdDevice::flush() splits > 300 KiB streams into packet-aligned <= 48 KiB
+    // chunks so large DWM/Direct2D shader/setup bursts never fail VIOGPU_MAX_INLINE_SUBMIT_BYTES.
+    struct ChunkCheckingTransport {
+        submit_chunks: Vec<usize>,
+        total_packets: usize,
+        fence: u64,
+    }
+    impl EscapeTransport for ChunkCheckingTransport {
+        fn escape(&mut self, data: &mut [u8]) -> Result<(), ViogpuStatus> {
+            let hdr = unsafe { core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeHeader) };
+            match hdr.validate()? {
+                ViogpuEscapeOpcode::CreateContext => {
+                    let mut req = unsafe {
+                        core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeCreateContext)
+                    };
+                    req.out_ctx_id = 1;
+                    unsafe {
+                        core::ptr::write_unaligned(
+                            data.as_mut_ptr() as *mut ViogpuEscapeCreateContext,
+                            req,
+                        );
+                    }
+                }
+                ViogpuEscapeOpcode::Submit3d => {
+                    let mut req = unsafe {
+                        core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeSubmit3d)
+                    };
+                    let cmd_len = req.cmd_size as usize;
+                    assert!(
+                        cmd_len <= VIOGPU_MAX_INLINE_SUBMIT_BYTES,
+                        "chunk exceeded VIOGPU_MAX_INLINE_SUBMIT_BYTES: {cmd_len}"
+                    );
+                    assert!(cmd_len <= 64 * 1024, "chunk exceeded 64 KiB discipline: {cmd_len}");
+                    let payload = &data[core::mem::size_of::<ViogpuEscapeSubmit3d>()
+                        ..core::mem::size_of::<ViogpuEscapeSubmit3d>() + cmd_len];
+                    let dwords: Vec<u32> = payload
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    let mut dec = VirglDecoder::new(&dwords);
+                    while let Some(pkt) = dec.next_packet() {
+                        assert!(pkt.is_ok(), "chunk split broke a VirGL packet boundary!");
+                        self.total_packets += 1;
+                    }
+                    self.submit_chunks.push(cmd_len);
+                    self.fence += 1;
+                    req.out_fence_id = self.fence;
+                    unsafe {
+                        core::ptr::write_unaligned(
+                            data.as_mut_ptr() as *mut ViogpuEscapeSubmit3d,
+                            req,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    let mut umd_dev = UmdDevice::new(Box::new(ChunkCheckingTransport {
+        submit_chunks: Vec::new(),
+        total_packets: 0,
+        fence: 0,
+    }))
+    .unwrap();
+    // Queue 9,000 Clear packets (~324 KiB > 256 KiB limit) directly into encoder before flush.
+    for _ in 0..9_000 {
+        umd_dev.clear_render_target([0.2, 0.4, 0.8, 1.0]);
+    }
+    assert!(umd_dev.encoder.len_bytes() > VIOGPU_MAX_INLINE_SUBMIT_BYTES);
+    let fence = umd_dev.flush().expect("chunked flush must succeed for > 256 KiB stream");
+    assert!(fence >= 7, "expected >= 7 <=48 KiB chunks, got fence={fence}");
+
+    // Part 2: Verify `pfnRotateResourceIdentities` rotates 3 Flip-Model buffers left by 1
+    // (`0 <= 1, 1 <= 2, 2 <= 0`) and rebinds existing VirGL RTV Surfaces to the rotated `host_res_id`.
+    static NEXT_RES: AtomicU32 = AtomicU32::new(100);
+    static NEXT_ALLOC: AtomicU32 = AtomicU32::new(1);
+    static SAW_REBOUND_SURFACE_RES_ID: AtomicU32 = AtomicU32::new(0);
+    static SURFACE_CREATES: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn mock_escape(_h_adp: HANDLE, args: *const D3DDDICB_ESCAPE) -> HRESULT {
+        let slice = core::slice::from_raw_parts_mut(
+            (*args).pPrivateDriverData as *mut u8,
+            (*args).PrivateDriverDataSize as usize,
+        );
+        let hdr = core::ptr::read_unaligned(slice.as_ptr() as *const ViogpuEscapeHeader);
+        match hdr.validate() {
+            Ok(ViogpuEscapeOpcode::CreateContext) => {
+                let mut req = core::ptr::read_unaligned(slice.as_ptr() as *const ViogpuEscapeCreateContext);
+                req.out_ctx_id = 1;
+                core::ptr::write_unaligned(slice.as_mut_ptr() as *mut ViogpuEscapeCreateContext, req);
+            }
+            Ok(ViogpuEscapeOpcode::CreateResource3d) => {
+                let mut req = core::ptr::read_unaligned(slice.as_ptr() as *const ViogpuEscapeCreateResource3d);
+                req.out_res_id = NEXT_RES.fetch_add(1, Ordering::SeqCst);
+                core::ptr::write_unaligned(slice.as_mut_ptr() as *mut ViogpuEscapeCreateResource3d, req);
+            }
+            Ok(ViogpuEscapeOpcode::Submit3d) => {
+                let mut req = core::ptr::read_unaligned(slice.as_ptr() as *const ViogpuEscapeSubmit3d);
+                let hdr_sz = core::mem::size_of::<ViogpuEscapeSubmit3d>();
+                let payload = &slice[hdr_sz..hdr_sz + req.cmd_size as usize];
+                let dwords: Vec<u32> = payload
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let mut dec = VirglDecoder::new(&dwords);
+                while let Some(Ok(pkt)) = dec.next_packet() {
+                    if pkt.cmd == Some(VirglCmd::CreateObject)
+                        && pkt.obj == Some(VirglObjectType::Surface)
+                        && pkt.payload.len() >= 2
+                    {
+                        SURFACE_CREATES.fetch_add(1, Ordering::SeqCst);
+                        SAW_REBOUND_SURFACE_RES_ID.store(pkt.payload[1], Ordering::SeqCst);
+                    }
+                }
+                req.out_fence_id = 1;
+                core::ptr::write_unaligned(slice.as_mut_ptr() as *mut ViogpuEscapeSubmit3d, req);
+            }
+            _ => {}
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_alloc(_h_dev: HANDLE, args: *mut D3DDDICB_ALLOCATE) -> HRESULT {
+        let info = &mut *(*args).pAllocationInfo;
+        info.hAllocation = 0x9900_0000 | NEXT_ALLOC.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
+    let mut open_args = D3D10DDIARG_OPENADAPTER {
+        hRTAdapter: D3D10DDI_HRTADAPTER {
+            handle: 0x1111usize as HANDLE,
+        },
+        hAdapter: D3D10DDI_HADAPTER::default(),
+        Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
+        Version: D3DWDDM2_0_DDI_BUILD_VERSION << 16,
+        pAdapterCallbacks: core::ptr::null(),
+        pAdapterFuncs_2: &mut adapter_funcs,
+    };
+    assert_eq!(unsafe { OpenAdapter10_2(&mut open_args) }, S_OK);
+
+    let mut kt_cbs: D3DDDI_DEVICECALLBACKS = unsafe { core::mem::zeroed() };
+    kt_cbs.pfnEscapeCb = Some(mock_escape);
+    kt_cbs.pfnAllocateCb = Some(mock_alloc);
+    let dxgi_cbs: DXGI_DDI_BASE_CALLBACKS = unsafe { core::mem::zeroed() };
+
+    let dev_size = unsafe {
+        (adapter_funcs.pfnCalcPrivateDeviceSize.unwrap())(
+            open_args.hAdapter,
+            &D3D10DDIARG_CALCPRIVATEDEVICESIZE {
+                Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
+                Version: D3DWDDM2_0_DDI_BUILD_VERSION << 16,
+                Flags: 0,
+            },
+        )
+    };
+    let mut dev_storage = vec![0u8; dev_size];
+    let mut dev_funcs = D3DWDDM2_0DDI_DEVICEFUNCS::default();
+    let mut dxgi14: DXGI1_4_DDI_BASE_FUNCTIONS = unsafe { core::mem::zeroed() };
+    let mut create_dev_args = D3D10DDIARG_CREATEDEVICE {
+        hRTDevice: D3D10DDI_HRTDEVICE {
+            handle: 0x2222usize as HANDLE,
+        },
+        Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
+        Version: D3DWDDM2_0_DDI_BUILD_VERSION << 16,
+        pKTCallbacks: &kt_cbs,
+        p11DeviceFuncs: (&mut dev_funcs as *mut D3DWDDM2_0DDI_DEVICEFUNCS)
+            as *mut D3D11DDI_DEVICEFUNCS,
+        hDrvDevice: D3D10DDI_HDEVICE {
+            pDrvPrivate: dev_storage.as_mut_ptr() as PVOID,
+        },
+        DXGIBaseDDI: DXGI_DDI_BASE_ARGS {
+            pDXGIBaseCallbacks: &dxgi_cbs,
+            pDXGIDDIBaseFunctions: (&mut dxgi14 as *mut DXGI1_4_DDI_BASE_FUNCTIONS)
+                as *mut DXGI1_1_DDI_BASE_FUNCTIONS,
+        },
+        hRTCoreLayer: D3D10DDI_HRTCORELAYER::default(),
+        p11UMCallbacks: core::ptr::null(),
+        Flags: 0,
+        ppfnRetrieveSubObject: core::ptr::null_mut(),
+    };
+    assert_eq!(
+        unsafe { (adapter_funcs.pfnCreateDevice.unwrap())(open_args.hAdapter, &mut create_dev_args) },
+        S_OK
+    );
+
+    let h_dev = create_dev_args.hDrvDevice;
+    let f = &dev_funcs.base.base.base;
+    let calc_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, PVOID) -> SIZE_T =
+        unsafe { core::mem::transmute(f.pfnCalcPrivateResourceSize) };
+    let create_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D11DDIARG_CREATERESOURCE,
+        D3D10DDI_HRESOURCE,
+        D3D10DDI_HRTRESOURCE,
+    ) = unsafe { core::mem::transmute(f.pfnCreateResource) };
+    let destroy_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE) =
+        unsafe { core::mem::transmute(f.pfnDestroyResource) };
+    let create_rtv: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW,
+        D3D10DDI_HRENDERTARGETVIEW,
+        D3D10DDI_HRTRENDERTARGETVIEW,
+    ) = unsafe { core::mem::transmute(f.pfnCreateRenderTargetView) };
+    let destroy_rtv: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRENDERTARGETVIEW) =
+        unsafe { core::mem::transmute(f.pfnDestroyRenderTargetView) };
+    let flush_wddm2: unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT) -> i32 =
+        unsafe { core::mem::transmute(f.pfnFlush.unwrap()) };
+
+    let res_sz = unsafe { calc_res(h_dev, core::ptr::null_mut()) };
+    let mip = D3D10DDI_MIPINFO {
+        TexelWidth: 64,
+        TexelHeight: 64,
+        TexelDepth: 1,
+        PhysicalWidth: 64,
+        PhysicalHeight: 64,
+        PhysicalDepth: 1,
+    };
+    let desc = D3D11DDIARG_CREATERESOURCE {
+        pMipInfoList: &mip,
+        pInitialDataUP: core::ptr::null(),
+        ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+        Usage: 0,
+        BindFlags: D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT,
+        MapFlags: 0,
+        MiscFlags: 0,
+        Format: 87,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        MipLevels: 1,
+        ArraySize: 1,
+        pPrimaryDesc: core::ptr::null_mut(),
+        ByteStride: 0,
+        DecoderBufferType: 0,
+        TextureLayout: 0,
+    };
+
+    let mut s0 = vec![0u8; res_sz];
+    let mut s1 = vec![0u8; res_sz];
+    let mut s2 = vec![0u8; res_sz];
+    let h0 = D3D10DDI_HRESOURCE { pDrvPrivate: s0.as_mut_ptr() as PVOID };
+    let h1 = D3D10DDI_HRESOURCE { pDrvPrivate: s1.as_mut_ptr() as PVOID };
+    let h2 = D3D10DDI_HRESOURCE { pDrvPrivate: s2.as_mut_ptr() as PVOID };
+    unsafe {
+        create_res(h_dev, &desc, h0, D3D10DDI_HRTRESOURCE::default());
+        create_res(h_dev, &desc, h1, D3D10DDI_HRTRESOURCE::default());
+        create_res(h_dev, &desc, h2, D3D10DDI_HRTRESOURCE::default());
+    }
+
+    // Create RTV on buffer 0 (initially host_res_id = 100)
+    let mut rtv_mem = 0u64;
+    let h_rtv = D3D10DDI_HRENDERTARGETVIEW {
+        pDrvPrivate: (&mut rtv_mem as *mut u64) as PVOID,
+    };
+    let rtv_desc = D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW {
+        hDrvResource: h0,
+        Format: 87,
+        ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+        Tex2D: D3DWDDM2_0DDIARG_TEX2D_RENDERTARGETVIEW {
+            MipSlice: 0,
+            FirstArraySlice: 0,
+            ArraySize: 1,
+            PlaneSlice: 0,
+        },
+    };
+    unsafe {
+        create_rtv(h_dev, &rtv_desc, h_rtv, D3D10DDI_HRTRENDERTARGETVIEW::default());
+        let _ = flush_wddm2(h_dev, 0, 0);
+    }
+    assert_eq!(SURFACE_CREATES.load(Ordering::SeqCst), 1);
+    assert_eq!(SAW_REBOUND_SURFACE_RES_ID.load(Ordering::SeqCst), 100);
+
+    // Rotate [h0, h1, h2] -> h0 must now take h1's identity (host_res_id = 101) and rebind RTV!
+    let res_arr = [
+        h0.pDrvPrivate as usize,
+        h1.pDrvPrivate as usize,
+        h2.pDrvPrivate as usize,
+    ];
+    let mut rot_args = DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES {
+        hDevice: h_dev.pDrvPrivate as usize,
+        pResources: res_arr.as_ptr(),
+        Resources: 3,
+    };
+    assert_eq!(
+        unsafe { (dxgi14.base1_3.base.pfnRotateResourceIdentities.unwrap())(&mut rot_args) },
+        S_OK
+    );
+    unsafe {
+        let _ = flush_wddm2(h_dev, 0, 0);
+    }
+    assert_eq!(
+        SURFACE_CREATES.load(Ordering::SeqCst),
+        2,
+        "RotateResourceIdentities must recreate VirGL RTV Surface on the new rotated host_res_id"
+    );
+    assert_eq!(
+        SAW_REBOUND_SURFACE_RES_ID.load(Ordering::SeqCst),
+        101,
+        "Buffer 0 RTV must now target buffer 1's host_res_id (101)"
+    );
+
+    unsafe {
+        destroy_rtv(h_dev, h_rtv);
+        destroy_res(h_dev, h0);
+        destroy_res(h_dev, h1);
+        destroy_res(h_dev, h2);
+        (f.pfnDestroyDevice.unwrap())(h_dev);
+        assert_eq!((adapter_funcs.pfnCloseAdapter.unwrap())(open_args.hAdapter), S_OK);
+    }
+}
+
+
 
