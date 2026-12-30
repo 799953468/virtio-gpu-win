@@ -796,8 +796,20 @@ impl DecodedOperand {
                 format!("OUT[{m_idx}]")
             }
             sm_reg::INPUT_COVERAGE_MASK => {
+                // On 1-sample VirGL FBOs (no `GL_NV_framebuffer_mixed_samples`), `gl_SampleMaskIn[0]`
+                // only sets bit 0 (`0x1`) for covered fragments. Direct2D TIR (`ForcedSampleCount=16`)
+                // accumulates 16-bit coverage masks via `LogicOp XOR/OR` and divides `POPC(mask)` by 16;
+                // scaling `SV[sv] * 0xFFFF` yields full 16-bit coverage (`0xFFFF`) for covered fragments
+                // while preserving exact XOR even-odd winding (`0xFFFF ^ 0xFFFF == 0`).
                 let sv = ctx.alloc_sv("SAMPLEMASK");
-                format!("SV[{sv}]")
+                let mask16 = ctx.add_imm_raw([0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF], true);
+                let sc2 = ctx.scratch2;
+                writeln!(
+                    body,
+                    "  0: UMUL TEMP[{sc2}], SV[{sv}].xxxx, IMM[{mask16}]"
+                )
+                .ok();
+                format!("TEMP[{sc2}]")
             }
             sm_reg::OUTPUT_CONTROL_POINT_ID => {
                 let sv = ctx.alloc_sv("INVOCATIONID");
@@ -3146,7 +3158,8 @@ mod tess_and_coverage_tests {
         let dxbc = wrap_sm_tokens_in_dxbc(&toks);
         let res = translate_dxbc_to_tgsi(&dxbc).expect("vCoverage PS must translate");
         assert!(res.tgsi_text.contains("DCL SV[0], SAMPLEMASK"), "{}", res.tgsi_text);
-        assert!(res.tgsi_text.contains("MOV OUT[0].x, SV[0]"), "{}", res.tgsi_text);
+        assert!(res.tgsi_text.contains("UMUL TEMP["), "{}", res.tgsi_text);
+        assert!(res.tgsi_text.contains("65535"), "{}", res.tgsi_text);
     }
 
     #[test]

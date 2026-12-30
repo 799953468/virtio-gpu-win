@@ -1708,10 +1708,9 @@ unsafe extern "system" fn umd_get_caps(
                 if data_size >= size_of::<D3D11_1DDI_D3D11_OPTIONS_DATA>() =>
             {
                 let out = &mut *(q.pData as *mut D3D11_1DDI_D3D11_OPTIONS_DATA);
-                // VirGL does not implement mixed-sample `ForcedSampleCount=16` TIR (`GL_NV_framebuffer_mixed_samples`),
-                // so reporting `OutputMergerLogicOp = 0` keeps Direct2D on full-opacity analytic AA instead of the
-                // 16-bit `vCoverage` + `LogicOp XOR` TIR mask path (where single-sampled `gl_SampleMaskIn[0]` only sets 1/16 bits).
-                out.OutputMergerLogicOp = 0;
+                // Mandatory for D3D11 Feature Level 11.1 (`d3d11.dll` returns DXGI_ERROR_DRIVER_INTERNAL_ERROR
+                // 0x887A0020 from D3D11CreateDevice if OutputMergerLogicOp == 0 on an FL 11.1 UMD).
+                out.OutputMergerLogicOp = 1;
                 out.AssignDebugBinarySupport = 0;
             }
             D3D11_1DDICAPS_ARCHITECTURE_INFO

@@ -629,7 +629,7 @@ fn test_wddm2_0_d3d11_1_dxgi1_4_directflip_paging_and_gpuva_lifecycle() {
         DataSize: core::mem::size_of::<D3D11_1DDI_D3D11_OPTIONS_DATA>() as UINT,
     };
     assert_eq!(unsafe { get_caps(open_args.hAdapter, &q_opt) }, S_OK);
-    assert_eq!(opt11_1.OutputMergerLogicOp, 0);
+    assert_eq!(opt11_1.OutputMergerLogicOp, 1);
 
     let mut mem_arch = D3DWDDM2_0DDI_MEMORY_ARCHITECTURE_CAPS::default();
     let q_mem = D3D10_2DDIARG_GETCAPS {
