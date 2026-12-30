@@ -2972,5 +2972,415 @@ fn test_umd_state_dedup_shader_cache_and_zero_shadow_retention() {
     }
 }
 
+#[test]
+fn test_srv_sampler_virgl_truncation_rotation_and_rtv_dirty_regression() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
+    use viogpu3d_umd::d3d11_umd::{open_adapter_10_2 as OpenAdapter10_2, UmdDevice};
+    use viogpu_abi::{
+        ViogpuEscapeCreateContext, ViogpuEscapeCreateResource3d, ViogpuEscapeHeader,
+        ViogpuEscapeOpcode, ViogpuEscapeSubmit3d,
+    };
+    use virtio_gpu_proto::virgl::{VirglCmd, VirglDecoder, VirglObjectType};
+    use wddm_sys::nt::{HANDLE, HRESULT, PVOID, S_OK};
+    use wddm_sys::umd::*;
+
+    static NEXT_RES: AtomicU32 = AtomicU32::new(600);
+    static FENCE: AtomicU32 = AtomicU32::new(1);
+    static CAPTURED_DWORDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    unsafe extern "system" fn mock_escape(
+        _h_adapter: HANDLE,
+        p_data: *const D3DDDICB_ESCAPE,
+    ) -> HRESULT {
+        if p_data.is_null() {
+            return S_OK;
+        }
+        let esc = &*p_data;
+        let slice = core::slice::from_raw_parts_mut(
+            esc.pPrivateDriverData as *mut u8,
+            esc.PrivateDriverDataSize as usize,
+        );
+        let hdr = core::ptr::read_unaligned(slice.as_ptr() as *const ViogpuEscapeHeader);
+        if let Ok(op) = hdr.validate() {
+            match op {
+                ViogpuEscapeOpcode::CreateContext => {
+                    let mut req = core::ptr::read_unaligned(
+                        slice.as_ptr() as *const ViogpuEscapeCreateContext,
+                    );
+                    req.out_ctx_id = 11;
+                    core::ptr::write_unaligned(
+                        slice.as_mut_ptr() as *mut ViogpuEscapeCreateContext,
+                        req,
+                    );
+                }
+                ViogpuEscapeOpcode::CreateResource3d => {
+                    let mut req = core::ptr::read_unaligned(
+                        slice.as_ptr() as *const ViogpuEscapeCreateResource3d,
+                    );
+                    req.out_res_id = NEXT_RES.fetch_add(1, Ordering::SeqCst);
+                    core::ptr::write_unaligned(
+                        slice.as_mut_ptr() as *mut ViogpuEscapeCreateResource3d,
+                        req,
+                    );
+                }
+                ViogpuEscapeOpcode::Submit3d => {
+                    let mut req = core::ptr::read_unaligned(
+                        slice.as_ptr() as *const ViogpuEscapeSubmit3d,
+                    );
+                    let hdr_sz = core::mem::size_of::<ViogpuEscapeSubmit3d>();
+                    let cmd_len = req.cmd_size as usize;
+                    let payload = &slice[hdr_sz..hdr_sz + cmd_len];
+                    if let Ok(mut guard) = CAPTURED_DWORDS.lock() {
+                        for chunk in payload.chunks_exact(4) {
+                            guard.push(u32::from_le_bytes([
+                                chunk[0], chunk[1], chunk[2], chunk[3],
+                            ]));
+                        }
+                    }
+                    req.out_fence_id = FENCE.fetch_add(1, Ordering::SeqCst) as u64;
+                    core::ptr::write_unaligned(
+                        slice.as_mut_ptr() as *mut ViogpuEscapeSubmit3d,
+                        req,
+                    );
+                }
+                _ => {}
+            }
+        }
+        S_OK
+    }
+
+    let collect_packets = |h_dev: D3D10DDI_HDEVICE,
+                           flush_fn: unsafe extern "system" fn(D3D10DDI_HDEVICE)|
+     -> Vec<(Option<VirglCmd>, Option<VirglObjectType>, Vec<u32>)> {
+        if let Ok(mut guard) = CAPTURED_DWORDS.lock() {
+            guard.clear();
+        }
+        unsafe { flush_fn(h_dev) };
+        let dwords = CAPTURED_DWORDS.lock().unwrap().clone();
+        let mut out = Vec::new();
+        let mut dec = VirglDecoder::new(&dwords);
+        while let Some(pkt) = dec.next_packet() {
+            let p = pkt.expect("valid virgl packet");
+            out.push((p.cmd, p.obj, p.payload.to_vec()));
+        }
+        out
+    };
+
+    let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
+    let mut open_args = D3D10DDIARG_OPENADAPTER {
+        hRTAdapter: D3D10DDI_HRTADAPTER {
+            handle: 0x2000 as HANDLE,
+        },
+        hAdapter: D3D10DDI_HADAPTER::default(),
+        Interface: D3D11_0_DDI_INTERFACE_VERSION,
+        Version: 4,
+        pAdapterCallbacks: core::ptr::null(),
+        pAdapterFuncs_2: &mut adapter_funcs,
+    };
+    assert_eq!(unsafe { OpenAdapter10_2(&mut open_args) }, S_OK);
+
+    let mut kt_cbs: D3DDDI_DEVICECALLBACKS = unsafe { core::mem::zeroed() };
+    kt_cbs.pfnEscapeCb = Some(mock_escape);
+
+    let mut dev_mem = vec![0u8; 64];
+    let mut dev_funcs = D3D11DDI_DEVICEFUNCS::default();
+    let mut dxgi_funcs: DXGI1_1_DDI_BASE_FUNCTIONS = unsafe { core::mem::zeroed() };
+    let mut create_dev = D3D10DDIARG_CREATEDEVICE {
+        hRTDevice: D3D10DDI_HRTDEVICE {
+            handle: 0x4000 as HANDLE,
+        },
+        Interface: D3D11_0_DDI_INTERFACE_VERSION,
+        Version: 4,
+        pKTCallbacks: &kt_cbs,
+        p11DeviceFuncs: &mut dev_funcs,
+        hDrvDevice: D3D10DDI_HDEVICE {
+            pDrvPrivate: dev_mem.as_mut_ptr() as PVOID,
+        },
+        DXGIBaseDDI: DXGI_DDI_BASE_ARGS {
+            pDXGIBaseCallbacks: core::ptr::null(),
+            pDXGIDDIBaseFunctions: &mut dxgi_funcs,
+        },
+        hRTCoreLayer: D3D10DDI_HRTCORELAYER {
+            handle: core::ptr::null_mut(),
+        },
+        p11UMCallbacks: core::ptr::null(),
+        Flags: 0,
+        ppfnRetrieveSubObject: core::ptr::null_mut(),
+    };
+    assert_eq!(
+        unsafe { (adapter_funcs.pfnCreateDevice.unwrap())(open_args.hAdapter, &mut create_dev) },
+        S_OK
+    );
+    let h_dev = create_dev.hDrvDevice;
+    let flush_fn = dev_funcs.pfnFlush.unwrap();
+
+    // Flush initial context setup.
+    let _ = collect_packets(h_dev, flush_fn);
+
+    // 1. SRV multi-slot + virglrenderer truncation regression:
+    //    Bind [101, 102] -> update slot 0 to [103] (must preserve slot 1 = 102!) ->
+    //    unbind slot 1 [0] -> rebind slot 1 [102] (must re-emit, NOT skip!) ->
+    //    repeat slot 1 [102] (must deduplicate to 0 packets!).
+    let mut srv_a = 101u32;
+    let mut srv_b = 102u32;
+    let mut srv_c = 103u32;
+    let mut srv_null = 0u32;
+    let mk_srv = |p: &mut u32| D3D10DDI_HSHADERRESOURCEVIEW {
+        pDrvPrivate: (p as *mut u32) as PVOID,
+    };
+    let ps_set_srvs: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        wddm_sys::nt::UINT,
+        wddm_sys::nt::UINT,
+        *const D3D10DDI_HSHADERRESOURCEVIEW,
+    ) = unsafe { core::mem::transmute(dev_funcs.pfnPsSetShaderResources) };
+
+    unsafe {
+        let pair_ab = [mk_srv(&mut srv_a), mk_srv(&mut srv_b)];
+        ps_set_srvs(h_dev, 0, 2, pair_ab.as_ptr());
+        let pkts = collect_packets(h_dev, flush_fn);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].0, Some(VirglCmd::SetSamplerViews));
+        assert_eq!(&pkts[0].2[1..], &[0, 101, 102]);
+
+        // Updating only slot 0 must still emit [103, 102] from start_slot=0 so virglrenderer
+        // does not truncate/unbind slot 1!
+        let one_c = [mk_srv(&mut srv_c)];
+        ps_set_srvs(h_dev, 0, 1, one_c.as_ptr());
+        let pkts = collect_packets(h_dev, flush_fn);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].0, Some(VirglCmd::SetSamplerViews));
+        assert_eq!(&pkts[0].2[1..], &[0, 103, 102]);
+
+        // Unbinding slot 1 shrinks the active prefix to [103].
+        let unbind_1 = [mk_srv(&mut srv_null)];
+        ps_set_srvs(h_dev, 1, 1, unbind_1.as_ptr());
+        let pkts = collect_packets(h_dev, flush_fn);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(&pkts[0].2[1..], &[0, 103]);
+
+        // Rebinding slot 1 to 102 MUST re-emit [103, 102]!
+        let rebind_b = [mk_srv(&mut srv_b)];
+        ps_set_srvs(h_dev, 1, 1, rebind_b.as_ptr());
+        let pkts = collect_packets(h_dev, flush_fn);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(&pkts[0].2[1..], &[0, 103, 102]);
+
+        // Identical repeat call must deduplicate to 0 packets.
+        ps_set_srvs(h_dev, 1, 1, rebind_b.as_ptr());
+        let pkts = collect_packets(h_dev, flush_fn);
+        assert!(pkts.is_empty(), "identical SRV bind should deduplicate");
+    }
+
+    // 2. Sampler remapping truncation (2-slot -> 1-slot -> 2-slot) AND remapped -> non-remapped
+    //    shader switch regression.
+    unsafe {
+        let dev_ptr = *(h_dev.pDrvPrivate as *const *mut UmdDevice);
+        let dev = &mut *dev_ptr;
+        dev.shader_sampler_pairs.insert(201, vec![(0, 0), (1, 0)]);
+        dev.shader_sampler_pairs.insert(202, vec![(0, 0)]);
+        // Shader 203 intentionally has NO `shader_sampler_pairs` entry.
+
+        let mut sh_two = 201u32;
+        let mut sh_one = 202u32;
+        let mut sh_plain = 203u32;
+        let mk_sh = |p: &mut u32| D3D10DDI_HSHADER {
+            pDrvPrivate: (p as *mut u32) as PVOID,
+        };
+        let mut samp1 = 301u32;
+        let mut samp2 = 302u32;
+        let mk_samp = |p: &mut u32| D3D10DDI_HSAMPLER {
+            pDrvPrivate: (p as *mut u32) as PVOID,
+        };
+
+        let ps_set_shader = dev_funcs.pfnPsSetShader.unwrap();
+        let ps_set_samplers: unsafe extern "system" fn(
+            D3D10DDI_HDEVICE,
+            wddm_sys::nt::UINT,
+            wddm_sys::nt::UINT,
+            *const D3D10DDI_HSAMPLER,
+        ) = core::mem::transmute(dev_funcs.pfnPsSetSamplers);
+        let draw_fn = dev_funcs.pfnDraw.unwrap();
+
+        // Bind 2-texture remapped shader + sampler 301 -> Draw must emit [301, 301].
+        ps_set_shader(h_dev, mk_sh(&mut sh_two));
+        let s1 = [mk_samp(&mut samp1)];
+        ps_set_samplers(h_dev, 0, 1, s1.as_ptr());
+        draw_fn(h_dev, 3, 0);
+        let pkts = collect_packets(h_dev, flush_fn);
+        let samp_pkts: Vec<&[u32]> = pkts
+            .iter()
+            .filter(|p| p.0 == Some(VirglCmd::BindSamplerStates))
+            .map(|p| p.2.as_slice())
+            .collect();
+        assert_eq!(samp_pkts.len(), 1);
+        assert_eq!(&samp_pkts[0][1..], &[0, 301, 301]);
+
+        // Switch to 1-texture remapped shader -> Draw truncates host sampler table to [301].
+        ps_set_shader(h_dev, mk_sh(&mut sh_one));
+        draw_fn(h_dev, 3, 0);
+        let pkts = collect_packets(h_dev, flush_fn);
+        let samp_pkts: Vec<&[u32]> = pkts
+            .iter()
+            .filter(|p| p.0 == Some(VirglCmd::BindSamplerStates))
+            .map(|p| p.2.as_slice())
+            .collect();
+        assert_eq!(samp_pkts.len(), 1);
+        assert_eq!(&samp_pkts[0][1..], &[0, 301]);
+
+        // Switch BACK to 2-texture remapped shader -> MUST re-emit [301, 301] (not skipped!).
+        ps_set_shader(h_dev, mk_sh(&mut sh_two));
+        draw_fn(h_dev, 3, 0);
+        let pkts = collect_packets(h_dev, flush_fn);
+        let samp_pkts: Vec<&[u32]> = pkts
+            .iter()
+            .filter(|p| p.0 == Some(VirglCmd::BindSamplerStates))
+            .map(|p| p.2.as_slice())
+            .collect();
+        assert_eq!(
+            samp_pkts.len(),
+            1,
+            "returning from 1-slot to 2-slot sampler table must re-emit BIND_SAMPLER_STATES"
+        );
+        assert_eq!(&samp_pkts[0][1..], &[0, 301, 301]);
+
+        // While remapped shader 201 is active, change sampler to 302 (deferred by `has_remap`),
+        // then switch to non-remapped shader 203 -> Draw MUST still emit [302]!
+        let s2 = [mk_samp(&mut samp2)];
+        ps_set_samplers(h_dev, 0, 1, s2.as_ptr());
+        ps_set_shader(h_dev, mk_sh(&mut sh_plain));
+        draw_fn(h_dev, 3, 0);
+        let pkts = collect_packets(h_dev, flush_fn);
+        let samp_pkts: Vec<&[u32]> = pkts
+            .iter()
+            .filter(|p| p.0 == Some(VirglCmd::BindSamplerStates))
+            .map(|p| p.2.as_slice())
+            .collect();
+        assert_eq!(
+            samp_pkts.len(),
+            1,
+            "switching from remapped shader to non-remapped shader must emit deferred sampler"
+        );
+        assert_eq!(&samp_pkts[0][1..], &[0, 302]);
+
+        // 3. Verify `active_rtvs_dirty_marked` resets even on empty `flush()`.
+        dev.active_rtvs_dirty_marked = true;
+        assert!(dev.encoder.is_empty());
+        let _ = dev.flush();
+        assert!(
+            !dev.active_rtvs_dirty_marked,
+            "empty flush() must still clear active_rtvs_dirty_marked"
+        );
+    }
+
+    // 4. Verify `RotateResourceIdentities` re-emits `SET_SAMPLER_VIEWS` for bound rotated SRVs.
+    let create_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D11DDIARG_CREATERESOURCE,
+        D3D10DDI_HRESOURCE,
+        D3D10DDI_HRTRESOURCE,
+    ) = unsafe { core::mem::transmute(dev_funcs.pfnCreateResource) };
+    let destroy_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE) =
+        unsafe { core::mem::transmute(dev_funcs.pfnDestroyResource) };
+    let create_srv: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D11DDIARG_CREATESHADERRESOURCEVIEW,
+        D3D10DDI_HSHADERRESOURCEVIEW,
+        D3D10DDI_HRTSHADERRESOURCEVIEW,
+    ) = unsafe { core::mem::transmute(dev_funcs.pfnCreateShaderResourceView) };
+    let destroy_srv: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HSHADERRESOURCEVIEW) =
+        unsafe { core::mem::transmute(dev_funcs.pfnDestroyShaderResourceView) };
+
+    let mip0 = D3D10DDI_MIPINFO {
+        TexelWidth: 64,
+        TexelHeight: 64,
+        TexelDepth: 1,
+        PhysicalWidth: 64,
+        PhysicalHeight: 64,
+        PhysicalDepth: 1,
+    };
+    let tex_desc = D3D11DDIARG_CREATERESOURCE {
+        pMipInfoList: &mip0,
+        pInitialDataUP: core::ptr::null(),
+        ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+        Usage: 0,
+        BindFlags: D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE,
+        MapFlags: 0,
+        MiscFlags: 0,
+        Format: 87,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        MipLevels: 1,
+        ArraySize: 1,
+        pPrimaryDesc: core::ptr::null_mut(),
+        ByteStride: 0,
+        DecoderBufferType: 0,
+        TextureLayout: 0,
+    };
+    let mut r0_priv = 0usize;
+    let mut r1_priv = 0usize;
+    let h_r0 = D3D10DDI_HRESOURCE {
+        pDrvPrivate: (&mut r0_priv as *mut usize) as PVOID,
+    };
+    let h_r1 = D3D10DDI_HRESOURCE {
+        pDrvPrivate: (&mut r1_priv as *mut usize) as PVOID,
+    };
+    let mut rot_srv_priv = 0u64;
+    let h_rot_srv = D3D10DDI_HSHADERRESOURCEVIEW {
+        pDrvPrivate: (&mut rot_srv_priv as *mut u64) as PVOID,
+    };
+    unsafe {
+        create_res(h_dev, &tex_desc, h_r0, D3D10DDI_HRTRESOURCE::default());
+        create_res(h_dev, &tex_desc, h_r1, D3D10DDI_HRTRESOURCE::default());
+        let srv_desc = D3D11DDIARG_CREATESHADERRESOURCEVIEW {
+            hDrvResource: h_r0,
+            Format: 87,
+            ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+            Data: [0, 1, 0, 0],
+        };
+        create_srv(
+            h_dev,
+            &srv_desc,
+            h_rot_srv,
+            D3D10DDI_HRTSHADERRESOURCEVIEW::default(),
+        );
+        // Bind ONLY `h_rot_srv` on PS slot 0 (and clear slot 1).
+        let bind_views = [h_rot_srv, mk_srv(&mut srv_null)];
+        ps_set_srvs(h_dev, 0, 2, bind_views.as_ptr());
+        let _ = collect_packets(h_dev, flush_fn);
+
+        let rot_arr = [h_r0.pDrvPrivate as usize, h_r1.pDrvPrivate as usize];
+        let mut rot_args = DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES {
+            hDevice: h_dev.pDrvPrivate as usize,
+            pResources: rot_arr.as_ptr(),
+            Resources: 2,
+        };
+        assert_eq!(
+            (dxgi_funcs.pfnRotateResourceIdentities.unwrap())(&mut rot_args),
+            S_OK
+        );
+        let pkts = collect_packets(h_dev, flush_fn);
+        let saw_recreate = pkts.iter().any(|p| {
+            p.0 == Some(VirglCmd::CreateObject) && p.1 == Some(VirglObjectType::SamplerView)
+        });
+        let saw_rebind = pkts.iter().any(|p| p.0 == Some(VirglCmd::SetSamplerViews));
+        assert!(saw_recreate, "RotateResourceIdentities must recreate SamplerView");
+        assert!(
+            saw_rebind,
+            "RotateResourceIdentities must re-emit SET_SAMPLER_VIEWS for bound rotated SRVs"
+        );
+
+        destroy_srv(h_dev, h_rot_srv);
+        destroy_res(h_dev, h_r1);
+        destroy_res(h_dev, h_r0);
+        (dev_funcs.pfnDestroyDevice.unwrap())(h_dev);
+        assert_eq!(
+            (adapter_funcs.pfnCloseAdapter.unwrap())(open_args.hAdapter),
+            S_OK
+        );
+    }
+}
+
+
 
 

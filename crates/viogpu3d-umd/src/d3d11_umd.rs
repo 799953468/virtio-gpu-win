@@ -360,9 +360,17 @@ pub struct UmdDevice {
     pub bound_vb_count: usize,
     pub active_shaders: [u32; 6],
     pub bound_ubs: [[(u32, u32, u32); 16]; 6],
+    /// Logical D3D11 SRV bindings (`t0..t31`) per shader stage.
     pub bound_srvs: [[u32; 32]; 6],
+    /// Last SRV table emitted to VirGL (`0..emitted_srv_counts[stage]`).
+    /// Tracked separately because `virglrenderer`'s `vrend_set_num_sampler_views` unbinds
+    /// every slot `>= start_slot + num_views`.
+    pub emitted_srvs: [[u32; 32]; 6],
+    pub emitted_srv_counts: [usize; 6],
     pub bound_samplers: [[u32; 16]; 6],
+    /// Last sampler-state table emitted to VirGL (`0..emitted_sampler_counts[stage]`).
     pub emitted_samplers: [[u32; 16]; 6],
+    pub emitted_sampler_counts: [usize; 6],
     pub samplers_dirty: [bool; 6],
     pub shader_sampler_pairs: FastU32Map<Vec<(u32, u32)>>,
     pub marker_mode: u32,
@@ -470,8 +478,11 @@ impl UmdDevice {
             active_shaders: [0; 6],
             bound_ubs: [[(0, 0, 0); 16]; 6],
             bound_srvs: [[0; 32]; 6],
+            emitted_srvs: [[0; 32]; 6],
+            emitted_srv_counts: [0; 6],
             bound_samplers: [[0; 16]; 6],
             emitted_samplers: [[0; 16]; 6],
+            emitted_sampler_counts: [0; 6],
             samplers_dirty: [false; 6],
             shader_sampler_pairs: FastU32Map::default(),
             marker_mode: 0,
@@ -757,6 +768,8 @@ impl UmdDevice {
 
     pub fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32) {
         let vp = VirglViewport::from_d3d11(x, y, width, height, 0.0, 1.0);
+        self.bound_viewports[0] = vp;
+        self.bound_vp_count = 1;
         self.encoder.set_viewport_state(0, &[vp]);
     }
 
@@ -801,6 +814,63 @@ impl UmdDevice {
             .clear(clear_flags, [0.0; 4], depth as f64, stencil as u32);
     }
 
+    /// Emits `VIRGL_CCMD_SET_SAMPLER_VIEWS` from slot `0` covering the full active prefix of
+    /// `self.bound_srvs[stage_idx]` whenever the emitted table differs from the logical D3D11 table.
+    ///
+    /// Emitting from `start_slot = 0` prevents `virglrenderer`'s `vrend_set_num_sampler_views`
+    /// truncation (which unbinds all slots `>= start_slot + num_views`) from wiping out higher
+    /// texture slots (e.g. Direct2D `t1` glyph/mask textures when `t0` is updated).
+    fn emit_sampler_views_if_changed(&mut self, stage_idx: usize, stage: PipeShaderType) {
+        let mut active_len = 0usize;
+        for slot in (0..32).rev() {
+            if self.bound_srvs[stage_idx][slot] != 0 {
+                active_len = slot + 1;
+                break;
+            }
+        }
+        if self.emitted_srv_counts[stage_idx] == active_len
+            && self.emitted_srvs[stage_idx][..active_len] == self.bound_srvs[stage_idx][..active_len]
+        {
+            return;
+        }
+        if active_len > 0 {
+            self.emitted_srvs[stage_idx][..active_len]
+                .copy_from_slice(&self.bound_srvs[stage_idx][..active_len]);
+        }
+        if active_len < 32 {
+            self.emitted_srvs[stage_idx][active_len..].fill(0);
+        }
+        self.emitted_srv_counts[stage_idx] = active_len;
+        let snapshot = self.bound_srvs[stage_idx];
+        self.encoder
+            .set_sampler_views(stage, 0, &snapshot[..active_len]);
+    }
+
+    /// Emits `VIRGL_CCMD_BIND_SAMPLER_STATES` from slot `0` whenever `(count, handles[..count])`
+    /// differs from the last table emitted to `virglrenderer`, properly zeroing truncated tail slots.
+    fn emit_sampler_states_if_changed(
+        &mut self,
+        stage_idx: usize,
+        stage: PipeShaderType,
+        desired: &[u32],
+    ) {
+        let len = desired.len().min(16);
+        if self.emitted_sampler_counts[stage_idx] == len
+            && self.emitted_samplers[stage_idx][..len] == desired[..len]
+        {
+            return;
+        }
+        if len > 0 {
+            self.emitted_samplers[stage_idx][..len].copy_from_slice(&desired[..len]);
+        }
+        if len < 16 {
+            self.emitted_samplers[stage_idx][len..].fill(0);
+        }
+        self.emitted_sampler_counts[stage_idx] = len;
+        self.encoder
+            .bind_sampler_states(stage, 0, &desired[..len]);
+    }
+
     /// Reconciles separate D3D11 SRV (`tN`) and Sampler (`sM`) bindings onto VirGL combined
     /// texture-sampler units (`SAMP[N]`) whenever the active shader or sampler table changed.
     #[inline]
@@ -832,27 +902,38 @@ impl UmdDevice {
             }
             self.samplers_dirty[idx] = false;
             let sh_handle = self.active_shaders[idx];
-            if sh_handle == 0 {
-                continue;
-            }
-            if let Some(pairs) = self.shader_sampler_pairs.get(&sh_handle) {
-                let mut max_slot = 0usize;
-                let mut combined = [0u32; 16];
-                for &(res_slot, samp_slot) in pairs {
-                    let rs = res_slot as usize;
-                    let ss = samp_slot as usize;
-                    if rs < 16 && ss < 16 {
-                        combined[rs] = self.bound_samplers[idx][ss];
-                        if rs + 1 > max_slot {
-                            max_slot = rs + 1;
+            if sh_handle != 0 {
+                if let Some(pairs) = self.shader_sampler_pairs.get(&sh_handle) {
+                    let mut max_slot = 0usize;
+                    let mut combined = [0u32; 16];
+                    for &(res_slot, samp_slot) in pairs {
+                        let rs = res_slot as usize;
+                        let ss = samp_slot as usize;
+                        if rs < 16 && ss < 16 {
+                            combined[rs] = self.bound_samplers[idx][ss];
+                            if rs + 1 > max_slot {
+                                max_slot = rs + 1;
+                            }
                         }
                     }
+                    if max_slot > 0 {
+                        self.emit_sampler_states_if_changed(idx, stage, &combined[..max_slot]);
+                    }
+                    continue;
                 }
-                if max_slot > 0 && self.emitted_samplers[idx][..max_slot] != combined[..max_slot] {
-                    self.emitted_samplers[idx][..max_slot].copy_from_slice(&combined[..max_slot]);
-                    self.encoder
-                        .bind_sampler_states(stage, 0, &combined[..max_slot]);
+            }
+            // Fallback for shaders without remapped `shader_sampler_pairs` (or when `PSSetSamplers`
+            // was deferred while a remapped shader was previously active): emit direct `bound_samplers`.
+            let mut active_len = 0usize;
+            for slot in (0..16).rev() {
+                if self.bound_samplers[idx][slot] != 0 {
+                    active_len = slot + 1;
+                    break;
                 }
+            }
+            if active_len > 0 {
+                let bound = self.bound_samplers[idx];
+                self.emit_sampler_states_if_changed(idx, stage, &bound[..active_len]);
             }
         }
     }
@@ -937,6 +1018,9 @@ impl UmdDevice {
     /// follows with a 24-byte fence-linked `pfnSubmitCommandCb` so `VidSch` tracks host VirGL
     /// completion time and reports live 3D Engine % utilization in Windows Task Manager.
     pub fn flush(&mut self) -> Result<u64, viogpu_abi::ViogpuStatus> {
+        // Always reset RTV dirty-marking state on flush (even when the encoder was already empty
+        // after an auto-flush) so subsequent draws to the same still-bound RTV re-mark it dirty.
+        self.active_rtvs_dirty_marked = false;
         if self.encoder.is_empty() {
             return Ok(self.last_submitted_fence);
         }
@@ -1516,9 +1600,9 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
                 let packed_len = (box_stride as usize).saturating_mul(h as usize);
                 if packed_len > 0 && packed_len <= MAX_ESCAPE_TRANSFER_BYTES {
                     let mut packed = core::mem::take(&mut dev.pack_scratch);
+                    packed.clear();
                     if packed.capacity() < packed_len {
-                        let extra = packed_len.saturating_sub(packed.len());
-                        packed.reserve(extra);
+                        packed.reserve(packed_len);
                     }
                     unsafe {
                         packed.set_len(packed_len);
@@ -1684,6 +1768,7 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
         res.has_downloaded_once = true;
         res.dirty_read_full = false;
         res.dirty_read_box = None;
+        dev.active_rtvs_dirty_marked = false;
     }
 
     let mut df = viogpu_abi::umd_diag_flags::MAP_READ_CALLED;
@@ -1740,6 +1825,7 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
 ) {
     let res_ptr = res as *mut UmdResource;
     dev.dirty_aperture_resources.retain(|&p| p != res_ptr);
+    dev.active_rtvs_dirty_marked = false;
     if res.host_res_id == 0
         || res.km_alloc_handle == 0
         || res.is_scanout_primary
@@ -2335,8 +2421,11 @@ unsafe extern "system" fn umd_create_device(
                 active_shaders: [0u32; 6],
                 bound_ubs: [[(0, 0, 0); 16]; 6],
                 bound_srvs: [[0; 32]; 6],
+                emitted_srvs: [[0; 32]; 6],
+                emitted_srv_counts: [0; 6],
                 bound_samplers: [[0u32; 16]; 6],
                 emitted_samplers: [[0u32; 16]; 6],
+                emitted_sampler_counts: [0; 6],
                 samplers_dirty: [false; 6],
                 shader_sampler_pairs: FastU32Map::default(),
                 marker_mode: 0,
@@ -3138,6 +3227,8 @@ unsafe extern "system" fn dxgi_rotate_resource_identities(
     dev.active_rtvs_dirty_marked = false;
 
     // Rebind any existing VirGL SamplerViews pointing to rotated resources.
+    // Destroying a `SamplerView` handle in `virglrenderer` unbinds it on the host, so we must
+    // invalidate `emitted_srvs` for any stage referencing rotated views and re-emit them immediately.
     let srv_updates: Vec<(u32, SrvMeta, u32)> = dev
         .srv_metas
         .iter()
@@ -3150,6 +3241,7 @@ unsafe extern "system" fn dxgi_rotate_resource_identities(
             }
         })
         .collect();
+    let mut rotated_srv_stages = [false; 6];
     for (handle, mut meta, new_id) in srv_updates {
         if new_id != 0 {
             dev.encoder
@@ -3167,6 +3259,28 @@ unsafe extern "system" fn dxgi_rotate_resource_identities(
             );
             meta.host_res_id = new_id;
             dev.srv_metas.insert(handle, meta);
+            for stage_idx in 0..6 {
+                if dev.bound_srvs[stage_idx].contains(&handle)
+                    || dev.emitted_srvs[stage_idx].contains(&handle)
+                {
+                    rotated_srv_stages[stage_idx] = true;
+                }
+            }
+        }
+    }
+    const SRV_STAGES: [PipeShaderType; 6] = [
+        PipeShaderType::Vertex,
+        PipeShaderType::Fragment,
+        PipeShaderType::Geometry,
+        PipeShaderType::TessCtrl,
+        PipeShaderType::TessEval,
+        PipeShaderType::Compute,
+    ];
+    for (stage_idx, &stage) in SRV_STAGES.iter().enumerate() {
+        if rotated_srv_stages[stage_idx] {
+            dev.emitted_srvs[stage_idx].fill(0);
+            dev.emitted_srv_counts[stage_idx] = 0;
+            dev.emit_sampler_views_if_changed(stage_idx, stage);
         }
     }
 
@@ -4412,12 +4526,36 @@ unsafe extern "system" fn umd_destroy_resource(
         *slot = core::ptr::null_mut();
         if let Some(dev) = get_dev(h_dev) {
             dev.dirty_aperture_resources.retain(|&p| p != ptr);
+            // Scrub any SRV handles referencing the destroyed resource before removing `srv_metas`.
+            let mut dead_srvs = [0u32; 16];
+            let mut dead_srv_cnt = 0usize;
+            for (&srv_h, meta) in &dev.srv_metas {
+                if meta.res_ptr == ptr && dead_srv_cnt < dead_srvs.len() {
+                    dead_srvs[dead_srv_cnt] = srv_h;
+                    dead_srv_cnt += 1;
+                }
+            }
+            for &srv_h in &dead_srvs[..dead_srv_cnt] {
+                for stage_idx in 0..6 {
+                    for slot in dev.bound_srvs[stage_idx].iter_mut() {
+                        if *slot == srv_h {
+                            *slot = 0;
+                        }
+                    }
+                    if dev.emitted_srvs[stage_idx].contains(&srv_h) {
+                        dev.emitted_srvs[stage_idx].fill(0);
+                        dev.emitted_srv_counts[stage_idx] = 0;
+                    }
+                }
+            }
             dev.rtv_resources.retain(|_, &mut p| p != ptr);
             dev.rtv_metas.retain(|_, m| m.res_ptr != ptr);
             dev.srv_metas.retain(|_, m| m.res_ptr != ptr);
             for slot in &mut dev.active_rtv_ptrs[..dev.active_rtv_ptr_count] {
                 if *slot == ptr {
                     *slot = core::ptr::null_mut();
+                    dev.fb_state_bound = false;
+                    dev.active_rtvs_dirty_marked = false;
                 }
             }
             if res.host_res_id != 0 {
@@ -4947,9 +5085,9 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
                     );
                 } else {
                     let mut packed = core::mem::take(&mut dev.pack_scratch);
+                    packed.clear();
                     if packed.capacity() < total_packed_bytes {
-                        let extra = total_packed_bytes.saturating_sub(packed.len());
-                        packed.reserve(extra);
+                        packed.reserve(total_packed_bytes);
                     }
                     packed.set_len(total_packed_bytes);
                     for r in 0..copy_rows {
@@ -5023,9 +5161,9 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
                     )
                 } else {
                     let mut packed = core::mem::take(&mut dev.pack_scratch);
+                    packed.clear();
                     if packed.capacity() < chunk_bytes {
-                        let extra = chunk_bytes.saturating_sub(packed.len());
-                        packed.reserve(extra);
+                        packed.reserve(chunk_bytes);
                     }
                     packed.set_len(chunk_bytes);
                     for r in 0..chunk_rows {
@@ -5700,11 +5838,15 @@ unsafe extern "system" fn umd_destroy_shader_resource_view(
     let handle = read_handle_u32(h_srv.pDrvPrivate);
     if handle != 0 {
         if let Some(dev) = get_dev(h_dev) {
-            for stage_srvs in &mut dev.bound_srvs {
-                for slot in stage_srvs.iter_mut() {
+            for stage_idx in 0..6 {
+                for slot in dev.bound_srvs[stage_idx].iter_mut() {
                     if *slot == handle {
                         *slot = 0;
                     }
+                }
+                if dev.emitted_srvs[stage_idx].contains(&handle) {
+                    dev.emitted_srvs[stage_idx].fill(0);
+                    dev.emitted_srv_counts[stage_idx] = 0;
                 }
             }
             dev.encoder
@@ -6296,11 +6438,11 @@ unsafe extern "system" fn umd_destroy_sampler(
                     }
                 }
             }
-            for stage_emitted in &mut dev.emitted_samplers {
-                for slot in stage_emitted.iter_mut() {
-                    if *slot == handle {
-                        *slot = 0;
-                    }
+            for stage_idx in 0..6 {
+                if dev.emitted_samplers[stage_idx].contains(&handle) {
+                    dev.emitted_samplers[stage_idx].fill(0);
+                    dev.emitted_sampler_counts[stage_idx] = 0;
+                    dev.samplers_dirty[stage_idx] = true;
                 }
             }
             dev.encoder
@@ -6790,21 +6932,12 @@ unsafe fn set_shader_resources_stage(
     }
     let stage_idx = pipe_shader_stage_idx(stage);
     let clamped_num = (num_views as usize).min(32 - start_slot as usize);
-    let mut handles = [0u32; 32];
-    let mut changed = false;
     for i in 0..clamped_num {
         let h = read_handle_u32((*views.add(i)).pDrvPrivate);
-        handles[i] = h;
         let slot = (start_slot as usize) + i;
-        if dev.bound_srvs[stage_idx][slot] != h {
-            dev.bound_srvs[stage_idx][slot] = h;
-            changed = true;
-        }
+        dev.bound_srvs[stage_idx][slot] = h;
     }
-    if changed {
-        dev.encoder
-            .set_sampler_views(stage, start_slot, &handles[..clamped_num]);
-    }
+    dev.emit_sampler_views_if_changed(stage_idx, stage);
 }
 
 unsafe extern "system" fn umd_vs_set_shader_resources(
@@ -6893,19 +7026,13 @@ unsafe fn set_samplers_stage(
     }
     let stage_idx = pipe_shader_stage_idx(stage);
     let clamped_num = (num_samplers as usize).min(16 - start_slot as usize);
-    let mut handles = [0u32; 16];
     let mut changed = false;
-    let mut emitted_changed = false;
     for i in 0..clamped_num {
         let h = read_handle_u32((*samplers.add(i)).pDrvPrivate);
-        handles[i] = h;
         let slot = (start_slot as usize) + i;
         if dev.bound_samplers[stage_idx][slot] != h {
             dev.bound_samplers[stage_idx][slot] = h;
             changed = true;
-        }
-        if dev.emitted_samplers[stage_idx][slot] != h {
-            emitted_changed = true;
         }
     }
     if changed {
@@ -6915,12 +7042,16 @@ unsafe fn set_samplers_stage(
     // double emission right before `sync_sampler_bindings` overwrites the exact same slots).
     let active_sh = dev.active_shaders[stage_idx];
     let has_remap = active_sh != 0 && dev.shader_sampler_pairs.contains_key(&active_sh);
-    if emitted_changed && !has_remap {
-        for i in 0..clamped_num {
-            dev.emitted_samplers[stage_idx][(start_slot as usize) + i] = handles[i];
+    if !has_remap {
+        let mut active_len = 0usize;
+        for slot in (0..16).rev() {
+            if dev.bound_samplers[stage_idx][slot] != 0 {
+                active_len = slot + 1;
+                break;
+            }
         }
-        dev.encoder
-            .bind_sampler_states(stage, start_slot, &handles[..clamped_num]);
+        let bound = dev.bound_samplers[stage_idx];
+        dev.emit_sampler_states_if_changed(stage_idx, stage, &bound[..active_len]);
     }
 }
 
