@@ -81,9 +81,38 @@ pub const MM_NON_CACHED: u32 = 0;
 pub const MM_CACHED: u32 = 1;
 pub const MM_WRITE_COMBINED: u32 = 2;
 
-// Registry constants for `RtlWriteRegistryValue`
+// Registry constants for `RtlWriteRegistryValue` / `RtlQueryRegistryValues`
 pub const RTL_REGISTRY_SERVICES: u32 = 1;
 pub const REG_DWORD: u32 = 4;
+pub const RTL_QUERY_REGISTRY_DIRECT: u32 = 0x0000_0020;
+pub const RTL_QUERY_REGISTRY_TYPECHECK: u32 = 0x0000_0100;
+pub const RTL_QUERY_REGISTRY_TYPECHECK_SHIFT: u32 = 24;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RTL_QUERY_REGISTRY_TABLE {
+    pub QueryRoutine: PVOID,
+    pub Flags: u32,
+    pub Name: *mut u16,
+    pub EntryContext: PVOID,
+    pub DefaultType: u32,
+    pub DefaultData: PVOID,
+    pub DefaultLength: u32,
+}
+
+impl Default for RTL_QUERY_REGISTRY_TABLE {
+    fn default() -> Self {
+        Self {
+            QueryRoutine: core::ptr::null_mut(),
+            Flags: 0,
+            Name: core::ptr::null_mut(),
+            EntryContext: core::ptr::null_mut(),
+            DefaultType: 0,
+            DefaultData: core::ptr::null_mut(),
+            DefaultLength: 0,
+        }
+    }
+}
 
 // DbgPrintEx component/level constants
 pub const DPFLTR_IHVVIDEO_ID: u32 = 77;
@@ -333,6 +362,13 @@ extern "system" {
         ValueData: PVOID,
         ValueLength: u32,
     ) -> NTSTATUS;
+    pub fn RtlQueryRegistryValues(
+        RelativeTo: u32,
+        Path: *const u16,
+        QueryTable: *mut RTL_QUERY_REGISTRY_TABLE,
+        Context: PVOID,
+        Environment: PVOID,
+    ) -> NTSTATUS;
     pub fn DbgPrintEx(ComponentId: u32, Level: u32, Format: *const u8, ...) -> u32;
 }
 
@@ -342,4 +378,5 @@ const _: () = {
     assert!(core::mem::size_of::<CM_PARTIAL_RESOURCE_DESCRIPTOR>() == 20);
     assert!(core::mem::size_of::<KTIMER>() == 64);
     assert!(core::mem::size_of::<KDPC>() == 64);
+    assert!(core::mem::size_of::<RTL_QUERY_REGISTRY_TABLE>() == 56);
 };

@@ -177,6 +177,62 @@ unsafe fn kdiag_u32(name_utf16_nul: &[u16], val: u32) {
     );
 }
 
+/// Reads a `REG_DWORD` configuration value under `HKLM\SYSTEM\CurrentControlSet\Services\viogpu3d`
+/// at `PASSIVE_LEVEL`, returning `default` if missing or of an unexpected type.
+unsafe fn kreg_read_u32(name_utf16_nul: &[u16], default: u32) -> u32 {
+    const SVC_PATH: [u16; 9] = [
+        b'v' as u16,
+        b'i' as u16,
+        b'o' as u16,
+        b'g' as u16,
+        b'p' as u16,
+        b'u' as u16,
+        b'3' as u16,
+        b'd' as u16,
+        0,
+    ];
+    let mut result = default;
+    let mut default_val = default;
+    let mut table = [
+        RTL_QUERY_REGISTRY_TABLE {
+            QueryRoutine: core::ptr::null_mut(),
+            Flags: RTL_QUERY_REGISTRY_DIRECT
+                | RTL_QUERY_REGISTRY_TYPECHECK
+                | (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT),
+            Name: name_utf16_nul.as_ptr() as *mut u16,
+            EntryContext: (&mut result as *mut u32) as PVOID,
+            DefaultType: REG_DWORD,
+            DefaultData: (&mut default_val as *mut u32) as PVOID,
+            DefaultLength: 4,
+        },
+        RTL_QUERY_REGISTRY_TABLE::default(),
+    ];
+    let status = RtlQueryRegistryValues(
+        RTL_REGISTRY_SERVICES,
+        SVC_PATH.as_ptr(),
+        table.as_mut_ptr(),
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    );
+    if status == STATUS_SUCCESS {
+        result
+    } else {
+        default
+    }
+}
+
+/// Cached value of `HKLM\SYSTEM\CurrentControlSet\Services\viogpu3d\EnableCrossAdapter`.
+/// When `false` (default), `CrossAdapterResource` (`0x10`) stays cleared so `RdpIdd.dll` binds
+/// RDP sessions to WARP. Set `EnableCrossAdapter = 1` (DWORD) and restart the adapter/VM to
+/// advertise `CrossAdapterResource` for hardware 3D RDP testing.
+static ENABLE_CROSS_ADAPTER: AtomicBool = AtomicBool::new(false);
+
+const CFG_ENABLE_CROSS_ADAPTER: [u16; 19] = [
+    b'E' as u16, b'n' as u16, b'a' as u16, b'b' as u16, b'l' as u16, b'e' as u16,
+    b'C' as u16, b'r' as u16, b'o' as u16, b's' as u16, b's' as u16,
+    b'A' as u16, b'd' as u16, b'a' as u16, b'p' as u16, b't' as u16, b'e' as u16, b'r' as u16, 0,
+];
+
 /// Writes a diagnostic `REG_SZ` string under `HKLM\SYSTEM\CurrentControlSet\Services\viogpu3d`
 /// at `PASSIVE_LEVEL` for high-signal live UMD playback diagnostics.
 unsafe fn kdiag_str(name_utf16_nul: &[u16], ascii: &[u8]) {
@@ -349,6 +405,12 @@ pub unsafe fn driver_entry(
     kdiag_u32(&DIAG_UMD_COUNTS, 0);
     kdiag_u32(&DIAG_UMD_PROC, 0);
     kdiag_str(&DIAG_LOG, b"");
+
+    let cross_adapter = kreg_read_u32(&CFG_ENABLE_CROSS_ADAPTER, 0) != 0;
+    ENABLE_CROSS_ADAPTER.store(cross_adapter, Ordering::Release);
+    if cross_adapter {
+        klog_info(b"[viogpu3d] EnableCrossAdapter=1: advertising CrossAdapterResource (0x10) for RDP 3D\n\0");
+    }
 
     let mut init = Box::new(DRIVER_INITIALIZATION_DATA::default());
     init.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
@@ -1139,11 +1201,18 @@ unsafe extern "system" fn ddi_query_adapter_info(
             // MultiEngineAware (0x1) | PreemptionAware (0x4) | NoDmaPatching (0x8) | CancelCommandAware (0x10)
             caps.SchedulingCaps = 0x1D;
             // WDDM 2.0: VirtualAddressingSupported (0x20) | GpuMmuSupported (0x40).
-            // Deliberately keep CrossAdapterResource (0x10) = 0 so Windows IddCx (`RdpIdd.dll`)
-            // binds Remote Desktop sessions directly to WARP on attempt #1 (0s black screen,
-            // 0 `dwm.exe` crash retries) while VirtIO-GPU 3D serves full WDDM 2.0 D3D11.1+
-            // acceleration and 1 GB Dedicated VRAM for all 3D applications & benchmarks.
-            caps.MemoryManagementCaps = [0x0000_0060, 0];
+            // CrossAdapterResource (0x10) is controlled by registry DWORD `EnableCrossAdapter`
+            // under `HKLM\SYSTEM\CurrentControlSet\Services\viogpu3d` (default 0):
+            // - 0 (default): Windows IddCx (`RdpIdd.dll`) binds RDP sessions directly to WARP
+            //   (safe fallback avoiding black screens / `dwm.exe` crash retries).
+            // - 1: advertises `CrossAdapterResource (0x10)` so RDP can use hardware 3D acceleration
+            //   when paired with `bEnumerateHWBeforeSW = 1`.
+            let mm_caps = if ENABLE_CROSS_ADAPTER.load(Ordering::Acquire) {
+                0x0000_0070
+            } else {
+                0x0000_0060
+            };
+            caps.MemoryManagementCaps = [mm_caps, 0];
             caps.GpuEngineTopology.NbAsymetricProcessingNodes = 1;
             caps.WDDMVersion = DXGKDDI_WDDMv2;
             caps.PreemptionCaps = [

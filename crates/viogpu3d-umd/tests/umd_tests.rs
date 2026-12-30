@@ -3381,6 +3381,588 @@ fn test_srv_sampler_virgl_truncation_rotation_and_rtv_dirty_regression() {
     }
 }
 
+#[test]
+fn test_a8_unorm_rgba8_emulation_and_clear_view_scissor_regression() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
+    use viogpu3d_umd::d3d11_umd::{open_adapter_10_2 as OpenAdapter10_2, UmdDevice};
+    use viogpu_abi::{
+        ViogpuEscapeAdapterCaps, ViogpuEscapeCreateContext, ViogpuEscapeCreateResource3d,
+        ViogpuEscapeHeader, ViogpuEscapeOpcode, ViogpuEscapeSubmit3d, ViogpuEscapeTransfer3d,
+    };
+    use virtio_gpu_proto::format::{PipeBindFlags, PipeFormat, PipeTextureTarget};
+    use virtio_gpu_proto::virgl::{VirglCmd, VirglDecoder, VirglObjectType};
+    use wddm_sys::nt::{BOOL, E_INVALIDARG, HANDLE, HRESULT, PVOID, RECT, S_OK, UINT};
+    use wddm_sys::umd::*;
+
+    static LAST_CREATE_FMT: AtomicU32 = AtomicU32::new(0);
+    static NEXT_RES_ID: AtomicU32 = AtomicU32::new(500);
+    static CAPTURED_VIRGL: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    static LAST_DOWNLOAD_STRIDE: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn mock_query_adapter(
+        _h_adapter: HANDLE,
+        args: *mut D3DDDICB_QUERYADAPTERINFO,
+    ) -> HRESULT {
+        if !args.is_null() && !(*args).pPrivateDriverData.is_null() {
+            let caps = &mut *((*args).pPrivateDriverData as *mut ViogpuEscapeAdapterCaps);
+            caps.cap_flags = viogpu_abi::adapter_cap_flags::VIRGL_3D;
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_escape(
+        _h_adapter: HANDLE,
+        args: *const D3DDDICB_ESCAPE,
+    ) -> HRESULT {
+        if args.is_null() || (*args).pPrivateDriverData.is_null() {
+            return E_INVALIDARG;
+        }
+        let data = core::slice::from_raw_parts_mut(
+            (*args).pPrivateDriverData as *mut u8,
+            (*args).PrivateDriverDataSize as usize,
+        );
+        if data.len() < core::mem::size_of::<ViogpuEscapeHeader>() {
+            return E_INVALIDARG;
+        }
+        let hdr = core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeHeader);
+        match ViogpuEscapeOpcode::from_u32(hdr.opcode) {
+            Some(ViogpuEscapeOpcode::CreateContext) => {
+                let mut req =
+                    core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeCreateContext);
+                req.out_ctx_id = 19;
+                core::ptr::write_unaligned(data.as_mut_ptr() as *mut ViogpuEscapeCreateContext, req);
+            }
+            Some(ViogpuEscapeOpcode::CreateResource3d) => {
+                let mut req = core::ptr::read_unaligned(
+                    data.as_ptr() as *const ViogpuEscapeCreateResource3d,
+                );
+                LAST_CREATE_FMT.store(req.format, Ordering::SeqCst);
+                req.out_res_id = NEXT_RES_ID.fetch_add(1, Ordering::SeqCst);
+                core::ptr::write_unaligned(
+                    data.as_mut_ptr() as *mut ViogpuEscapeCreateResource3d,
+                    req,
+                );
+            }
+            Some(ViogpuEscapeOpcode::Submit3d) => {
+                let req = core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeSubmit3d);
+                let hdr_sz = core::mem::size_of::<ViogpuEscapeSubmit3d>();
+                let payload = &data[hdr_sz..hdr_sz + (req.cmd_size as usize).min(data.len() - hdr_sz)];
+                let mut guard = CAPTURED_VIRGL.lock().unwrap();
+                for chunk in payload.chunks_exact(4) {
+                    guard.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+            }
+            Some(ViogpuEscapeOpcode::TransferFromHost3d) => {
+                let req = core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeTransfer3d);
+                LAST_DOWNLOAD_STRIDE.store(req.stride, Ordering::SeqCst);
+                let hdr_sz = core::mem::size_of::<ViogpuEscapeTransfer3d>();
+                let avail = data.len() - hdr_sz;
+                let payload = &mut data[hdr_sz..hdr_sz + (req.data_size as usize).min(avail)];
+                // Populate 4-BPP RGBA8 host pixels where pixel `i` has alpha = `0x40 + i`.
+                for (i, px) in payload.chunks_exact_mut(4).enumerate() {
+                    px[0] = 0xAA;
+                    px[1] = 0xBB;
+                    px[2] = 0xCC;
+                    px[3] = (0x40u8).wrapping_add(i as u8);
+                }
+            }
+            _ => {}
+        }
+        S_OK
+    }
+
+    fn parse_packets(dwords: &[u32]) -> Vec<(Option<VirglCmd>, Option<VirglObjectType>, Vec<u32>)> {
+        let mut out = Vec::new();
+        let mut dec = VirglDecoder::new(dwords);
+        while let Some(Ok(pkt)) = dec.next_packet() {
+            out.push((pkt.cmd, pkt.obj, pkt.payload.to_vec()));
+        }
+        out
+    }
+
+    let collect_packets = |h_dev: D3D10DDI_HDEVICE,
+                           flush_fn: unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT) -> BOOL|
+     -> Vec<(Option<VirglCmd>, Option<VirglObjectType>, Vec<u32>)> {
+        unsafe {
+            let _ = flush_fn(h_dev, 0);
+        }
+        let mut guard = CAPTURED_VIRGL.lock().unwrap();
+        let dwords = core::mem::take(&mut *guard);
+        parse_packets(&dwords)
+    };
+
+    LAST_CREATE_FMT.store(0, Ordering::SeqCst);
+    LAST_DOWNLOAD_STRIDE.store(0, Ordering::SeqCst);
+    CAPTURED_VIRGL.lock().unwrap().clear();
+
+    let adapter_cbs = D3DDDI_ADAPTERCALLBACKS {
+        pfnQueryAdapterInfoCb: Some(mock_query_adapter),
+        pfnGetMultisampleMethodListCb: core::ptr::null_mut(),
+        pfnQueryAdapterInfoCb2: core::ptr::null_mut(),
+    };
+    let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
+    let mut open_args = D3D10DDIARG_OPENADAPTER {
+        hRTAdapter: D3D10DDI_HRTADAPTER {
+            handle: 0x3333usize as HANDLE,
+        },
+        hAdapter: D3D10DDI_HADAPTER::default(),
+        Interface: D3D11_1_DDI_INTERFACE_VERSION,
+        Version: D3D11_1_DDI_BUILD_VERSION,
+        pAdapterCallbacks: &adapter_cbs,
+        pAdapterFuncs_2: &mut adapter_funcs,
+    };
+    assert_eq!(unsafe { OpenAdapter10_2(&mut open_args) }, S_OK);
+
+    let mut kt_cbs: D3DDDI_DEVICECALLBACKS = unsafe { core::mem::zeroed() };
+    kt_cbs.pfnEscapeCb = Some(mock_escape);
+    let mut dev_priv_slot: usize = 0;
+    let mut dev_funcs: D3D11_1DDI_DEVICEFUNCS = unsafe { core::mem::zeroed() };
+    let mut dxgi_funcs: DXGI1_2_DDI_BASE_FUNCTIONS = unsafe { core::mem::zeroed() };
+    let mut create_dev_args = D3D10DDIARG_CREATEDEVICE {
+        hRTDevice: D3D10DDI_HRTDEVICE {
+            handle: 0x4444usize as HANDLE,
+        },
+        Interface: D3D11_1_DDI_INTERFACE_VERSION,
+        Version: D3D11_1_DDI_BUILD_VERSION,
+        hDrvDevice: D3D10DDI_HDEVICE {
+            pDrvPrivate: (&mut dev_priv_slot as *mut usize) as PVOID,
+        },
+        pKTCallbacks: &kt_cbs,
+        p11DeviceFuncs: (&mut dev_funcs as *mut D3D11_1DDI_DEVICEFUNCS) as *mut D3D11DDI_DEVICEFUNCS,
+        hRTCoreLayer: D3D10DDI_HRTCORELAYER {
+            handle: core::ptr::null_mut(),
+        },
+        p11UMCallbacks: core::ptr::null(),
+        Flags: 0,
+        DXGIBaseDDI: DXGI_DDI_BASE_ARGS {
+            pDXGIBaseCallbacks: core::ptr::null(),
+            pDXGIDDIBaseFunctions: (&mut dxgi_funcs as *mut DXGI1_2_DDI_BASE_FUNCTIONS)
+                as *mut DXGI1_1_DDI_BASE_FUNCTIONS,
+        },
+        ppfnRetrieveSubObject: core::ptr::null_mut(),
+    };
+    assert_eq!(
+        unsafe { (adapter_funcs.pfnCreateDevice.unwrap())(open_args.hAdapter, &mut create_dev_args) },
+        S_OK
+    );
+
+    let h_dev = create_dev_args.hDrvDevice;
+    let f_base = &dev_funcs.base;
+    let flush_fn: unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT) -> BOOL =
+        unsafe { core::mem::transmute(f_base.pfnFlush.unwrap()) };
+    let create_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D11DDIARG_CREATERESOURCE,
+        D3D10DDI_HRESOURCE,
+        D3D10DDI_HRTRESOURCE,
+    ) = unsafe { core::mem::transmute(f_base.pfnCreateResource) };
+    let open_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D10DDIARG_OPENRESOURCE,
+        D3D10DDI_HRESOURCE,
+        D3D10DDI_HRTRESOURCE,
+    ) = unsafe { core::mem::transmute(f_base.pfnOpenResource) };
+    let destroy_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE) =
+        unsafe { core::mem::transmute(f_base.pfnDestroyResource) };
+    let update_subres: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        D3D10DDI_HRESOURCE,
+        UINT,
+        *const D3D10_DDI_BOX,
+        PVOID,
+        UINT,
+        UINT,
+    ) = unsafe { core::mem::transmute(f_base.pfnResourceUpdateSubresourceUP) };
+    let map_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        D3D10DDI_HRESOURCE,
+        UINT,
+        UINT,
+        UINT,
+        *mut D3D10DDI_MAPPED_SUBRESOURCE,
+    ) = unsafe { core::mem::transmute(f_base.pfnResourceMap) };
+    let unmap_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT) =
+        unsafe { core::mem::transmute(f_base.pfnResourceUnmap) };
+    let create_rtv: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D10DDIARG_CREATERENDERTARGETVIEW,
+        D3D10DDI_HRENDERTARGETVIEW,
+        D3D10DDI_HRTRENDERTARGETVIEW,
+    ) = unsafe { core::mem::transmute(f_base.pfnCreateRenderTargetView) };
+    let destroy_rtv: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRENDERTARGETVIEW) =
+        unsafe { core::mem::transmute(f_base.pfnDestroyRenderTargetView) };
+    let create_srv: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D11DDIARG_CREATESHADERRESOURCEVIEW,
+        D3D10DDI_HSHADERRESOURCEVIEW,
+        D3D10DDI_HRTSHADERRESOURCEVIEW,
+    ) = unsafe { core::mem::transmute(f_base.pfnCreateShaderResourceView) };
+    let destroy_srv: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HSHADERRESOURCEVIEW) =
+        unsafe { core::mem::transmute(f_base.pfnDestroyShaderResourceView) };
+    let create_rs: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D11_1_DDI_RASTERIZER_DESC,
+        D3D10DDI_HRASTERIZERSTATE,
+        D3D10DDI_HRTRASTERIZERSTATE,
+    ) = unsafe { core::mem::transmute(dev_funcs.base.pfnCreateRasterizerState) };
+    let set_rs: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRASTERIZERSTATE) =
+        unsafe { core::mem::transmute(f_base.pfnSetRasterizerState) };
+    let destroy_rs: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRASTERIZERSTATE) =
+        unsafe { core::mem::transmute(f_base.pfnDestroyRasterizerState) };
+    let clear_rtv: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        D3D10DDI_HRENDERTARGETVIEW,
+        *const [f32; 4],
+    ) = unsafe { core::mem::transmute(f_base.pfnClearRenderTargetView) };
+    let clear_view: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        UINT,
+        PVOID,
+        *const [f32; 4],
+        *const RECT,
+        UINT,
+    ) = unsafe { core::mem::transmute(dev_funcs.pfnClearView) };
+
+    // Drain initial device setup packets.
+    let _ = collect_packets(h_dev, flush_fn);
+
+    // 1. Verify `DXGI_FORMAT_A8_UNORM` (65) creates host `PIPE_FORMAT_R8G8B8A8_UNORM` (`GL_RGBA8`),
+    //    creates `R8G8B8A8Unorm` RTV, creates `R8G8B8A8Unorm` SRV with `[0, 0, 0, W]` swizzle,
+    //    packs 1-BPP -> 4-BPP on `UpdateSubresourceUP`, and unpacks 4-BPP -> 1-BPP on `Map(READ)`.
+    let mip0 = D3D10DDI_MIPINFO {
+        TexelWidth: 4,
+        TexelHeight: 2,
+        TexelDepth: 1,
+        PhysicalWidth: 4,
+        PhysicalHeight: 2,
+        PhysicalDepth: 1,
+    };
+    let a8_desc = D3D11DDIARG_CREATERESOURCE {
+        pMipInfoList: &mip0,
+        pInitialDataUP: core::ptr::null(),
+        ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+        Usage: 0,
+        BindFlags: D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE,
+        MapFlags: 0,
+        MiscFlags: 0,
+        Format: 65, // DXGI_FORMAT_A8_UNORM
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        MipLevels: 1,
+        ArraySize: 1,
+        pPrimaryDesc: core::ptr::null_mut(),
+        ByteStride: 0,
+        DecoderBufferType: 0,
+        TextureLayout: 0,
+    };
+    let mut a8_res_priv = 0usize;
+    let h_a8 = D3D10DDI_HRESOURCE {
+        pDrvPrivate: (&mut a8_res_priv as *mut usize) as PVOID,
+    };
+    let mut a8_rtv_priv = 0u64;
+    let h_a8_rtv = D3D10DDI_HRENDERTARGETVIEW {
+        pDrvPrivate: (&mut a8_rtv_priv as *mut u64) as PVOID,
+    };
+    let mut a8_srv_priv = 0u64;
+    let h_a8_srv = D3D10DDI_HSHADERRESOURCEVIEW {
+        pDrvPrivate: (&mut a8_srv_priv as *mut u64) as PVOID,
+    };
+
+    unsafe {
+        create_res(h_dev, &a8_desc, h_a8, D3D10DDI_HRTRESOURCE::default());
+        assert_eq!(
+            LAST_CREATE_FMT.load(Ordering::SeqCst),
+            PipeFormat::R8G8B8A8Unorm as u32,
+            "A8_UNORM textures must be backed by PipeFormat::R8G8B8A8Unorm on VirGL"
+        );
+
+        let rtv_desc = D3D10DDIARG_CREATERENDERTARGETVIEW {
+            hDrvResource: h_a8,
+            Format: 65,
+            ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+            Tex2D: D3D10DDIARG_TEX2D_RENDERTARGETVIEW {
+                MipSlice: 0,
+                FirstArraySlice: 0,
+                ArraySize: 1,
+            },
+        };
+        create_rtv(
+            h_dev,
+            &rtv_desc,
+            h_a8_rtv,
+            D3D10DDI_HRTRENDERTARGETVIEW::default(),
+        );
+
+        let srv_desc = D3D11DDIARG_CREATESHADERRESOURCEVIEW {
+            hDrvResource: h_a8,
+            Format: 65,
+            ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+            Data: [0, 0, 1, 1],
+        };
+        create_srv(
+            h_dev,
+            &srv_desc,
+            h_a8_srv,
+            D3D10DDI_HRTSHADERRESOURCEVIEW::default(),
+        );
+
+        // Upload 4x2 A8_UNORM pixels via `UpdateSubresourceUP` and verify 4-BPP `[0,0,0,a]` inline write.
+        let src_a8: [u8; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        update_subres(
+            h_dev,
+            h_a8,
+            0,
+            core::ptr::null(),
+            src_a8.as_ptr() as PVOID,
+            4,
+            8,
+        );
+
+        let pkts = collect_packets(h_dev, flush_fn);
+        let rtv_pkt = pkts
+            .iter()
+            .find(|p| p.0 == Some(VirglCmd::CreateObject) && p.1 == Some(VirglObjectType::Surface))
+            .expect("RTV Surface packet missing");
+        assert_eq!(
+            rtv_pkt.2[2],
+            PipeFormat::R8G8B8A8Unorm as u32,
+            "A8_UNORM RTV must target R8G8B8A8Unorm"
+        );
+
+        let srv_pkt = pkts
+            .iter()
+            .find(|p| {
+                p.0 == Some(VirglCmd::CreateObject) && p.1 == Some(VirglObjectType::SamplerView)
+            })
+            .expect("SRV SamplerView packet missing");
+        assert_eq!(
+            srv_pkt.2[2] & 0x00FF_FFFF,
+            PipeFormat::R8G8B8A8Unorm as u32,
+            "A8_UNORM SRV must use R8G8B8A8Unorm"
+        );
+        // Swizzle [4, 4, 4, 3] = [ZERO, ZERO, ZERO, W] -> 4 | (4<<3) | (4<<6) | (3<<9) = 0x0724
+        assert_eq!(
+            srv_pkt.2[5],
+            4 | (4 << 3) | (4 << 6) | (3 << 9),
+            "A8_UNORM SRV must swizzle [ZERO, ZERO, ZERO, W]"
+        );
+
+        let inline_pkt = pkts
+            .iter()
+            .find(|p| p.0 == Some(VirglCmd::ResourceInlineWrite))
+            .expect("A8_UNORM UpdateSubresourceUP should emit inline write");
+        assert_eq!(inline_pkt.2[3], 16, "host stride must be width(4) * 4 = 16");
+        // First two expanded pixels: [0,0,0,0x11] and [0,0,0,0x22]
+        assert_eq!(inline_pkt.2[11], 0x1100_0000);
+        assert_eq!(inline_pkt.2[12], 0x2200_0000);
+
+        // Verify `Map(READ)` downloads 4-BPP RGBA8 (`stride = 16`) and unpacks exact 1-BPP alpha bytes.
+        let mut mapped: D3D10DDI_MAPPED_SUBRESOURCE = core::mem::zeroed();
+        map_res(h_dev, h_a8, 0, D3D10_DDI_MAP_READ, 0, &mut mapped);
+        assert_eq!(mapped.RowPitch, 4, "CPU-visible RowPitch must remain 1-BPP A8");
+        assert_eq!(
+            LAST_DOWNLOAD_STRIDE.load(Ordering::SeqCst),
+            16,
+            "host download stride must be 4-BPP RGBA8"
+        );
+        let read_back = core::slice::from_raw_parts(mapped.pData as *const u8, 8);
+        assert_eq!(read_back, &[0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]);
+        unmap_res(h_dev, h_a8, 0);
+
+        // 2. Verify cross-process `OpenResource` with `EMULATED_A8_AS_RGBA8` restores `A8_UNORM` SRV swizzle.
+        let mut priv_data = viogpu_abi::ViogpuAllocationPrivateData {
+            magic: viogpu_abi::VIOGPU_ABI_MAGIC,
+            version: viogpu_abi::VIOGPU_ABI_VERSION,
+            flags: viogpu_abi::alloc_flags::EMULATED_A8_AS_RGBA8,
+            target: PipeTextureTarget::Texture2d as u32,
+            pipe_format: PipeFormat::R8G8B8A8Unorm as u32,
+            bind_flags: PipeBindFlags::RENDER_TARGET | PipeBindFlags::SAMPLER_VIEW,
+            width: 8,
+            height: 8,
+            depth: 1,
+            array_size: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            pitch: 8,
+            is_primary: 0,
+            is_3d: 1,
+            is_blob: 0,
+            blob_mem: 0,
+            blob_flags: 0,
+            blob_id: 0,
+            byte_size: 64,
+            host_res_id: 777,
+            ctx_id: 19,
+        };
+        let open_info = D3DDDI_OPENALLOCATIONINFO {
+            hAllocation: 0xB000_0001,
+            pPrivateDriverData: (&mut priv_data as *mut viogpu_abi::ViogpuAllocationPrivateData)
+                as PVOID,
+            PrivateDriverDataSize: core::mem::size_of::<viogpu_abi::ViogpuAllocationPrivateData>()
+                as UINT,
+        };
+        let open_res_args = D3D10DDIARG_OPENRESOURCE {
+            NumAllocations: 1,
+            pOpenAllocationInfo: &open_info,
+            hKMResource: D3D10DDI_HKMRESOURCE { handle: 0xB000_0002 },
+            pPrivateDriverData: core::ptr::null_mut(),
+            PrivateDriverDataSize: 0,
+        };
+        let mut opened_priv = 0usize;
+        let h_opened = D3D10DDI_HRESOURCE {
+            pDrvPrivate: (&mut opened_priv as *mut usize) as PVOID,
+        };
+        open_res(h_dev, &open_res_args, h_opened, D3D10DDI_HRTRESOURCE::default());
+        let mut opened_srv_priv = 0u64;
+        let h_opened_srv = D3D10DDI_HSHADERRESOURCEVIEW {
+            pDrvPrivate: (&mut opened_srv_priv as *mut u64) as PVOID,
+        };
+        let opened_srv_desc = D3D11DDIARG_CREATESHADERRESOURCEVIEW {
+            hDrvResource: h_opened,
+            Format: 0, // inherit resource format (must resolve to emulated A8_UNORM!)
+            ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+            Data: [0, 0, 1, 1],
+        };
+        create_srv(
+            h_dev,
+            &opened_srv_desc,
+            h_opened_srv,
+            D3D10DDI_HRTSHADERRESOURCEVIEW::default(),
+        );
+        let pkts = collect_packets(h_dev, flush_fn);
+        let opened_srv_pkt = pkts
+            .iter()
+            .find(|p| {
+                p.0 == Some(VirglCmd::CreateObject) && p.1 == Some(VirglObjectType::SamplerView)
+            })
+            .expect("Opened A8 SRV packet missing");
+        assert_eq!(
+            opened_srv_pkt.2[5],
+            4 | (4 << 3) | (4 << 6) | (3 << 9),
+            "Opened shared A8_UNORM resource must keep [ZERO, ZERO, ZERO, W] swizzle"
+        );
+
+        // 3. Verify `ClearView(pRects)` enables `scissor_rs_handle` before `CLEAR` and restores
+        //    the prior non-scissor RS, and skips empty rects; and verify `ClearRenderTargetView`
+        //    temporarily disables scissor when a scissor-enabled RS is bound.
+        let dev = &**(h_dev.pDrvPrivate as *const *mut UmdDevice);
+        let default_rs = dev.default_rs_handle;
+        let scissor_rs = dev.scissor_rs_handle;
+        assert_ne!(default_rs, 0);
+        assert_ne!(scissor_rs, 0);
+
+        let clear_color = [0.0f32, 0.0, 0.0, 0.5];
+        let tile_rect = RECT {
+            left: 10,
+            top: 20,
+            right: 50,
+            bottom: 60,
+        };
+        // Currently bound RS is `default_rs` (`scissor == false`).
+        clear_view(
+            h_dev,
+            D3D10DDI_HT_RENDERTARGETVIEW,
+            h_a8_rtv.pDrvPrivate,
+            &clear_color,
+            &tile_rect,
+            1,
+        );
+        let pkts = collect_packets(h_dev, flush_fn);
+        let rs_binds: Vec<u32> = pkts
+            .iter()
+            .filter(|p| {
+                p.0 == Some(VirglCmd::BindObject) && p.1 == Some(VirglObjectType::Rasterizer)
+            })
+            .map(|p| p.2[0])
+            .collect();
+        let clear_count = pkts.iter().filter(|p| p.0 == Some(VirglCmd::Clear)).count();
+        assert_eq!(clear_count, 1);
+        assert_eq!(
+            rs_binds,
+            vec![scissor_rs, default_rs],
+            "ClearView(pRects) must bind scissor_rs before CLEAR and restore default_rs after"
+        );
+
+        // Empty rect must be a strict no-op (zero CLEAR packets).
+        let empty_rect = RECT {
+            left: 10,
+            top: 20,
+            right: 10,
+            bottom: 60,
+        };
+        clear_view(
+            h_dev,
+            D3D10DDI_HT_RENDERTARGETVIEW,
+            h_a8_rtv.pDrvPrivate,
+            &clear_color,
+            &empty_rect,
+            1,
+        );
+        let pkts = collect_packets(h_dev, flush_fn);
+        assert_eq!(
+            pkts.iter().filter(|p| p.0 == Some(VirglCmd::Clear)).count(),
+            0,
+            "ClearView with empty rect must not emit CLEAR"
+        );
+
+        // Bind a user scissor-enabled RS, then call full `ClearRenderTargetView` -> MUST bind
+        // `default_rs` (`scissor == false`) before `CLEAR` and restore user RS after!
+        let rs_desc = D3D11_1_DDI_RASTERIZER_DESC {
+            FillMode: 3,
+            CullMode: 1,
+            FrontCounterClockwise: 0,
+            DepthBias: 0,
+            DepthBiasClamp: 0.0,
+            SlopeScaledDepthBias: 0.0,
+            DepthClipEnable: 1,
+            ScissorEnable: 1,
+            MultisampleEnable: 0,
+            AntialiasedLineEnable: 0,
+            ForcedSampleCount: 0,
+        };
+        let mut user_rs_priv = 0u64;
+        let h_user_rs = D3D10DDI_HRASTERIZERSTATE {
+            pDrvPrivate: (&mut user_rs_priv as *mut u64) as PVOID,
+        };
+        create_rs(
+            h_dev,
+            &rs_desc,
+            h_user_rs,
+            D3D10DDI_HRTRASTERIZERSTATE::default(),
+        );
+        set_rs(h_dev, h_user_rs);
+        let _ = collect_packets(h_dev, flush_fn);
+        let user_rs_handle = user_rs_priv as u32;
+
+        clear_rtv(h_dev, h_a8_rtv, &clear_color);
+        let pkts = collect_packets(h_dev, flush_fn);
+        let rs_binds: Vec<u32> = pkts
+            .iter()
+            .filter(|p| {
+                p.0 == Some(VirglCmd::BindObject) && p.1 == Some(VirglObjectType::Rasterizer)
+            })
+            .map(|p| p.2[0])
+            .collect();
+        assert_eq!(
+            rs_binds,
+            vec![default_rs, user_rs_handle],
+            "ClearRenderTargetView must disable scissor during CLEAR and restore user scissor RS"
+        );
+
+        destroy_rs(h_dev, h_user_rs);
+        destroy_srv(h_dev, h_opened_srv);
+        destroy_res(h_dev, h_opened);
+        destroy_srv(h_dev, h_a8_srv);
+        destroy_rtv(h_dev, h_a8_rtv);
+        destroy_res(h_dev, h_a8);
+        (f_base.pfnDestroyDevice.unwrap())(h_dev);
+        assert_eq!(
+            (adapter_funcs.pfnCloseAdapter.unwrap())(open_args.hAdapter),
+            S_OK
+        );
+    }
+}
+
 
 
 

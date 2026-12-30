@@ -369,6 +369,13 @@ pub mod alloc_flags {
     /// so Windows `dxgmms2` accounts the surface under Task Manager's Dedicated GPU Memory.
     /// Placed in bit 16 so it never collides with low-bit VirtIO-GPU 3D resource flags.
     pub const DEDICATED_VRAM: u32 = 1 << 16;
+
+    /// Marks a `DXGI_FORMAT_A8_UNORM` texture whose host VirGL 3D resource is backed by
+    /// `PIPE_FORMAT_R8G8B8A8_UNORM` (`GL_RGBA8`) so alpha-only RTV rendering, blending, color
+    /// write masks, and clears work natively on OpenGL Core Profile hosts where `PIPE_FORMAT_A8_UNORM`
+    /// degrades to alpha-less `GL_R8`. Cross-process `OpenResource` restores logical `A8_UNORM`
+    /// metadata and `[ZERO, ZERO, ZERO, W]` SRV swizzling when this bit is set.
+    pub const EMULATED_A8_AS_RGBA8: u32 = 1 << 17;
 }
 
 /// Flags passed in `ViogpuSubmitPrivateData.flags`.
