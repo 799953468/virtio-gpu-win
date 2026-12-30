@@ -739,6 +739,8 @@ pub enum PipeBlendFactor {
     SrcAlphaSaturate = 6,
     ConstColor = 7,
     ConstAlpha = 8,
+    Src1Color = 9,
+    Src1Alpha = 10,
     Zero = 0x11,
     InvSrcColor = 0x12,
     InvSrcAlpha = 0x13,
@@ -746,6 +748,8 @@ pub enum PipeBlendFactor {
     InvDstColor = 0x15,
     InvConstColor = 0x17,
     InvConstAlpha = 0x18,
+    InvSrc1Color = 0x19,
+    InvSrc1Alpha = 0x1a,
 }
 
 /// Gallium3D `pipe_blend_func`.

@@ -384,6 +384,7 @@ struct TranslateCtx {
     num_temps_declared: u32,
     scratch0: u32,
     scratch1: u32,
+    scratch2: u32,
     depth_out_idx: Option<u32>,
     max_out_idx: u32,
     res_targets: [ResTarget; 32],
@@ -419,6 +420,7 @@ impl TranslateCtx {
             num_temps_declared: 0,
             scratch0: 0,
             scratch1: 1,
+            scratch2: 2,
             depth_out_idx: None,
             max_out_idx: 0,
             res_targets: [ResTarget::Tex2d; 32],
@@ -689,7 +691,7 @@ impl DecodedOperand {
         s
     }
 
-    fn fmt_src(&self, ctx: &mut TranslateCtx, body: &mut String) -> String {
+    fn fmt_src_bare(&self, ctx: &mut TranslateCtx, body: &mut String) -> String {
         let mut core = self.materialize_base(ctx, body);
         if self.is_swizzle && self.swizzle != [0, 1, 2, 3] {
             const CH: [char; 4] = ['x', 'y', 'z', 'w'];
@@ -698,6 +700,11 @@ impl DecodedOperand {
                 core.push(CH[(c & 3) as usize]);
             }
         }
+        core
+    }
+
+    fn fmt_src(&self, ctx: &mut TranslateCtx, body: &mut String) -> String {
+        let mut core = self.fmt_src_bare(ctx, body);
         if self.abs {
             core = format!("|{core}|");
         }
@@ -705,6 +712,26 @@ impl DecodedOperand {
             core = format!("-{core}");
         }
         core
+    }
+
+    /// Formats an integer/bitwise source operand for TGSI integer opcodes (`UADD`, `UMUL`, `AND`,
+    /// `ISLT`, etc.). In SM4/SM5 DXBC, `-r0` on an integer op means two's-complement integer
+    /// negation (`INEG`), whereas TGSI's unary `-` modifier on `vrend_shader.c` flips the IEEE-754
+    /// float sign bit (`floatBitsToUint(-temp)`). Lower `abs`/`negate` explicitly via `IABS`/`INEG`.
+    fn fmt_int_src(&self, ctx: &mut TranslateCtx, body: &mut String, scratch: u32) -> String {
+        if !self.abs && !self.negate {
+            return self.fmt_src_bare(ctx, body);
+        }
+        let mut cur = self.fmt_src_bare(ctx, body);
+        if self.abs {
+            writeln!(body, "  0: IABS TEMP[{scratch}], {cur}").ok();
+            cur = format!("TEMP[{scratch}]");
+        }
+        if self.negate {
+            writeln!(body, "  0: INEG TEMP[{scratch}], {cur}").ok();
+            cur = format!("TEMP[{scratch}]");
+        }
+        cur
     }
 }
 
@@ -798,12 +825,13 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
 
     // Assign non-overlapping TEMP ranges:
     //   [0 .. num_temps_declared)       -> shader's r0..rN
-    //   [scratch0, scratch1]            -> 2 internal scratch registers
+    //   [scratch0..scratch2]            -> 3 internal scratch registers
     //   [xtemp arrays ...]              -> each DCL_INDEXABLE_TEMP as TEMP(array_id)
     //   [icb_base_temp .. +icb.len()]   -> DCL_IMMEDIATE_CONSTANT_BUFFER as TEMP(99)
     ctx.scratch0 = ctx.num_temps_declared;
     ctx.scratch1 = ctx.num_temps_declared + 1;
-    let mut next_temp = ctx.num_temps_declared + 2;
+    ctx.scratch2 = ctx.num_temps_declared + 2;
+    let mut next_temp = ctx.num_temps_declared + 3;
     for (_, info) in &mut ctx.xtemps {
         info.base_temp = next_temp;
         next_temp += info.len;
@@ -1386,8 +1414,10 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                     if let Some((dst_lo, n2)) = decode_operand(inst, n1, &mut ctx, true) {
                         if let Some((src0, n3)) = decode_operand(inst, n2, &mut ctx, true) {
                             if let Some((src1, _)) = decode_operand(inst, n3, &mut ctx, true) {
-                                let s0 = src0.fmt_src(&mut ctx, &mut body);
-                                let s1 = src1.fmt_src(&mut ctx, &mut body);
+                                let sc0 = ctx.scratch0;
+                                let sc1 = ctx.scratch1;
+                                let s0 = src0.fmt_int_src(&mut ctx, &mut body, sc0);
+                                let s1 = src1.fmt_int_src(&mut ctx, &mut body, sc1);
                                 if !dst_hi.is_null() {
                                     let d = dst_hi.fmt_dst(&mut ctx, &mut body);
                                     let hi_op = if opcode == sm_opcode::IMUL {
@@ -1405,9 +1435,11 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                                 }
                             } else {
                                 // Legacy 3-operand fallback used by synthetic unit tests
+                                let sc0 = ctx.scratch0;
+                                let sc1 = ctx.scratch1;
                                 let d = dst_hi.fmt_dst(&mut ctx, &mut body);
-                                let s0 = dst_lo.fmt_src(&mut ctx, &mut body);
-                                let s1 = src0.fmt_src(&mut ctx, &mut body);
+                                let s0 = dst_lo.fmt_int_src(&mut ctx, &mut body, sc0);
+                                let s1 = src0.fmt_int_src(&mut ctx, &mut body, sc1);
                                 writeln!(&mut body, "  0: UMUL {d}, {s0}, {s1}").ok();
                                 emitted_ops += 1;
                             }
@@ -1420,8 +1452,10 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                     if let Some((dst_r, n2)) = decode_operand(inst, n1, &mut ctx, true) {
                         if let Some((src0, n3)) = decode_operand(inst, n2, &mut ctx, true) {
                             if let Some((src1, _)) = decode_operand(inst, n3, &mut ctx, true) {
-                                let s0 = src0.fmt_src(&mut ctx, &mut body);
-                                let s1 = src1.fmt_src(&mut ctx, &mut body);
+                                let sc0 = ctx.scratch0;
+                                let sc1 = ctx.scratch1;
+                                let s0 = src0.fmt_int_src(&mut ctx, &mut body, sc0);
+                                let s1 = src1.fmt_int_src(&mut ctx, &mut body, sc1);
                                 if !dst_q.is_null() {
                                     let d = dst_q.fmt_dst(&mut ctx, &mut body);
                                     writeln!(&mut body, "  0: UDIV {d}, {s0}, {s1}").ok();
@@ -1433,9 +1467,11 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                                     emitted_ops += 1;
                                 }
                             } else {
+                                let sc0 = ctx.scratch0;
+                                let sc1 = ctx.scratch1;
                                 let d = dst_q.fmt_dst(&mut ctx, &mut body);
-                                let s0 = dst_r.fmt_src(&mut ctx, &mut body);
-                                let s1 = src0.fmt_src(&mut ctx, &mut body);
+                                let s0 = dst_r.fmt_int_src(&mut ctx, &mut body, sc0);
+                                let s1 = src0.fmt_int_src(&mut ctx, &mut body, sc1);
                                 writeln!(&mut body, "  0: UDIV {d}, {s0}, {s1}").ok();
                                 emitted_ops += 1;
                             }
@@ -1988,8 +2024,8 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
         }
     }
 
-    // Declare scalar/vector TEMPs (r0..rN + 2 internal scratch TEMPs)
-    let total_plain_temps = ctx.num_temps_declared + 2;
+    // Declare scalar/vector TEMPs (r0..rN + 3 internal scratch TEMPs)
+    let total_plain_temps = ctx.num_temps_declared + 3;
     writeln!(&mut decls, "DCL TEMP[0..{}]", total_plain_temps - 1).ok();
 
     // Declare indexable TEMP arrays (`x0`, `x1`, ...)
@@ -2333,8 +2369,13 @@ fn emit_unary(
     if let Some((dst, n1)) = decode_operand(inst, op_idx, ctx, prefer_uint) {
         if let Some((src0, _)) = decode_operand(inst, n1, ctx, prefer_uint) {
             if !dst.is_null() {
+                let sc0 = ctx.scratch0;
                 let d = dst.fmt_dst(ctx, body);
-                let s0 = src0.fmt_src(ctx, body);
+                let s0 = if prefer_uint {
+                    src0.fmt_int_src(ctx, body, sc0)
+                } else {
+                    src0.fmt_src(ctx, body)
+                };
                 writeln!(body, "  0: {op_name} {d}, {s0}").ok();
             }
         }
@@ -2353,9 +2394,19 @@ fn emit_binary(
         if let Some((src0, n2)) = decode_operand(inst, n1, ctx, prefer_uint) {
             if let Some((src1, _)) = decode_operand(inst, n2, ctx, prefer_uint) {
                 if !dst.is_null() {
+                    let sc0 = ctx.scratch0;
+                    let sc1 = ctx.scratch1;
                     let d = dst.fmt_dst(ctx, body);
-                    let s0 = src0.fmt_src(ctx, body);
-                    let s1 = src1.fmt_src(ctx, body);
+                    let s0 = if prefer_uint {
+                        src0.fmt_int_src(ctx, body, sc0)
+                    } else {
+                        src0.fmt_src(ctx, body)
+                    };
+                    let s1 = if prefer_uint {
+                        src1.fmt_int_src(ctx, body, sc1)
+                    } else {
+                        src1.fmt_src(ctx, body)
+                    };
                     writeln!(body, "  0: {op_name} {d}, {s0}, {s1}").ok();
                 }
             }
@@ -2376,10 +2427,25 @@ fn emit_ternary(
             if let Some((src1, n3)) = decode_operand(inst, n2, ctx, prefer_uint) {
                 if let Some((src2, _)) = decode_operand(inst, n3, ctx, prefer_uint) {
                     if !dst.is_null() {
+                        let sc0 = ctx.scratch0;
+                        let sc1 = ctx.scratch1;
+                        let sc2 = ctx.scratch2;
                         let d = dst.fmt_dst(ctx, body);
-                        let s0 = src0.fmt_src(ctx, body);
-                        let s1 = src1.fmt_src(ctx, body);
-                        let s2 = src2.fmt_src(ctx, body);
+                        let s0 = if prefer_uint {
+                            src0.fmt_int_src(ctx, body, sc0)
+                        } else {
+                            src0.fmt_src(ctx, body)
+                        };
+                        let s1 = if prefer_uint {
+                            src1.fmt_int_src(ctx, body, sc1)
+                        } else {
+                            src1.fmt_src(ctx, body)
+                        };
+                        let s2 = if prefer_uint {
+                            src2.fmt_int_src(ctx, body, sc2)
+                        } else {
+                            src2.fmt_src(ctx, body)
+                        };
                         writeln!(body, "  0: {op_name} {d}, {s0}, {s1}, {s2}").ok();
                     }
                 }

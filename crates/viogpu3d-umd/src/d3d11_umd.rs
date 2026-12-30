@@ -56,6 +56,7 @@ pub struct UmdResource {
     pub is_scanout_primary: bool,
     pub is_present: bool,
     pub is_shared: bool,
+    pub is_opened: bool,
     pub is_dedicated_vram: bool,
     pub aperture_synced_once: bool,
     pub dimension: u32,
@@ -159,6 +160,9 @@ pub struct UmdDevice {
     pub next_obj_handle: u32,
     pub current_topology: PipePrimType,
     pub current_index_size: u32,
+    pub bound_ib_res: u32,
+    pub bound_ib_base_offset: u32,
+    pub bound_ib_effective_offset: u32,
     pub active_rtv_handles: Vec<u32>,
     pub active_dsv_handle: u32,
     pub active_scissors: Vec<VirglScissor>,
@@ -230,6 +234,9 @@ impl UmdDevice {
             next_obj_handle: 4,
             current_topology: PipePrimType::Triangles,
             current_index_size: 4,
+            bound_ib_res: 0,
+            bound_ib_base_offset: 0,
+            bound_ib_effective_offset: 0,
             active_rtv_handles: Vec::new(),
             active_dsv_handle: 0,
             active_scissors: Vec::new(),
@@ -451,10 +458,19 @@ impl UmdDevice {
     }
 
     pub fn set_render_targets(&mut self, rtv_handles: &[u32], dsv_handle: u32) {
+        // Strip trailing NULL (0) render target handles before encoding `SET_FRAMEBUFFER_STATE`.
+        // Upstream `virglrenderer`'s `vrend_set_framebuffer_state` raises
+        // `VIRGL_ERROR_CTX_ILLEGAL_SURFACE` (permanently setting `ctx->in_error = true`!) if
+        // `nr_cbufs > 0` yet every `surf_handle[i] == 0` (e.g., D3D11 `OMSetRenderTargets(1, [NULL], NULL)`).
+        let mut trimmed_len = rtv_handles.len().min(8);
+        while trimmed_len > 0 && rtv_handles[trimmed_len - 1] == 0 {
+            trimmed_len -= 1;
+        }
+        let effective = &rtv_handles[..trimmed_len];
         self.active_rtv_handles.clear();
-        self.active_rtv_handles.extend_from_slice(rtv_handles);
+        self.active_rtv_handles.extend_from_slice(effective);
         self.active_dsv_handle = dsv_handle;
-        self.encoder.set_framebuffer_state(dsv_handle, rtv_handles);
+        self.encoder.set_framebuffer_state(dsv_handle, effective);
     }
 
     pub fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32) {
@@ -515,11 +531,11 @@ impl UmdDevice {
             }
             if let Some(pairs) = self.shader_sampler_pairs.get(&sh_handle) {
                 let mut max_slot = 0usize;
-                let mut combined = [0u32; 32];
+                let mut combined = [0u32; 16];
                 for &(res_slot, samp_slot) in pairs {
                     let rs = res_slot as usize;
                     let ss = samp_slot as usize;
-                    if rs < 32 && ss < 16 {
+                    if rs < 16 && ss < 16 {
                         combined[rs] = self.bound_samplers[idx][ss];
                         if rs + 1 > max_slot {
                             max_slot = rs + 1;
@@ -546,8 +562,26 @@ impl UmdDevice {
         });
     }
 
+    /// Adjusts `sub_ctx->ib.offset` for `StartIndexLocation` because upstream `virglrenderer`'s
+    /// `vrend_draw_vbo` passes `(void*)(uintptr_t)sub_ctx->ib.offset` directly to `glDrawElements`
+    /// and ignores `info->start` when `info->indexed == true`.
+    fn prepare_indexed_draw_ib(&mut self, start_index: u32) {
+        if self.bound_ib_res == 0 {
+            return;
+        }
+        let eff_offset = self
+            .bound_ib_base_offset
+            .saturating_add(start_index.saturating_mul(self.current_index_size));
+        if eff_offset != self.bound_ib_effective_offset {
+            self.bound_ib_effective_offset = eff_offset;
+            self.encoder
+                .set_index_buffer(self.bound_ib_res, self.current_index_size, eff_offset);
+        }
+    }
+
     pub fn draw_indexed(&mut self, index_count: u32, start_index: u32, base_vertex: i32) {
         self.sync_sampler_bindings();
+        self.prepare_indexed_draw_ib(start_index);
         self.encoder.draw_vbo(&VirglDrawVbo {
             start: start_index,
             count: index_count,
@@ -835,21 +869,35 @@ unsafe fn get_res<'a>(h: D3D10DDI_HRESOURCE) -> Option<&'a mut UmdResource> {
 }
 
 fn map_d3d11_bind_flags(bind: u32, dimension: u32) -> u32 {
+    // Upstream `virglrenderer`'s `check_resource_valid` and `vrend_resource_alloc_buffer`
+    // validate `PIPE_BUFFER` bind flags with exact `==` comparisons (rejecting multi-flag
+    // combinations like `VERTEX_BUFFER | INDEX_BUFFER` with `-EINVAL`!). OpenGL buffer objects
+    // can be bound to any target regardless of creation target, so pick one canonical VirGL flag.
+    if dimension == D3D10DDIRESOURCE_BUFFER || dimension == D3D11DDIRESOURCE_BUFFEREX {
+        if (bind & D3D10_DDI_BIND_SHADER_RESOURCE) != 0 {
+            return PipeBindFlags::SAMPLER_VIEW;
+        }
+        if (bind & D3D10_DDI_BIND_CONSTANT_BUFFER) != 0 {
+            return PipeBindFlags::CONSTANT_BUFFER;
+        }
+        if (bind & D3D10_DDI_BIND_INDEX_BUFFER) != 0 {
+            return PipeBindFlags::INDEX_BUFFER;
+        }
+        if (bind & D3D10_DDI_BIND_VERTEX_BUFFER) != 0 {
+            return PipeBindFlags::VERTEX_BUFFER;
+        }
+        if (bind & D3D11_DDI_BIND_UNORDERED_ACCESS) != 0 {
+            return PipeBindFlags::SHADER_BUFFER;
+        }
+        if (bind & D3D10_DDI_BIND_STREAM_OUTPUT) != 0 {
+            return PipeBindFlags::STREAM_OUTPUT;
+        }
+        return PipeBindFlags::VERTEX_BUFFER;
+    }
+
     let mut pipe_bind = 0u32;
-    if (bind & D3D10_DDI_BIND_VERTEX_BUFFER) != 0 {
-        pipe_bind |= PipeBindFlags::VERTEX_BUFFER;
-    }
-    if (bind & D3D10_DDI_BIND_INDEX_BUFFER) != 0 {
-        pipe_bind |= PipeBindFlags::INDEX_BUFFER;
-    }
-    if (bind & D3D10_DDI_BIND_CONSTANT_BUFFER) != 0 {
-        pipe_bind |= PipeBindFlags::CONSTANT_BUFFER;
-    }
     if (bind & D3D10_DDI_BIND_SHADER_RESOURCE) != 0 {
         pipe_bind |= PipeBindFlags::SAMPLER_VIEW;
-    }
-    if (bind & D3D10_DDI_BIND_STREAM_OUTPUT) != 0 {
-        pipe_bind |= PipeBindFlags::STREAM_OUTPUT;
     }
     if (bind & D3D10_DDI_BIND_RENDER_TARGET) != 0 {
         pipe_bind |= PipeBindFlags::RENDER_TARGET;
@@ -861,14 +909,10 @@ fn map_d3d11_bind_flags(bind: u32, dimension: u32) -> u32 {
         pipe_bind |= PipeBindFlags::SCANOUT | PipeBindFlags::DISPLAY_TARGET | PipeBindFlags::RENDER_TARGET;
     }
     if (bind & D3D11_DDI_BIND_UNORDERED_ACCESS) != 0 {
-        pipe_bind |= PipeBindFlags::SHADER_BUFFER;
+        pipe_bind |= PipeBindFlags::SHADER_BUFFER | PipeBindFlags::SAMPLER_VIEW;
     }
     if pipe_bind == 0 {
-        if dimension == D3D10DDIRESOURCE_BUFFER || dimension == D3D11DDIRESOURCE_BUFFEREX {
-            pipe_bind = PipeBindFlags::VERTEX_BUFFER;
-        } else {
-            pipe_bind = PipeBindFlags::SAMPLER_VIEW | PipeBindFlags::RENDER_TARGET;
-        }
+        pipe_bind = PipeBindFlags::SAMPLER_VIEW | PipeBindFlags::RENDER_TARGET;
     }
     pipe_bind
 }
@@ -1241,6 +1285,7 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
     if res.host_res_id == 0
         || res.km_alloc_handle == 0
         || res.is_scanout_primary
+        || res.is_opened
         || (!res.is_shared && !res.is_present)
         || res.is_dedicated_vram
         || res.byte_size == 0
@@ -1780,6 +1825,9 @@ unsafe extern "system" fn umd_create_device(
                 next_obj_handle: 1,
                 current_topology: PipePrimType::Triangles,
                 current_index_size: 4,
+                bound_ib_res: 0,
+                bound_ib_base_offset: 0,
+                bound_ib_effective_offset: 0,
                 active_rtv_handles: Vec::new(),
                 active_dsv_handle: 0,
                 active_scissors: Vec::new(),
@@ -3248,7 +3296,7 @@ unsafe extern "system" fn umd_create_resource(
                 // Retry with conservative VirGL bind flags (without SCANOUT/DISPLAY_TARGET/SHADER_BUFFER)
                 // so a host renderer rejecting auxiliary bind bits never degrades a 3D RT into a 2D surface.
                 let fallback_bind = if target == PipeTextureTarget::Buffer {
-                    PipeBindFlags::VERTEX_BUFFER | PipeBindFlags::CONSTANT_BUFFER
+                    PipeBindFlags::VERTEX_BUFFER
                 } else {
                     PipeBindFlags::RENDER_TARGET | PipeBindFlags::SAMPLER_VIEW
                 };
@@ -3470,6 +3518,7 @@ unsafe extern "system" fn umd_create_resource(
         is_scanout_primary: mandatory_scanout,
         is_present,
         is_shared,
+        is_opened: false,
         aperture_synced_once: false,
         dimension: desc.ResourceDimension,
         target,
@@ -3737,6 +3786,7 @@ unsafe extern "system" fn umd_open_resource(
         is_scanout_primary: is_primary,
         is_present: true,
         is_shared: true,
+        is_opened: true,
         aperture_synced_once: false,
         dimension,
         target,
@@ -3801,6 +3851,24 @@ unsafe extern "system" fn umd_destroy_resource(
             dev.rtv_metas.retain(|_, m| m.res_ptr != ptr);
             dev.srv_metas.retain(|_, m| m.res_ptr != ptr);
             if res.host_res_id != 0 {
+                // Scrub destroyed buffer handle from cached IA bindings so a subsequent
+                // `IASetVertexBuffers` / `DrawIndexed` never re-submits a dead `res_id`
+                // (which triggers `VIRGL_ERROR_CTX_ILLEGAL_RESOURCE` -> `ctx->in_error = true`).
+                for vb in &mut dev.bound_vbs {
+                    if vb.res_handle == res.host_res_id {
+                        vb.res_handle = 0;
+                        vb.stride = 0;
+                        vb.offset = 0;
+                    }
+                }
+                while dev.bound_vb_count > 0 && dev.bound_vbs[dev.bound_vb_count - 1].res_handle == 0 {
+                    dev.bound_vb_count -= 1;
+                }
+                if dev.bound_ib_res == res.host_res_id {
+                    dev.bound_ib_res = 0;
+                    dev.bound_ib_base_offset = 0;
+                    dev.bound_ib_effective_offset = 0;
+                }
                 let _ = dev.flush();
                 if res.kmd_owns_host_res {
                     // Leave host resource alive for any other process holding the shared handle;
@@ -4693,6 +4761,14 @@ unsafe extern "system" fn umd_destroy_render_target_view(
     let handle = read_handle_u32(h_rtv.pDrvPrivate);
     if handle != 0 {
         if let Some(dev) = get_dev(h_dev) {
+            for slot in &mut dev.active_rtv_handles {
+                if *slot == handle {
+                    *slot = 0;
+                }
+            }
+            while dev.active_rtv_handles.last() == Some(&0) {
+                dev.active_rtv_handles.pop();
+            }
             dev.encoder.destroy_object(VirglObjectType::Surface, handle);
             dev.surfaces.remove(&handle);
             dev.rtv_resources.remove(&handle);
@@ -4756,6 +4832,9 @@ unsafe extern "system" fn umd_destroy_depth_stencil_view(
     let handle = read_handle_u32(h_dsv.pDrvPrivate);
     if handle != 0 {
         if let Some(dev) = get_dev(h_dev) {
+            if dev.active_dsv_handle == handle {
+                dev.active_dsv_handle = 0;
+            }
             dev.encoder.destroy_object(VirglObjectType::Surface, handle);
         }
         write_handle_u32(h_dsv.pDrvPrivate, 0);
@@ -4779,7 +4858,9 @@ unsafe extern "system" fn umd_create_shader_resource_view(
         if res.host_res_id != 0 {
             let handle = dev.alloc_handle();
             let (fmt, swizzle) = resolve_view_pipe_format(desc.Format, res);
-            if desc.ResourceDimension == D3D10DDIRESOURCE_BUFFER {
+            if desc.ResourceDimension == D3D10DDIRESOURCE_BUFFER
+                || desc.ResourceDimension == D3D11DDIRESOURCE_BUFFEREX
+            {
                 let first_elem = desc.Data[0];
                 let num_elems = desc.Data[1].max(1);
                 let bpe = fmt.bytes_per_pixel().max(1);
@@ -5057,6 +5138,10 @@ fn map_d3d_blend_factor(v: UINT) -> PipeBlendFactor {
         11 => PipeBlendFactor::SrcAlphaSaturate,
         14 => PipeBlendFactor::ConstColor,
         15 => PipeBlendFactor::InvConstColor,
+        16 => PipeBlendFactor::Src1Color,
+        17 => PipeBlendFactor::InvSrc1Color,
+        18 => PipeBlendFactor::Src1Alpha,
+        19 => PipeBlendFactor::InvSrc1Alpha,
         20 => PipeBlendFactor::ConstAlpha,
         21 => PipeBlendFactor::InvConstAlpha,
         _ => PipeBlendFactor::One,
@@ -5131,7 +5216,9 @@ fn map_d3d_tex_wrap(v: UINT) -> PipeTexWrap {
         2 => PipeTexWrap::MirrorRepeat,
         3 => PipeTexWrap::ClampToEdge,
         4 => PipeTexWrap::ClampToBorder,
-        5 => PipeTexWrap::MirrorClampToEdge,
+        // `PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE` triggers `VIRGL_ERROR_CTX_UNSUPPORTED_TEX_WRAP`
+        // (setting `ctx->in_error = true`!) on host GL stacks without `ARB_texture_mirror_clamp_to_edge`.
+        5 => PipeTexWrap::ClampToEdge,
         _ => PipeTexWrap::ClampToEdge,
     }
 }
@@ -5434,6 +5521,13 @@ unsafe extern "system" fn umd_destroy_sampler(
     let handle = read_handle_u32(h_samp.pDrvPrivate);
     if handle != 0 {
         if let Some(dev) = get_dev(h_dev) {
+            for stage_samplers in &mut dev.bound_samplers {
+                for slot in stage_samplers.iter_mut() {
+                    if *slot == handle {
+                        *slot = 0;
+                    }
+                }
+            }
             dev.encoder
                 .destroy_object(VirglObjectType::SamplerState, handle);
         }
@@ -5741,10 +5835,15 @@ unsafe fn set_constant_buffers_stage(
         return;
     }
     for i in 0..(num_buffers as usize) {
+        let ubo_idx = start_slot.saturating_add(i as u32).saturating_add(1);
+        if ubo_idx >= 16 {
+            break;
+        }
         let h = *buffers.add(i);
         let (res_id, len) = get_res(h).map_or((0, 0), |r| (r.host_res_id, r.width));
+        let eff_res = if len > 0 { res_id } else { 0 };
         dev.encoder
-            .set_uniform_buffer(stage, start_slot + i as u32 + 1, 0, len, res_id);
+            .set_uniform_buffer(stage, ubo_idx, 0, len, eff_res);
     }
 }
 
@@ -5836,11 +5935,12 @@ unsafe fn set_shader_resources_stage(
     let Some(dev) = get_dev(h_dev) else {
         return;
     };
-    if views.is_null() || num_views == 0 {
+    if views.is_null() || num_views == 0 || start_slot >= 32 {
         return;
     }
-    let mut handles = Vec::with_capacity(num_views as usize);
-    for i in 0..(num_views as usize) {
+    let clamped_num = (num_views as usize).min(32 - start_slot as usize);
+    let mut handles = Vec::with_capacity(clamped_num);
+    for i in 0..clamped_num {
         handles.push(read_handle_u32((*views.add(i)).pDrvPrivate));
     }
     dev.encoder.set_sampler_views(stage, start_slot, &handles);
@@ -5927,12 +6027,13 @@ unsafe fn set_samplers_stage(
     let Some(dev) = get_dev(h_dev) else {
         return;
     };
-    if samplers.is_null() || num_samplers == 0 {
+    if samplers.is_null() || num_samplers == 0 || start_slot >= 16 {
         return;
     }
     let stage_idx = pipe_shader_stage_idx(stage);
-    let mut handles = Vec::with_capacity(num_samplers as usize);
-    for i in 0..(num_samplers as usize) {
+    let clamped_num = (num_samplers as usize).min(16 - start_slot as usize);
+    let mut handles = Vec::with_capacity(clamped_num);
+    for i in 0..clamped_num {
         let h = read_handle_u32((*samplers.add(i)).pDrvPrivate);
         handles.push(h);
         let slot = (start_slot as usize).saturating_add(i);
@@ -6210,6 +6311,7 @@ unsafe extern "system" fn umd_draw_indexed_instanced(
 ) {
     if let Some(dev) = get_dev(h_dev) {
         dev.sync_sampler_bindings();
+        dev.prepare_indexed_draw_ib(start_idx);
         dev.encoder.draw_vbo(&VirglDrawVbo {
             start: start_idx,
             count: idx_per_inst,
@@ -6287,6 +6389,9 @@ unsafe extern "system" fn umd_ia_set_index_buffer(
         };
         let res_handle = get_res(h_buf).map_or(0, |r| r.host_res_id);
         dev.current_index_size = index_size;
+        dev.bound_ib_res = res_handle;
+        dev.bound_ib_base_offset = offset;
+        dev.bound_ib_effective_offset = offset;
         dev.encoder
             .set_index_buffer(res_handle, index_size, offset);
     }
@@ -6350,8 +6455,9 @@ unsafe extern "system" fn umd_set_viewports(
         if viewports.is_null() || num_viewports == 0 {
             return;
         }
-        let mut vps = Vec::with_capacity(num_viewports as usize);
-        for i in 0..(num_viewports as usize) {
+        let clamped_vps = (num_viewports as usize).min(16);
+        let mut vps = Vec::with_capacity(clamped_vps);
+        for i in 0..clamped_vps {
             let v = &*viewports.add(i);
             if i == 0 {
                 dev.last_vp_wh = (v.Width as u32, v.Height as u32);
@@ -6375,14 +6481,19 @@ unsafe extern "system" fn umd_set_scissor_rects(
             dev.active_scissors.clear();
             return;
         }
-        let mut out = Vec::with_capacity(num_rects as usize);
-        for i in 0..(num_rects as usize) {
+        let clamped_rects = (num_rects as usize).min(16);
+        let mut out = Vec::with_capacity(clamped_rects);
+        for i in 0..clamped_rects {
             let r = &*rects.add(i);
+            let minx = r.left.clamp(0, 65535) as u16;
+            let miny = r.top.clamp(0, 65535) as u16;
+            let maxx = (r.right.clamp(0, 65535) as u16).max(minx);
+            let maxy = (r.bottom.clamp(0, 65535) as u16).max(miny);
             out.push(VirglScissor {
-                minx: r.left.max(0) as u16,
-                miny: r.top.max(0) as u16,
-                maxx: r.right.max(0) as u16,
-                maxy: r.bottom.max(0) as u16,
+                minx,
+                miny,
+                maxx,
+                maxy,
             });
         }
         dev.active_scissors = out.clone();
@@ -6499,6 +6610,10 @@ unsafe fn set_constant_buffers_stage_11_1(
         return;
     }
     for i in 0..(num_buffers as usize) {
+        let ubo_idx = start_slot.saturating_add(i as u32).saturating_add(1);
+        if ubo_idx >= 16 {
+            break;
+        }
         let h = *buffers.add(i);
         let (res_id, total_len) = get_res(h).map_or((0, 0), |r| (r.host_res_id, r.width));
         let byte_offset = if !first_constants.is_null() {
@@ -6516,12 +6631,13 @@ unsafe fn set_constant_buffers_stage_11_1(
         } else {
             total_len.saturating_sub(byte_offset)
         };
+        let eff_res = if byte_len > 0 { res_id } else { 0 };
         dev.encoder.set_uniform_buffer(
             stage,
-            start_slot + i as u32 + 1,
+            ubo_idx,
             byte_offset,
             byte_len,
-            res_id,
+            eff_res,
         );
     }
 }
@@ -7113,4 +7229,100 @@ unsafe extern "system" fn umd_destroy_device(h_dev: D3D10DDI_HDEVICE) {
 /// Helper exposing default VirGL bind flags for 2D render targets.
 pub const fn default_render_target_bind_flags() -> u32 {
     PipeBindFlags::RENDER_TARGET | PipeBindFlags::SAMPLER_VIEW | PipeBindFlags::DISPLAY_TARGET
+}
+
+#[cfg(test)]
+mod virgl_regression_tests {
+    use super::*;
+    use virtio_gpu_proto::virgl::VirglCmd;
+
+    struct MockEscapeTransport;
+
+    impl EscapeTransport for MockEscapeTransport {
+        fn escape(&mut self, data: &mut [u8]) -> Result<(), viogpu_abi::ViogpuStatus> {
+            if data.len() >= size_of::<viogpu_abi::ViogpuEscapeCreateContext>() {
+                let hdr = unsafe {
+                    core::ptr::read_unaligned(data.as_ptr() as *const viogpu_abi::ViogpuEscapeHeader)
+                };
+                if hdr.opcode == viogpu_abi::ViogpuEscapeOpcode::CreateContext as u32 {
+                    let mut req = unsafe {
+                        core::ptr::read_unaligned(
+                            data.as_ptr() as *const viogpu_abi::ViogpuEscapeCreateContext
+                        )
+                    };
+                    req.out_ctx_id = 1;
+                    unsafe {
+                        core::ptr::write_unaligned(
+                            data.as_mut_ptr() as *mut viogpu_abi::ViogpuEscapeCreateContext,
+                            req,
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn set_render_targets_trims_trailing_null_handles() {
+        let mut dev = UmdDevice::new(Box::new(MockEscapeTransport)).unwrap();
+        dev.encoder.clear_buffer();
+
+        // D3D11 `OMSetRenderTargets(1, [NULL], NULL)` must encode nr_cbufs=0 (never [0]).
+        dev.set_render_targets(&[0], 0);
+        assert!(dev.active_rtv_handles.is_empty());
+        let dwords = dev.encoder.as_dwords();
+        assert_eq!(dwords.len(), 3);
+        assert_eq!(dwords[1], 0); // nr_cbufs == 0
+        assert_eq!(dwords[2], 0); // zsurf == 0
+
+        dev.encoder.clear_buffer();
+        dev.set_render_targets(&[11, 0, 0], 0);
+        assert_eq!(dev.active_rtv_handles, vec![11]);
+        let dwords = dev.encoder.as_dwords();
+        assert_eq!(dwords.len(), 4);
+        assert_eq!(dwords[1], 1); // nr_cbufs == 1
+        assert_eq!(dwords[3], 11);
+    }
+
+    #[test]
+    fn buffer_bind_flags_emit_single_valid_virgl_flag() {
+        let combo = D3D10_DDI_BIND_VERTEX_BUFFER | D3D10_DDI_BIND_INDEX_BUFFER;
+        let mapped = map_d3d11_bind_flags(combo, D3D10DDIRESOURCE_BUFFER);
+        assert_eq!(mapped.count_ones(), 1);
+        assert_eq!(mapped, PipeBindFlags::INDEX_BUFFER);
+
+        let vb_cb = D3D10_DDI_BIND_VERTEX_BUFFER | D3D10_DDI_BIND_CONSTANT_BUFFER;
+        let mapped2 = map_d3d11_bind_flags(vb_cb, D3D11DDIRESOURCE_BUFFEREX);
+        assert_eq!(mapped2.count_ones(), 1);
+        assert_eq!(mapped2, PipeBindFlags::CONSTANT_BUFFER);
+    }
+
+    #[test]
+    fn draw_indexed_offsets_index_buffer_for_start_index() {
+        let mut dev = UmdDevice::new(Box::new(MockEscapeTransport)).unwrap();
+        dev.bound_ib_res = 42;
+        dev.current_index_size = 2;
+        dev.bound_ib_base_offset = 16;
+        dev.bound_ib_effective_offset = 16;
+        dev.encoder.clear_buffer();
+
+        dev.draw_indexed(6, 12, 0);
+        assert_eq!(dev.bound_ib_effective_offset, 16 + 12 * 2);
+        let dwords = dev.encoder.as_dwords();
+        // First packet must be SET_INDEX_BUFFER (cmd=11, len=3) with offset=40.
+        assert_eq!(dwords[0] & 0xff, VirglCmd::SetIndexBuffer as u32);
+        assert_eq!(dwords[1], 42);
+        assert_eq!(dwords[2], 2);
+        assert_eq!(dwords[3], 40);
+    }
+
+    #[test]
+    fn sampler_wrap_and_dual_source_blend_mapping() {
+        assert_eq!(map_d3d_tex_wrap(5), PipeTexWrap::ClampToEdge);
+        assert_eq!(map_d3d_blend_factor(16), PipeBlendFactor::Src1Color);
+        assert_eq!(map_d3d_blend_factor(17), PipeBlendFactor::InvSrc1Color);
+        assert_eq!(map_d3d_blend_factor(18), PipeBlendFactor::Src1Alpha);
+        assert_eq!(map_d3d_blend_factor(19), PipeBlendFactor::InvSrc1Alpha);
+    }
 }

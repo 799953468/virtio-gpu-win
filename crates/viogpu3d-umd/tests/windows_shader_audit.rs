@@ -227,6 +227,48 @@ fn audit_real_windows_dwm_and_d2d_shaders() {
                             errors.push(format!("{dll}#{i} L{li}: INVALID OPCODE `{op_full}` in `{t}`"));
                             dll_err_count += 1;
                         }
+                        // Verify integer/bitwise TGSI ops never carry float-sign `-` or `|`
+                        // source modifiers (which `vrend_shader.c` miscompiles as float sign-bit flip).
+                        if matches!(
+                            op_base,
+                            "UADD"
+                                | "UMUL"
+                                | "UMUL_HI"
+                                | "IMUL_HI"
+                                | "UMAD"
+                                | "UDIV"
+                                | "IDIV"
+                                | "UMOD"
+                                | "IMIN"
+                                | "IMAX"
+                                | "UMIN"
+                                | "UMAX"
+                                | "USEQ"
+                                | "USNE"
+                                | "ISLT"
+                                | "ISGE"
+                                | "USLT"
+                                | "USGE"
+                                | "AND"
+                                | "OR"
+                                | "XOR"
+                                | "SHL"
+                                | "ISHR"
+                                | "USHR"
+                                | "IBFE"
+                                | "UBFE"
+                                | "BFI"
+                        ) {
+                            for operand in inst_part.split(',').skip(1) {
+                                let o = operand.trim();
+                                if o.starts_with('-') || o.starts_with('|') {
+                                    errors.push(format!(
+                                        "{dll}#{i} L{li}: FLOAT MODIFIER ON INT OP `{t}`"
+                                    ));
+                                    dll_err_count += 1;
+                                }
+                            }
+                        }
                         if t == "0: END" && li != lines.len() - 1 {
                             errors.push(format!("{dll}#{i} L{li}: premature END"));
                             dll_err_count += 1;

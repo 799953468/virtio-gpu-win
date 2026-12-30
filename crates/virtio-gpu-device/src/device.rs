@@ -1172,16 +1172,18 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             width as u64
         } else if let Some(pf) = virtio_gpu_proto::format::PipeFormat::from_u32(format) {
             let bpp = pf.bytes_per_pixel().max(1) as u64;
+            let slices = (depth.max(1) as u64).saturating_mul(array_size.max(1) as u64);
             if pf.is_block_compressed() {
                 (width.div_ceil(4).max(1) as u64)
                     * (height.max(1).div_ceil(4).max(1) as u64)
-                    * (depth.max(1) as u64)
+                    * slices
                     * bpp
             } else {
-                (width as u64) * (height.max(1) as u64) * (depth.max(1) as u64) * bpp
+                (width as u64) * (height.max(1) as u64) * slices * bpp
             }
         } else {
-            (width as u64) * (height.max(1) as u64) * (depth.max(1) as u64) * 4
+            let slices = (depth.max(1) as u64).saturating_mul(array_size.max(1) as u64);
+            (width as u64) * (height.max(1) as u64) * slices * 4
         };
 
         self.resources.insert(
