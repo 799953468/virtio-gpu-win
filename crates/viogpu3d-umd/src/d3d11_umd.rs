@@ -393,6 +393,7 @@ impl UmdDevice {
 
         if self.interface_version >= D3DWDDM2_0_DDI_INTERFACE_VERSION
             && self.ctx_id != 0
+            && self.cmd_buf_gpu_va != 0
             && !self.h_kmt_context.is_null()
             && !self.kt_callbacks.is_null()
             && !self.h_rt_device.is_null()
@@ -414,7 +415,7 @@ impl UmdDevice {
 
                     let mut req: D3DDDICB_SUBMITCOMMAND = core::mem::zeroed();
                     req.Commands = self.cmd_buf_gpu_va;
-                    req.CommandLength = if self.cmd_buf_gpu_va != 0 { 64 } else { 0 };
+                    req.CommandLength = 64;
                     req.BroadcastContextCount = 1;
                     req.BroadcastContext[0] = self.h_kmt_context;
                     req.pPrivateDriverData = priv_buf.as_mut_ptr() as PVOID;
@@ -439,6 +440,7 @@ impl UmdDevice {
         self.last_submitted_fence = fence;
 
         if self.interface_version >= D3DWDDM2_0_DDI_INTERFACE_VERSION
+            && self.cmd_buf_gpu_va != 0
             && !self.h_kmt_context.is_null()
             && !self.kt_callbacks.is_null()
             && !self.h_rt_device.is_null()
@@ -452,7 +454,7 @@ impl UmdDevice {
                     );
                     let mut req: D3DDDICB_SUBMITCOMMAND = core::mem::zeroed();
                     req.Commands = self.cmd_buf_gpu_va;
-                    req.CommandLength = if self.cmd_buf_gpu_va != 0 { 64 } else { 0 };
+                    req.CommandLength = 64;
                     req.BroadcastContextCount = 1;
                     req.BroadcastContext[0] = self.h_kmt_context;
                     req.pPrivateDriverData =
@@ -1392,7 +1394,12 @@ unsafe extern "system" fn umd_create_device(
                                 PagingFenceValue: 0,
                             };
                             let mhr = map_va(dev.h_rt_device, &mut map_req);
-                            if (mhr == S_OK || mhr == 0x0000_0103) && map_req.VirtualAddress != 0 {
+                            // `d3d11.dll` translates `STATUS_PENDING` (0x103) to `E_PENDING` (0x8000000A).
+                            if (mhr == S_OK
+                                || mhr == 0x0000_0103
+                                || mhr == (0x8000_000Au32 as i32))
+                                && map_req.VirtualAddress != 0
+                            {
                                 dev.cmd_buf_gpu_va = map_req.VirtualAddress;
                             }
                         }
@@ -1411,6 +1418,12 @@ unsafe extern "system" fn umd_create_device(
                         }
                     }
                 }
+            }
+            if umd_trace_enabled() {
+                eprintln!(
+                    "[viogpu3d_umd] WDDM2 init: pq=0x{:X} ctx={:p} cmd_alloc=0x{:X} cmd_va=0x{:X}",
+                    dev.h_paging_queue, dev.h_kmt_context, dev.cmd_buf_alloc, dev.cmd_buf_gpu_va
+                );
             }
         }
         if dev.h_kmt_context.is_null() {
@@ -2325,8 +2338,10 @@ unsafe fn wddm2_bind_gpuva_and_residency(dev: &UmdDevice, res: &mut UmdResource)
             PagingFenceValue: 0,
         };
         let hr = map_va(dev.h_rt_device, &mut req);
-        // S_OK (0) or STATUS_PENDING (0x103) both return a valid GPU VA assignment.
-        if (hr == S_OK || hr == 0x0000_0103) && req.VirtualAddress != 0 {
+        // S_OK (0), STATUS_PENDING (0x103), or E_PENDING (0x8000000A) all return a valid GPU VA.
+        if (hr == S_OK || hr == 0x0000_0103 || hr == (0x8000_000Au32 as i32))
+            && req.VirtualAddress != 0
+        {
             res.gpu_va = req.VirtualAddress;
             res.gpu_va_size = pages * 4096;
         }

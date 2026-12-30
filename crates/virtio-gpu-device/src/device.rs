@@ -661,9 +661,15 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         extra_bytes: Option<&[u8]>,
         resp_len: usize,
     ) -> Result<Vec<u8>, DeviceError> {
-        // Reclaim any already-completed async descriptors first so `controlq` never fills up
-        // when interrupts are delayed or coalesced under heavy 3D / RDP workload.
+        // Reclaim completed async descriptors and apply gentle backpressure if the 256-entry
+        // `controlq` ring (128 descriptor pairs) is near saturation under heavy 3D workload.
         let _ = self.process_completed_queues();
+        let mut spins = 0u32;
+        while self.in_flight.len() >= 96 && spins < 500 {
+            self.bus.stall_us(10);
+            let _ = self.process_completed_queues();
+            spins += 1;
+        }
 
         let total_cmd = cmd_bytes.len() + extra_bytes.map_or(0, |b| b.len());
         let cmd_alloc_needed = total_cmd > self.sync_cmd_dma.size;
@@ -797,9 +803,15 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         let fence_id = self.next_fence_id;
         self.next_fence_id += 1;
 
-        // Reclaim any already-completed async descriptors first so `controlq` never fills up
-        // when interrupts are delayed or coalesced under heavy 3D / RDP workload.
+        // Reclaim completed async descriptors and apply gentle backpressure if the 256-entry
+        // `controlq` ring (128 descriptor pairs) is near saturation under heavy 3D workload.
         let _ = self.process_completed_queues();
+        let mut spins = 0u32;
+        while self.in_flight.len() >= 96 && spins < 500 {
+            self.bus.stall_us(10);
+            let _ = self.process_completed_queues();
+            spins += 1;
+        }
 
         let total_cmd = cmd_bytes.len() + extra_bytes.map_or(0, |b| b.len());
         let cmd_dma = self.bus.alloc_dma(total_cmd.max(64))?;
