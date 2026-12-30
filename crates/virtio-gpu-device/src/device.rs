@@ -616,6 +616,34 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         completed
     }
 
+    /// Attaches a WDDM `SubmissionFenceId` to an already in-flight VirtIO-GPU fence (submitted
+    /// via `DxgkDdiEscape(Submit3d)`) so `DxgkDdiDpcRoutine` signals `DXGK_INTERRUPT_DMA_COMPLETED`
+    /// only when the host VirGL GPU actually finishes executing that command stream.
+    ///
+    /// Returns `true` if the VirtIO fence is still in-flight on the host and was linked; returns
+    /// `false` if the host has already completed it (caller should complete the WDDM fence via DPC).
+    pub fn attach_wddm_fence_to_in_flight(
+        &mut self,
+        virtio_fence_id: u64,
+        wddm_fence: u32,
+    ) -> bool {
+        let _ = self.process_completed_queues();
+        if virtio_fence_id == 0 || self.last_completed_fence >= virtio_fence_id {
+            return false;
+        }
+        if let Some(sub) = self.in_flight.get_mut(&virtio_fence_id) {
+            let should_update = match sub.wddm_submission_fence {
+                None => true,
+                Some(prev) => (wddm_fence.wrapping_sub(prev) as i32) > 0,
+            };
+            if should_update {
+                sub.wddm_submission_fence = Some(wddm_fence);
+            }
+            return true;
+        }
+        false
+    }
+
     /// Synchronously executes a controlq command (optional trailing data) and copies response bytes.
     ///
     /// Reuses pre-allocated `sync_cmd_dma` / `sync_resp_dma` (16 KiB each) so normal commands

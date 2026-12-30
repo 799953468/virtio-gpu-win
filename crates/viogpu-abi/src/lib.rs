@@ -304,6 +304,39 @@ pub struct ViogpuEscapeResourceInfo {
     pub byte_size: u64,
 }
 
+/// Flags passed in `ViogpuAllocationPrivateData.flags`.
+pub mod alloc_flags {
+    /// Request placement in Dedicated Local VRAM (Segment 2) rather than Aperture (Segment 1)
+    /// so Windows `dxgmms2` accounts the surface under Task Manager's Dedicated GPU Memory.
+    /// Placed in bit 16 so it never collides with low-bit VirtIO-GPU 3D resource flags.
+    pub const DEDICATED_VRAM: u32 = 1 << 16;
+}
+
+/// Private driver data passed from UMD (`pfnSubmitCommandCb`) to KMD (`DxgkDdiSubmitCommandVirtual`)
+/// so WDDM 2.0 `VidSch` tracks real VirtIO-GPU 3D execution duration and reports live GPU 3D
+/// engine utilization in Task Manager.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViogpuSubmitPrivateData {
+    pub magic: u32,
+    pub cmd_bytes: u32,
+    pub virtio_fence_id: u64,
+    pub ctx_id: u32,
+    pub reserved: u32,
+}
+
+impl ViogpuSubmitPrivateData {
+    pub const fn new(ctx_id: u32, cmd_bytes: u32, virtio_fence_id: u64) -> Self {
+        Self {
+            magic: VIOGPU_ABI_MAGIC,
+            cmd_bytes,
+            virtio_fence_id,
+            ctx_id,
+            reserved: 0,
+        }
+    }
+}
+
 /// Private driver data passed from UMD to KMD inside `DxgkDdiCreateAllocation`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -455,4 +488,5 @@ const _: () = {
     assert!(size_of::<ViogpuDmaPacketHeader>() == 24);
     assert!(size_of::<ViogpuContextPrivateData>() == 48);
     assert!(size_of::<ViogpuAllocationPrivateData>() == 96);
+    assert!(size_of::<ViogpuSubmitPrivateData>() == 24);
 };

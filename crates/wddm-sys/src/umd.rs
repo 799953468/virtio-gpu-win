@@ -1163,6 +1163,29 @@ pub struct D3DDDICB_CREATECONTEXTVIRTUAL {
     pub hContext: HANDLE,
 }
 
+/// `D3DDDICB_SUBMITCOMMAND` (704 bytes, verified against WDK 10.0.26100 `d3dumddi.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3DDDICB_SUBMITCOMMAND {
+    pub Commands: u64,                             // 0 (D3DGPU_VIRTUAL_ADDRESS)
+    pub CommandLength: UINT,                       // 8
+    pub Flags: UINT,                               // 12 (D3DDDICB_SUBMITCOMMANDFLAGS)
+    pub BroadcastContextCount: UINT,               // 16
+    pub BroadcastContext: [HANDLE; 64],            // 24 (D3DDDI_MAX_BROADCAST_CONTEXT = 64)
+    pub pPrivateDriverData: PVOID,                 // 536
+    pub PrivateDriverDataSize: UINT,               // 544
+    pub NumPrimaries: UINT,                        // 548
+    pub WrittenPrimaries: [D3DKMT_HANDLE; 16],     // 552 (D3DDDI_MAX_WRITTEN_PRIMARIES = 16)
+    pub MarkerLogType: UINT,                       // 616
+    pub RenderCBSequence: UINT,                    // 620
+    pub MarkerSequenceSizes: [UINT; 5],            // 624..644
+    pub MarkerSequencePtrs: [PCVOID; 4],           // 648..680
+    pub Reserved: UINT,                            // 680
+    pub NumHistoryBuffers: UINT,                   // 684
+    pub HistoryBufferArray: *mut D3DKMT_HANDLE,    // 688
+    pub pReserved: PVOID,                          // 696
+}
+
 /// `D3DDDICB_DEALLOCATE2` (32 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -1344,7 +1367,8 @@ pub struct D3DDDI_DEVICECALLBACKS {
     pub pfnUpdateGpuVirtualAddressCb: PVOID,                                    // 344
     pub pfnCreateContextVirtualCb:
         Option<unsafe extern "system" fn(HANDLE, *mut D3DDDICB_CREATECONTEXTVIRTUAL) -> HRESULT>, // 352
-    pub pfnSubmitCommandCb: PVOID,                                              // 360
+    pub pfnSubmitCommandCb:
+        Option<unsafe extern "system" fn(HANDLE, *const D3DDDICB_SUBMITCOMMAND) -> HRESULT>, // 360
     pub pfnDeallocate2Cb:
         Option<unsafe extern "system" fn(HANDLE, *const D3DDDICB_DEALLOCATE2) -> HRESULT>, // 368
     pub pfnSignalSynchronizationObjectFromGpu2Cb: PVOID,                        // 376
@@ -1871,6 +1895,7 @@ const _: () = {
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnMapGpuVirtualAddressCb) == 328);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnFreeGpuVirtualAddressCb) == 336);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnCreateContextVirtualCb) == 352);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnSubmitCommandCb) == 360);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnDeallocate2Cb) == 368);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnReclaimAllocations2Cb) == 384);
 
@@ -1886,5 +1911,11 @@ const _: () = {
     assert!(size_of::<D3DDDI_MAPGPUVIRTUALADDRESS>() == 104);
     assert!(size_of::<D3DDDICB_FREEGPUVIRTUALADDRESS>() == 16);
     assert!(size_of::<D3DDDICB_CREATECONTEXTVIRTUAL>() == 40);
+    assert!(size_of::<D3DDDICB_SUBMITCOMMAND>() == 704);
+    assert!(offset_of!(D3DDDICB_SUBMITCOMMAND, BroadcastContext) == 24);
+    assert!(offset_of!(D3DDDICB_SUBMITCOMMAND, pPrivateDriverData) == 536);
+    assert!(offset_of!(D3DDDICB_SUBMITCOMMAND, PrivateDriverDataSize) == 544);
+    assert!(offset_of!(D3DDDICB_SUBMITCOMMAND, WrittenPrimaries) == 552);
+    assert!(offset_of!(D3DDDICB_SUBMITCOMMAND, HistoryBufferArray) == 688);
     assert!(size_of::<D3DDDICB_DEALLOCATE2>() == 32);
 };

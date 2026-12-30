@@ -8,6 +8,7 @@
 
 use std::ffi::c_void;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use wddm_sys::nt::{GUID, HRESULT, LUID, SIZE_T, S_OK, UINT};
 
@@ -23,6 +24,22 @@ const IID_IDXGI_FACTORY1: GUID = GUID {
     Data2: 0xf26f,
     Data3: 0x4dba,
     Data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+};
+
+/// `IID_IDXGIFactory6` (`{c1b6694f-ff09-44a9-b03c-77900a0a1d17}`).
+const IID_IDXGI_FACTORY6: GUID = GUID {
+    Data1: 0xc1b6_694f,
+    Data2: 0xff09,
+    Data3: 0x44a9,
+    Data4: [0xb0, 0x3c, 0x77, 0x90, 0x0a, 0x0a, 0x1d, 0x17],
+};
+
+/// `IID_IDXGIAdapter1` (`{29038f61-3839-4626-91fd-086879011a05}`).
+const IID_IDXGI_ADAPTER1: GUID = GUID {
+    Data1: 0x2903_8f61,
+    Data2: 0x3839,
+    Data3: 0x4626,
+    Data4: [0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05],
 };
 
 #[repr(C)]
@@ -155,8 +172,12 @@ pub fn run_live_d3d11_test() -> ExitCode {
                     .unwrap_or(desc.description.len());
                 let name = String::from_utf16_lossy(&desc.description[..nul]);
                 println!(
-                    "  [{idx}] {name} (VEN_{:04X}&DEV_{:04X}, Flags=0x{:X})",
-                    desc.vendor_id, desc.device_id, desc.flags
+                    "  [{idx}] {name} (VEN_{:04X}&DEV_{:04X}, DedicatedVRAM={} MiB, SharedRAM={} MiB, Flags=0x{:X})",
+                    desc.vendor_id,
+                    desc.device_id,
+                    desc.dedicated_video_memory / (1024 * 1024),
+                    desc.shared_system_memory / (1024 * 1024),
+                    desc.flags
                 );
                 if desc.vendor_id == 0x1AF4 && desc.device_id == 0x1050 && target_adapter.is_null() {
                     target_adapter = adapter;
@@ -167,6 +188,48 @@ pub fn run_live_d3d11_test() -> ExitCode {
                 com_release(adapter);
             }
             idx += 1;
+        }
+
+        // Also verify which GPU Windows selects for `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` (IDXGIFactory6)
+        let qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT =
+            core::mem::transmute(*com_vtbl(factory).add(0));
+        let mut factory6: *mut c_void = core::ptr::null_mut();
+        if qi(factory, &IID_IDXGI_FACTORY6, &mut factory6) == S_OK && !factory6.is_null() {
+            // IDXGIFactory6::EnumAdapterByGpuPreference is vtable slot 29
+            let enum_pref: unsafe extern "system" fn(
+                *mut c_void,
+                UINT,
+                UINT,
+                *const GUID,
+                *mut *mut c_void,
+            ) -> HRESULT = core::mem::transmute(*com_vtbl(factory6).add(29));
+            let mut hp_adapter: *mut c_void = core::ptr::null_mut();
+            // 2 = DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE
+            if enum_pref(factory6, 0, 2, &IID_IDXGI_ADAPTER1, &mut hp_adapter) == S_OK
+                && !hp_adapter.is_null()
+            {
+                let get_desc1: unsafe extern "system" fn(
+                    *mut c_void,
+                    *mut DxgiAdapterDesc1,
+                ) -> HRESULT = core::mem::transmute(*com_vtbl(hp_adapter).add(10));
+                let mut desc: DxgiAdapterDesc1 = core::mem::zeroed();
+                if get_desc1(hp_adapter, &mut desc) == S_OK {
+                    let nul = desc
+                        .description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.description.len());
+                    let name = String::from_utf16_lossy(&desc.description[..nul]);
+                    println!(
+                        "  [High-Performance GPU] {name} (VEN_{:04X}&DEV_{:04X}, DedicatedVRAM={} MiB)",
+                        desc.vendor_id,
+                        desc.device_id,
+                        desc.dedicated_video_memory / (1024 * 1024)
+                    );
+                }
+                com_release(hp_adapter);
+            }
+            com_release(factory6);
         }
 
         if target_adapter.is_null() {
@@ -384,6 +447,201 @@ pub fn run_live_d3d11_test() -> ExitCode {
         com_release(target_adapter);
         com_release(factory);
 
+        ExitCode::SUCCESS
+    }
+}
+
+/// Sustains real D3D11 Dedicated VRAM allocations (64 MiB) and continuous VirGL 3D GPU frame
+/// submissions for `seconds` so Task Manager's Dedicated GPU Memory and 3D Engine % graphs can
+/// be observed live in real time.
+pub fn run_live_d3d11_bench(seconds: u64) -> ExitCode {
+    let duration = Duration::from_secs(seconds.clamp(1, 60));
+    unsafe {
+        let dxgi = LoadLibraryA(b"dxgi.dll\0".as_ptr());
+        let d3d11 = LoadLibraryA(b"d3d11.dll\0".as_ptr());
+        if dxgi.is_null() || d3d11.is_null() {
+            eprintln!("FAIL: Could not load dxgi.dll or d3d11.dll.");
+            return ExitCode::FAILURE;
+        }
+        let p_create_factory = GetProcAddress(dxgi, b"CreateDXGIFactory1\0".as_ptr());
+        let p_create_device = GetProcAddress(d3d11, b"D3D11CreateDevice\0".as_ptr());
+        if p_create_factory.is_null() || p_create_device.is_null() {
+            eprintln!("FAIL: Missing CreateDXGIFactory1 or D3D11CreateDevice export.");
+            return ExitCode::FAILURE;
+        }
+        let create_factory: unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT =
+            core::mem::transmute(p_create_factory);
+        let create_device: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut c_void,
+            u32,
+            *const u32,
+            u32,
+            u32,
+            *mut *mut c_void,
+            *mut u32,
+            *mut *mut c_void,
+        ) -> HRESULT = core::mem::transmute(p_create_device);
+
+        let mut factory: *mut c_void = core::ptr::null_mut();
+        if create_factory(&IID_IDXGI_FACTORY1, &mut factory) != S_OK || factory.is_null() {
+            eprintln!("FAIL: CreateDXGIFactory1 failed.");
+            return ExitCode::FAILURE;
+        }
+        let enum_adapters1: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT =
+            core::mem::transmute(*com_vtbl(factory).add(12));
+
+        let mut target_adapter: *mut c_void = core::ptr::null_mut();
+        let mut dedicated_mb = 0usize;
+        let mut idx = 0u32;
+        loop {
+            let mut adapter: *mut c_void = core::ptr::null_mut();
+            if enum_adapters1(factory, idx, &mut adapter) != S_OK || adapter.is_null() {
+                break;
+            }
+            let get_desc1: unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> HRESULT =
+                core::mem::transmute(*com_vtbl(adapter).add(10));
+            let mut desc: DxgiAdapterDesc1 = core::mem::zeroed();
+            if get_desc1(adapter, &mut desc) == S_OK
+                && desc.vendor_id == 0x1AF4
+                && desc.device_id == 0x1050
+                && target_adapter.is_null()
+            {
+                dedicated_mb = desc.dedicated_video_memory / (1024 * 1024);
+                target_adapter = adapter;
+            } else {
+                com_release(adapter);
+            }
+            idx += 1;
+        }
+        if target_adapter.is_null() {
+            com_release(factory);
+            eprintln!("FAIL: VirtIO-GPU (VEN_1AF4&DEV_1050) not found in DXGI.");
+            return ExitCode::FAILURE;
+        }
+
+        let levels = [0xB100u32, 0xB000u32];
+        let mut device: *mut c_void = core::ptr::null_mut();
+        let mut context: *mut c_void = core::ptr::null_mut();
+        let mut chosen_level = 0u32;
+        let hr = create_device(
+            target_adapter,
+            0,
+            core::ptr::null_mut(),
+            0,
+            levels.as_ptr(),
+            levels.len() as u32,
+            7,
+            &mut device,
+            &mut chosen_level,
+            &mut context,
+        );
+        if hr != S_OK || device.is_null() || context.is_null() {
+            com_release(target_adapter);
+            com_release(factory);
+            eprintln!("FAIL: D3D11CreateDevice returned 0x{:08X}", hr as u32);
+            return ExitCode::FAILURE;
+        }
+
+        let create_tex2d: unsafe extern "system" fn(
+            *mut c_void,
+            *const D3d11Texture2dDesc,
+            *const D3d11SubresourceData,
+            *mut *mut c_void,
+        ) -> HRESULT = core::mem::transmute(*com_vtbl(device).add(5));
+        let create_rtv: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> HRESULT = core::mem::transmute(*com_vtbl(device).add(9));
+
+        // Allocate 16 x 1024x1024 BGRA8 RenderTargets = 64 MiB in Dedicated Local VRAM (Segment 2)
+        let rt_desc = D3d11Texture2dDesc {
+            width: 1024,
+            height: 1024,
+            mip_levels: 1,
+            array_size: 1,
+            format: 87, // DXGI_FORMAT_B8G8R8A8_UNORM
+            sample_count: 1,
+            sample_quality: 0,
+            usage: 0, // D3D11_USAGE_DEFAULT
+            bind_flags: 0x20 | 0x08,
+            cpu_access_flags: 0,
+            misc_flags: 0,
+        };
+        let mut textures: Vec<*mut c_void> = Vec::with_capacity(16);
+        let mut rtvs: Vec<*mut c_void> = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let mut tex: *mut c_void = core::ptr::null_mut();
+            let mut rtv: *mut c_void = core::ptr::null_mut();
+            if create_tex2d(device, &rt_desc, core::ptr::null(), &mut tex) == S_OK && !tex.is_null()
+            {
+                textures.push(tex);
+                if create_rtv(device, tex, core::ptr::null(), &mut rtv) == S_OK && !rtv.is_null() {
+                    rtvs.push(rtv);
+                }
+            }
+        }
+        let alloc_mb = textures.len() * 4;
+        println!(
+            "=== VirtIO-GPU 3D Live Benchmark (FL=0x{:04X}, Adapter DedicatedVRAM={} MiB) ===",
+            chosen_level, dedicated_mb
+        );
+        println!(
+            "Allocated {} x 1024x1024 RenderTargets ({} MiB Dedicated VRAM). Running for {}s — watch Task Manager -> GPU!",
+            textures.len(),
+            alloc_mb,
+            duration.as_secs()
+        );
+
+        let ctx_om_set_rt: unsafe extern "system" fn(
+            *mut c_void,
+            UINT,
+            *const *mut c_void,
+            *mut c_void,
+        ) = core::mem::transmute(*com_vtbl(context).add(33));
+        let ctx_copy_res: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) =
+            core::mem::transmute(*com_vtbl(context).add(47));
+        let ctx_clear_rtv: unsafe extern "system" fn(*mut c_void, *mut c_void, *const [f32; 4]) =
+            core::mem::transmute(*com_vtbl(context).add(50));
+        let ctx_flush: unsafe extern "system" fn(*mut c_void) =
+            core::mem::transmute(*com_vtbl(context).add(111));
+
+        let start = Instant::now();
+        let mut frames = 0u64;
+        while start.elapsed() < duration && rtvs.len() >= 2 {
+            let idx_a = (frames as usize) % rtvs.len();
+            let idx_b = (idx_a + 1) % textures.len();
+            let rtv_arr = [rtvs[idx_a]];
+            ctx_om_set_rt(context, 1, rtv_arr.as_ptr(), core::ptr::null_mut());
+            let phase = ((frames % 256) as f32) / 255.0;
+            let clear_color = [phase, 1.0 - phase, 0.5, 1.0];
+            ctx_clear_rtv(context, rtvs[idx_a], &clear_color);
+            ctx_copy_res(context, textures[idx_b], textures[idx_a]);
+            ctx_flush(context);
+            frames += 1;
+        }
+        let elapsed = start.elapsed().as_secs_f64().max(0.001);
+        println!(
+            "PASS: Submitted {} 1024x1024 VirGL 3D frames in {:.2}s ({:.1} FPS, {} MiB Dedicated VRAM).",
+            frames,
+            elapsed,
+            (frames as f64) / elapsed,
+            alloc_mb
+        );
+
+        for rtv in rtvs {
+            com_release(rtv);
+        }
+        for tex in textures {
+            com_release(tex);
+        }
+        com_release(context);
+        com_release(device);
+        com_release(target_adapter);
+        com_release(factory);
         ExitCode::SUCCESS
     }
 }

@@ -87,6 +87,7 @@ if ($Install) {
     Write-Host "`n[4/4] Querying live viogpu3d.sys via viogpu-ctl..." -ForegroundColor Cyan
     & $CtlPath info
     & $CtlPath test-3d
+    & $CtlPath test-d3d11
     exit 0
 }
 

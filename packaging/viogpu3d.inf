@@ -9,7 +9,7 @@ Class       = Display
 ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
 CatalogFile = viogpu3d.cat
-DriverVer   = 12/30/2026,0.5.3.0
+DriverVer   = 12/30/2026,0.6.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -70,6 +70,8 @@ HKR,, HardwareInformation.ChipType,      0x00000000, "VirtIO-GPU 3D (VirGL/Venus
 HKR,, HardwareInformation.DacType,       0x00000000, "VirtIO Internal DAC"
 HKR,, HardwareInformation.AdapterString, 0x00000000, "VirtIO-GPU 3D Accelerator (Rust WDDM 2.0)"
 HKR,, HardwareInformation.BiosString,    0x00000000, "QEMU VirtIO-GPU"
+HKR,, HardwareInformation.qwMemorySize,  0x000B0001, 0x40000000
+HKR,, HardwareInformation.MemorySize,    0x00010001, 0x40000000
 
 [Strings]
 ProviderName         = "virtio-gpu-win"

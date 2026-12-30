@@ -5,8 +5,9 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use viogpu_abi::{
-    ViogpuAllocationPrivateData, ViogpuContextPrivateData, ViogpuEscapeAdapterCaps,
-    ViogpuEscapeFence, ViogpuEscapeHeader, ViogpuEscapeOpcode, ViogpuStatus, VIOGPU_ABI_MAGIC,
+    alloc_flags, ViogpuAllocationPrivateData, ViogpuContextPrivateData, ViogpuEscapeAdapterCaps,
+    ViogpuEscapeFence, ViogpuEscapeHeader, ViogpuEscapeOpcode, ViogpuStatus,
+    ViogpuSubmitPrivateData, VIOGPU_ABI_MAGIC,
 };
 use virtio_gpu_device::{DeviceError, VirtioBusError, VirtioGpuDevice};
 use virtio_gpu_proto::gpu::VirtioGpuRect;
@@ -695,7 +696,7 @@ unsafe extern "system" fn ddi_dpc_routine(miniport_device_context: PVOID) {
     }
     let adapter = &mut *(miniport_device_context as *mut ViogpuAdapter);
     mark_ddi_bit_atomic(adapter, 1 << 19);
-    let completed = {
+    let (completed, latest_hw_wddm_fence) = {
         let _guard = SpinLockGuard::acquire(&mut adapter.lock);
         match adapter.gpu.as_mut() {
             Some(gpu) => {
@@ -720,7 +721,7 @@ unsafe extern "system" fn ddi_dpc_routine(miniport_device_context: PVOID) {
                     }
                 }
 
-                done
+                (done, gpu.last_completed_wddm_fence)
             }
             None => return,
         }
@@ -734,6 +735,14 @@ unsafe extern "system" fn ddi_dpc_routine(miniport_device_context: PVOID) {
                 notified_any = true;
             }
         }
+    }
+
+    // Belt-and-suspenders: if an Escape call drained `controlq` before this DPC ran,
+    // `gpu.last_completed_wddm_fence` still carries the completed WDDM fence so `VidSch`
+    // is always notified and never stalls into TDR.
+    if latest_hw_wddm_fence != 0 && try_advance_completed_fence(adapter, latest_hw_wddm_fence) {
+        notify_dma_completed_at_dirql(adapter, latest_hw_wddm_fence, 0, 0);
+        notified_any = true;
     }
 
     if adapter.pending_fence_dirty.swap(false, Ordering::AcqRel) {
@@ -987,7 +996,7 @@ unsafe extern "system" fn ddi_query_adapter_info(
                 return STATUS_BUFFER_TOO_SMALL;
             }
             let out = &mut *(q.pOutputData as *mut DXGK_QUERYSEGMENTOUT3);
-            out.NbSegment = 1;
+            out.NbSegment = 2;
             out.PagingBufferSegmentId = 1;
             out.PagingBufferSize = 64 * 1024;
             out.PagingBufferPrivateDataSize = 256;
@@ -995,15 +1004,27 @@ unsafe extern "system" fn ddi_query_adapter_info(
                 return STATUS_SUCCESS;
             }
 
-            // Segment 1: 512 MiB cache-coherent Aperture segment backed by Windows system RAM MDLs.
+            // Segment 1 (index 0): 512 MiB cache-coherent Aperture segment backed by Windows
+            // system RAM MDLs (NonLocalBudgetGroup = 0x0010_0000).
             // Note: CpuVisible MUST be 0 when CpuTranslatedAddress is 0 so dxgmms2 never maps PA 0.
             let seg0 = &mut *out.pSegmentDescriptor.add(0);
             *seg0 = DXGK_SEGMENTDESCRIPTOR3::default();
-            seg0.Flags = 0x1 | 0x10; // Aperture | CacheCoherent
+            seg0.Flags = 0x1 | 0x10 | 0x0010_0000; // Aperture | CacheCoherent | NonLocalBudgetGroup
             seg0.BaseAddress = 0x1000_0000;
             seg0.CpuTranslatedAddress = 0;
             seg0.Size = 512 * 1024 * 1024;
             seg0.CommitLimit = 512 * 1024 * 1024;
+
+            // Segment 2 (index 1): 1024 MiB Dedicated Local Video Memory segment backed by the
+            // QEMU host VirGL GPU (LocalBudgetGroup = 0x0008_0000, non-Aperture, non-CpuVisible).
+            // Exposes 1.0 GB Dedicated GPU Memory in DXGI and Windows Task Manager.
+            let seg1 = &mut *out.pSegmentDescriptor.add(1);
+            *seg1 = DXGK_SEGMENTDESCRIPTOR3::default();
+            seg1.Flags = 0x0008_0000; // LocalBudgetGroup
+            seg1.BaseAddress = 0x4000_0000;
+            seg1.CpuTranslatedAddress = 0;
+            seg1.Size = 1024 * 1024 * 1024;
+            seg1.CommitLimit = 1024 * 1024 * 1024;
             STATUS_SUCCESS
         }
         query_adapter_info::QUERYSEGMENT4 => {
@@ -1013,7 +1034,7 @@ unsafe extern "system" fn ddi_query_adapter_info(
                 return STATUS_BUFFER_TOO_SMALL;
             }
             let out = &mut *(q.pOutputData as *mut DXGK_QUERYSEGMENTOUT4);
-            out.NbSegment = 1;
+            out.NbSegment = 2;
             out.PagingBufferSegmentId = 1;
             out.PagingBufferSize = 64 * 1024;
             out.PagingBufferPrivateDataSize = 256;
@@ -1032,13 +1053,30 @@ unsafe extern "system" fn ddi_query_adapter_info(
                 kdiag_u32(&DIAG_INIT_ERR, 0x0B00_0000 | (stride as u32));
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            core::ptr::write_bytes(out.pSegmentDescriptor, 0, stride);
-            let base = out.pSegmentDescriptor;
-            core::ptr::write_unaligned(base.add(0) as *mut UINT, 0x1 | 0x10); // Aperture | CacheCoherent
-            core::ptr::write_unaligned(base.add(8) as *mut PHYSICAL_ADDRESS, 0x1000_0000);
-            core::ptr::write_unaligned(base.add(16) as *mut SIZE_T, 512 * 1024 * 1024);
-            core::ptr::write_unaligned(base.add(24) as *mut SIZE_T, 512 * 1024 * 1024);
-            core::ptr::write_unaligned(base.add(40) as *mut PHYSICAL_ADDRESS, 0);
+
+            // Segment 1 (index 0): 512 MiB Aperture (NonLocalBudgetGroup)
+            let base0 = out.pSegmentDescriptor;
+            core::ptr::write_bytes(base0, 0, stride);
+            core::ptr::write_unaligned(
+                base0.add(0) as *mut UINT,
+                0x1 | 0x10 | 0x0010_0000, // Aperture | CacheCoherent | NonLocalBudgetGroup
+            );
+            core::ptr::write_unaligned(base0.add(8) as *mut PHYSICAL_ADDRESS, 0x1000_0000);
+            core::ptr::write_unaligned(base0.add(16) as *mut SIZE_T, 512 * 1024 * 1024);
+            core::ptr::write_unaligned(base0.add(24) as *mut SIZE_T, 512 * 1024 * 1024);
+            core::ptr::write_unaligned(base0.add(40) as *mut PHYSICAL_ADDRESS, 0);
+
+            // Segment 2 (index 1): 1024 MiB Dedicated Local Video Memory (LocalBudgetGroup)
+            let base1 = out.pSegmentDescriptor.add(stride);
+            core::ptr::write_bytes(base1, 0, stride);
+            core::ptr::write_unaligned(
+                base1.add(0) as *mut UINT,
+                0x0008_0000, // LocalBudgetGroup (non-Aperture, non-CpuVisible)
+            );
+            core::ptr::write_unaligned(base1.add(8) as *mut PHYSICAL_ADDRESS, 0x4000_0000);
+            core::ptr::write_unaligned(base1.add(16) as *mut SIZE_T, 1024 * 1024 * 1024);
+            core::ptr::write_unaligned(base1.add(24) as *mut SIZE_T, 1024 * 1024 * 1024);
+            core::ptr::write_unaligned(base1.add(40) as *mut PHYSICAL_ADDRESS, 0);
             STATUS_SUCCESS
         }
         query_adapter_info::GPUMMUCAPS => {
@@ -1393,6 +1431,7 @@ unsafe extern "system" fn ddi_create_allocation(
                             used_3d = true;
                         }
                     } else if created_id == 0 && priv_data.is_3d != 0 && gpu.supports_virgl() {
+                        let virtio_res_flags = priv_data.flags & !alloc_flags::DEDICATED_VRAM;
                         if let Ok(id) = gpu.create_resource_3d(
                             priv_data.ctx_id,
                             priv_data.target,
@@ -1404,7 +1443,7 @@ unsafe extern "system" fn ddi_create_allocation(
                             priv_data.array_size.max(1),
                             priv_data.mip_levels.saturating_sub(1),
                             priv_data.sample_count,
-                            priv_data.flags,
+                            virtio_res_flags,
                         ) {
                             created_id = id;
                             used_3d = true;
@@ -1448,13 +1487,27 @@ unsafe extern "system" fn ddi_create_allocation(
         info.Alignment = 4096;
         info.Size = (byte_size + 4095) & !4095;
         info.PitchAlignedSize = info.Size;
-        info.SupportedReadSegmentSet = 0x1;
-        info.SupportedWriteSegmentSet = 0x1;
-        info.EvictionSegmentSet = 0x1;
-        info.PreferredSegment = 1;
-        // CpuVisible ONLY: never set Cached (0x4) on aperture allocations without a CPU-visible
-        // cached aperture BAR, otherwise dxgmms2 stalls creating boot primary surfaces.
-        info.Flags = 0x1;
+
+        let use_dedicated_vram = priv_data.is_primary == 0
+            && (priv_data.flags & alloc_flags::DEDICATED_VRAM) != 0;
+        if use_dedicated_vram {
+            // Segment 2: 1024 MiB Dedicated Local VRAM (non-CpuVisible).
+            // Evicts to Segment 1 (Aperture) when overcommitted, and counts toward Windows
+            // Task Manager's live "Dedicated GPU memory usage".
+            info.SupportedReadSegmentSet = 0x3;
+            info.SupportedWriteSegmentSet = 0x3;
+            info.EvictionSegmentSet = 0x1;
+            info.PreferredSegment = 2;
+            info.Flags = 0;
+        } else {
+            // Segment 1: 512 MiB Aperture (CpuVisible ONLY: never set Cached (0x4) without
+            // a CPU-visible cached aperture BAR, otherwise dxgmms2 stalls boot primaries).
+            info.SupportedReadSegmentSet = 0x1;
+            info.SupportedWriteSegmentSet = 0x1;
+            info.EvictionSegmentSet = 0x1;
+            info.PreferredSegment = 1;
+            info.Flags = 0x1;
+        }
 
         let alloc = Box::new(ViogpuAllocationHandle {
             host_res_id,
@@ -1807,20 +1860,45 @@ unsafe extern "system" fn ddi_submit_command_virtual(
         .last_submitted_fence
         .store(sub.SubmissionFenceId, Ordering::Release);
 
-    // Defer virtual paging / no-op DMA completion to `DxgkDdiDpcRoutine` via `DxgkCbQueueDpc`
-    // so `DxgkCbNotifyDpc` is NEVER invoked re-entrantly while `dxgmms2`/`VidSch` holds its lock.
-    adapter
-        .pending_node_ordinal
-        .store(sub.NodeOrdinal, Ordering::Release);
-    adapter
-        .pending_engine_ordinal
-        .store(sub.EngineOrdinal, Ordering::Release);
-    adapter
-        .pending_fence_id
-        .store(sub.SubmissionFenceId, Ordering::Release);
-    adapter.pending_fence_dirty.store(true, Ordering::Release);
-    if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
-        queue_dpc(adapter.dxgk_interface.DeviceHandle);
+    // If UMD submitted a 3D command batch via `pfnSubmitCommandCb` carrying a live VirtIO-GPU
+    // fence ID in `ViogpuSubmitPrivateData`, link this WDDM `SubmissionFenceId` to the in-flight
+    // VirtIO descriptor so `VidSch` measures actual host GPU execution time in Task Manager's
+    // 3D Engine % counter and completes on the real VirtIO completion interrupt.
+    let mut linked_to_hw = false;
+    let priv_len = (sub.DmaBufferUmdPrivateDataSize as usize)
+        .max(sub.DmaBufferPrivateDataSize as usize);
+    if !sub.pDmaBufferPrivateData.is_null() && priv_len >= size_of::<ViogpuSubmitPrivateData>() {
+        let submit_priv = core::ptr::read_unaligned(
+            sub.pDmaBufferPrivateData as *const ViogpuSubmitPrivateData,
+        );
+        if submit_priv.magic == VIOGPU_ABI_MAGIC && submit_priv.virtio_fence_id != 0 {
+            let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+            if let Some(gpu) = adapter.gpu.as_mut() {
+                linked_to_hw = gpu.attach_wddm_fence_to_in_flight(
+                    submit_priv.virtio_fence_id,
+                    sub.SubmissionFenceId,
+                );
+            }
+        }
+    }
+
+    if !linked_to_hw {
+        // Defer virtual paging / already-completed DMA fence notification to `DxgkDdiDpcRoutine`
+        // via `DxgkCbQueueDpc` so `DxgkCbNotifyDpc` is NEVER invoked re-entrantly while
+        // `dxgmms2`/`VidSch` holds its lock.
+        adapter
+            .pending_node_ordinal
+            .store(sub.NodeOrdinal, Ordering::Release);
+        adapter
+            .pending_engine_ordinal
+            .store(sub.EngineOrdinal, Ordering::Release);
+        adapter
+            .pending_fence_id
+            .store(sub.SubmissionFenceId, Ordering::Release);
+        adapter.pending_fence_dirty.store(true, Ordering::Release);
+        if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
+            queue_dpc(adapter.dxgk_interface.DeviceHandle);
+        }
     }
     STATUS_SUCCESS
 }
@@ -1878,6 +1956,7 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
 
     // Handle `WaitFence` cooperatively at PASSIVE_LEVEL using `KeDelayExecutionThread` (1 ms
     // sleep between brief spinlock polls) so we never stall a CPU core at DISPATCH_LEVEL.
+    let mut latest_hw_wddm_fence = 0u32;
     let status = if esc_len >= size_of::<ViogpuEscapeFence>() {
         let hdr = core::ptr::read_unaligned(kernel_buf.as_ptr() as *const ViogpuEscapeHeader);
         if matches!(hdr.validate(), Ok(ViogpuEscapeOpcode::WaitFence)) {
@@ -1895,6 +1974,7 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
                         Some(gpu) => {
                             let _ = gpu.process_completed_queues();
                             last_done = gpu.last_completed_fence;
+                            latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
                             if last_done >= req.fence_id {
                                 signaled = true;
                             }
@@ -1932,17 +2012,36 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
         } else {
             let _guard = SpinLockGuard::acquire(&mut adapter.lock);
             match adapter.gpu.as_mut() {
-                Some(gpu) => gpu.handle_escape(&mut kernel_buf),
+                Some(gpu) => {
+                    let st = gpu.handle_escape(&mut kernel_buf);
+                    latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
+                    st
+                }
                 None => return STATUS_DEVICE_REMOVED,
             }
         }
     } else {
         let _guard = SpinLockGuard::acquire(&mut adapter.lock);
         match adapter.gpu.as_mut() {
-            Some(gpu) => gpu.handle_escape(&mut kernel_buf),
+            Some(gpu) => {
+                let st = gpu.handle_escape(&mut kernel_buf);
+                latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
+                st
+            }
             None => return STATUS_DEVICE_REMOVED,
         }
     };
+
+    // If this Escape drained a completed VirtIO fence that carried a linked WDDM submission fence,
+    // queue a DPC immediately so `VidSch` gets notified without waiting for the next IRQ.
+    if latest_hw_wddm_fence != 0 {
+        let prev = adapter.last_completed_fence.load(Ordering::Acquire);
+        if prev == 0 || (latest_hw_wddm_fence.wrapping_sub(prev) as i32) > 0 {
+            if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
+                queue_dpc(adapter.dxgk_interface.DeviceHandle);
+            }
+        }
+    }
 
     // Copy response back to caller buffer at PASSIVE_LEVEL (lock already released).
     core::ptr::copy_nonoverlapping(

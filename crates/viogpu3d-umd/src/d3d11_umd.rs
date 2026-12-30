@@ -87,6 +87,10 @@ pub struct UmdDevice {
     pub h_paging_queue: D3DKMT_HANDLE,
     pub h_paging_sync_object: D3DKMT_HANDLE,
     pub paging_fence_va: *const u64,
+    /// Dedicated 4 KiB WDDM 2.0 command buffer allocation mapped into GPU VA space so
+    /// `pfnSubmitCommandCb` submits real non-zero GPU virtual command packets to `VidSch`.
+    pub cmd_buf_alloc: D3DKMT_HANDLE,
+    pub cmd_buf_gpu_va: u64,
     pub ctx_id: u32,
     pub sub_ctx_id: u32,
     pub encoder: VirglEncoder,
@@ -122,6 +126,8 @@ impl UmdDevice {
             h_paging_queue: 0,
             h_paging_sync_object: 0,
             paging_fence_va: core::ptr::null(),
+            cmd_buf_alloc: 0,
+            cmd_buf_gpu_va: 0,
             ctx_id,
             sub_ctx_id: 1,
             encoder,
@@ -370,6 +376,10 @@ impl UmdDevice {
     }
 
     /// Flushes the encoded VirGL 3D command stream to `viogpu3d.sys` and returns the VirtIO fence ID.
+    ///
+    /// On WDDM 2.0 devices, also submits a matching virtual command packet via `pfnSubmitCommandCb`
+    /// carrying `ViogpuSubmitPrivateData { virtio_fence_id }` so Windows `VidSch` tracks real 3D
+    /// engine execution time and displays live GPU utilization in Task Manager.
     pub fn flush(&mut self) -> Result<u64, viogpu_abi::ViogpuStatus> {
         if self.encoder.is_empty() {
             return Ok(self.last_submitted_fence);
@@ -378,6 +388,39 @@ impl UmdDevice {
         self.encoder.clear_buffer();
         let fence = escape_submit_3d(self.transport.as_mut(), self.ctx_id, &cmd_bytes)?;
         self.last_submitted_fence = fence;
+
+        if self.interface_version >= D3DWDDM2_0_DDI_INTERFACE_VERSION
+            && !self.h_kmt_context.is_null()
+            && !self.kt_callbacks.is_null()
+            && !self.h_rt_device.is_null()
+        {
+            unsafe {
+                if let Some(submit_cb) = (*self.kt_callbacks).pfnSubmitCommandCb {
+                    let mut submit_priv = viogpu_abi::ViogpuSubmitPrivateData::new(
+                        self.ctx_id,
+                        cmd_bytes.len() as u32,
+                        fence,
+                    );
+                    let mut req: D3DDDICB_SUBMITCOMMAND = core::mem::zeroed();
+                    req.Commands = self.cmd_buf_gpu_va;
+                    req.CommandLength = if self.cmd_buf_gpu_va != 0 { 64 } else { 0 };
+                    req.BroadcastContextCount = 1;
+                    req.BroadcastContext[0] = self.h_kmt_context;
+                    req.pPrivateDriverData =
+                        (&mut submit_priv as *mut viogpu_abi::ViogpuSubmitPrivateData) as PVOID;
+                    req.PrivateDriverDataSize =
+                        size_of::<viogpu_abi::ViogpuSubmitPrivateData>() as UINT;
+                    let hr = submit_cb(self.h_rt_device, &req);
+                    if hr != S_OK && umd_trace_enabled() {
+                        eprintln!(
+                            "[viogpu3d_umd] pfnSubmitCommandCb returned 0x{:08X} (va=0x{:X} len={} fence={})",
+                            hr as u32, req.Commands, req.CommandLength, fence
+                        );
+                    }
+                }
+            }
+        }
+
         Ok(fence)
     }
 
@@ -396,8 +439,49 @@ impl Drop for UmdDevice {
         let _ = self.flush();
         if !self.kt_callbacks.is_null() && !self.h_rt_device.is_null() {
             unsafe {
+                let kt = &*self.kt_callbacks;
+                if self.cmd_buf_alloc != 0 {
+                    if let Some(evict_cb) = kt.pfnEvictCb {
+                        let handles = [self.cmd_buf_alloc];
+                        let mut ev = D3DDDICB_EVICT {
+                            NumAllocations: 1,
+                            AllocationList: handles.as_ptr(),
+                            Flags: 0,
+                            NumBytesToTrim: 0,
+                        };
+                        let _ = evict_cb(self.h_rt_device, &mut ev);
+                    }
+                    if self.cmd_buf_gpu_va != 0 {
+                        if let Some(free_va) = kt.pfnFreeGpuVirtualAddressCb {
+                            let req = D3DDDICB_FREEGPUVIRTUALADDRESS {
+                                BaseAddress: self.cmd_buf_gpu_va,
+                                Size: 4096,
+                            };
+                            let _ = free_va(self.h_rt_device, &req);
+                        }
+                        self.cmd_buf_gpu_va = 0;
+                    }
+                    let handle_list = [self.cmd_buf_alloc];
+                    if let Some(dealloc2_fn) = kt.pfnDeallocate2Cb {
+                        let req = D3DDDICB_DEALLOCATE2 {
+                            hResource: core::ptr::null_mut(),
+                            NumAllocations: 1,
+                            HandleList: handle_list.as_ptr(),
+                            Flags: 0,
+                        };
+                        let _ = dealloc2_fn(self.h_rt_device, &req);
+                    } else if let Some(dealloc_fn) = kt.pfnDeallocateCb {
+                        let req = D3DDDICB_DEALLOCATE {
+                            hResource: core::ptr::null_mut(),
+                            NumAllocations: 1,
+                            HandleList: handle_list.as_ptr(),
+                        };
+                        let _ = dealloc_fn(self.h_rt_device, &req);
+                    }
+                    self.cmd_buf_alloc = 0;
+                }
                 if !self.h_kmt_context.is_null() {
-                    if let Some(destroy_ctx) = (*self.kt_callbacks).pfnDestroyContextCb {
+                    if let Some(destroy_ctx) = kt.pfnDestroyContextCb {
                         let req = D3DDDICB_DESTROYCONTEXT {
                             hContext: self.h_kmt_context,
                         };
@@ -406,7 +490,7 @@ impl Drop for UmdDevice {
                     self.h_kmt_context = core::ptr::null_mut();
                 }
                 if self.h_paging_queue != 0 {
-                    if let Some(destroy_pq) = (*self.kt_callbacks).pfnDestroyPagingQueueCb {
+                    if let Some(destroy_pq) = kt.pfnDestroyPagingQueueCb {
                         let req = D3DDDI_DESTROYPAGINGQUEUE {
                             hPagingQueue: self.h_paging_queue,
                         };
@@ -799,25 +883,65 @@ fn umd_trace_enabled() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(windows)]
+fn is_remote_desktop_session() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(name: *const u8) -> *mut core::ffi::c_void;
+        fn LoadLibraryA(name: *const u8) -> *mut core::ffi::c_void;
+        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *mut core::ffi::c_void;
+    }
+    const SM_REMOTESESSION: i32 = 0x1000;
+    unsafe {
+        let mut user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+        if user32.is_null() {
+            user32 = LoadLibraryA(b"user32.dll\0".as_ptr());
+        }
+        if user32.is_null() {
+            return false;
+        }
+        let proc = GetProcAddress(user32, b"GetSystemMetrics\0".as_ptr());
+        if proc.is_null() {
+            return false;
+        }
+        let get_sys_metrics: unsafe extern "system" fn(i32) -> i32 = core::mem::transmute(proc);
+        get_sys_metrics(SM_REMOTESESSION) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn is_remote_desktop_session() -> bool {
+    false
+}
+
 #[inline]
-fn is_desktop_compositor_shell_process() -> bool {
+fn should_fallback_to_warp_for_process() -> bool {
     if let Ok(path) = std::env::current_exe() {
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-            return name.eq_ignore_ascii_case("dwm.exe")
-                || name.eq_ignore_ascii_case("logonui.exe")
-                || name.eq_ignore_ascii_case("winlogon.exe")
-                || name.eq_ignore_ascii_case("csrss.exe")
-                || name.eq_ignore_ascii_case("wudfhost.exe")
-                || name.eq_ignore_ascii_case("svchost.exe")
-                || name.eq_ignore_ascii_case("sihost.exe")
-                || name.eq_ignore_ascii_case("explorer.exe")
-                || name.eq_ignore_ascii_case("shellexperiencehost.exe")
-                || name.eq_ignore_ascii_case("startmenuexperiencehost.exe")
-                || name.eq_ignore_ascii_case("searchhost.exe")
-                || name.eq_ignore_ascii_case("searchapp.exe")
-                || name.eq_ignore_ascii_case("lockapp.exe")
-                || name.eq_ignore_ascii_case("applicationframehost.exe")
-                || name.eq_ignore_ascii_case("textinputhost.exe");
+            // Always keep the UMDF Remote Desktop Indirect Display host (`RdpIdd.dll`) on WARP
+            // unless explicitly opted in via `VIOGPU_ENABLE_DWM_UMD=1`.
+            if name.eq_ignore_ascii_case("wudfhost.exe") {
+                return true;
+            }
+            // In Remote Desktop sessions (`SM_REMOTESESSION != 0`), keep the desktop compositor
+            // and Windows shell UI on WARP so RDP login NEVER black-screens. On local console
+            // sessions, allow `dwm.exe` to initialize cleanly without crash-looping every 60s.
+            if is_remote_desktop_session() {
+                return name.eq_ignore_ascii_case("dwm.exe")
+                    || name.eq_ignore_ascii_case("logonui.exe")
+                    || name.eq_ignore_ascii_case("winlogon.exe")
+                    || name.eq_ignore_ascii_case("csrss.exe")
+                    || name.eq_ignore_ascii_case("svchost.exe")
+                    || name.eq_ignore_ascii_case("sihost.exe")
+                    || name.eq_ignore_ascii_case("explorer.exe")
+                    || name.eq_ignore_ascii_case("shellexperiencehost.exe")
+                    || name.eq_ignore_ascii_case("startmenuexperiencehost.exe")
+                    || name.eq_ignore_ascii_case("searchhost.exe")
+                    || name.eq_ignore_ascii_case("searchapp.exe")
+                    || name.eq_ignore_ascii_case("lockapp.exe")
+                    || name.eq_ignore_ascii_case("applicationframehost.exe")
+                    || name.eq_ignore_ascii_case("textinputhost.exe");
+            }
         }
     }
     false
@@ -839,12 +963,10 @@ pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
 
     // When invoked by the real Windows D3D11/DXGI runtime (`pAdapterCallbacks != NULL`):
     //   1. Respect emergency kill switch `VIOGPU_DISABLE_D3D11_UMD=1`.
-    //   2. Keep Windows desktop compositor / RDP Indirect Display (`dwm.exe`, `LogonUI.exe`,
-    //      `WUDFHost.exe`/RdpIdd, `explorer.exe`, etc.) on WARP by default so RDP & console
-    //      desktop NEVER black-screen before cross-adapter VirGL->Aperture readback is finished.
-    //      Set `VIOGPU_ENABLE_DWM_UMD=1` to explicitly opt DWM/shell into experimental VirGL.
-    //   3. Enable full WDDM 2.0 D3D11.1+ VirGL hardware acceleration by default for all normal
-    //      user applications, benchmarks, `viogpu-ctl test-d3d11`, and Vulkan clients.
+    //   2. Keep `WUDFHost.exe` (`RdpIdd.dll`) and RDP-session desktop shell processes on WARP
+    //      by default so Remote Desktop NEVER black-screens, while allowing console `dwm.exe`
+    //      and all normal 3D applications / benchmarks / Vulkan clients to use VirGL 3D.
+    //      Set `VIOGPU_ENABLE_DWM_UMD=1` to explicitly opt RDP shell processes into VirGL.
     if !(*args).pAdapterCallbacks.is_null() {
         let disabled = std::env::var("VIOGPU_DISABLE_D3D11_UMD")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -852,7 +974,7 @@ pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
         if disabled {
             return DXGI_ERROR_UNSUPPORTED;
         }
-        if is_desktop_compositor_shell_process() {
+        if should_fallback_to_warp_for_process() {
             let enable_dwm = std::env::var("VIOGPU_ENABLE_DWM_UMD")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
@@ -1102,6 +1224,8 @@ unsafe extern "system" fn umd_create_device(
                 h_paging_queue: 0,
                 h_paging_sync_object: 0,
                 paging_fence_va: core::ptr::null(),
+                cmd_buf_alloc: 0,
+                cmd_buf_gpu_va: 0,
                 ctx_id: 0,
                 sub_ctx_id: 1,
                 encoder: VirglEncoder::new(),
@@ -1149,6 +1273,89 @@ unsafe extern "system" fn umd_create_device(
                 let hr = create_ctx_v(dev.h_rt_device, &mut ctx_v);
                 if hr == S_OK && !ctx_v.hContext.is_null() {
                     dev.h_kmt_context = ctx_v.hContext;
+                }
+            }
+            // Allocate & map a 4 KiB WDDM 2.0 command buffer in Aperture Segment 1 so
+            // `pfnSubmitCommandCb` submits a valid GPU VA packet on every 3D flush.
+            if !dev.h_kmt_context.is_null() && dev.h_paging_queue != 0 {
+                if let Some(alloc_cb_fn) = kt.pfnAllocateCb {
+                    let mut cmd_priv = viogpu_abi::ViogpuAllocationPrivateData {
+                        magic: viogpu_abi::VIOGPU_ABI_MAGIC,
+                        version: viogpu_abi::VIOGPU_ABI_VERSION,
+                        flags: 0,
+                        target: PipeTextureTarget::Buffer as u32,
+                        pipe_format: PipeFormat::R8Unorm as u32,
+                        bind_flags: PipeBindFlags::CUSTOM,
+                        width: 4096,
+                        height: 1,
+                        depth: 1,
+                        array_size: 1,
+                        mip_levels: 1,
+                        sample_count: 0,
+                        pitch: 4096,
+                        is_primary: 0,
+                        is_3d: 0,
+                        is_blob: 0,
+                        blob_mem: 0,
+                        blob_flags: 0,
+                        blob_id: 0,
+                        byte_size: 4096,
+                        host_res_id: 0,
+                        ctx_id: dev.ctx_id,
+                    };
+                    let mut alloc_info: D3DDDI_ALLOCATIONINFO2 = core::mem::zeroed();
+                    alloc_info.pPrivateDriverData =
+                        (&mut cmd_priv as *mut viogpu_abi::ViogpuAllocationPrivateData) as PVOID;
+                    alloc_info.PrivateDriverDataSize =
+                        size_of::<viogpu_abi::ViogpuAllocationPrivateData>() as UINT;
+                    let mut alloc_cb = D3DDDICB_ALLOCATE {
+                        pPrivateDriverData: core::ptr::null(),
+                        PrivateDriverDataSize: 0,
+                        hResource: core::ptr::null_mut(),
+                        hKMResource: 0,
+                        NumAllocations: 1,
+                        pAllocationInfo: (&mut alloc_info as *mut D3DDDI_ALLOCATIONINFO2)
+                            as *mut D3DDDI_ALLOCATIONINFO,
+                    };
+                    if alloc_cb_fn(dev.h_rt_device, &mut alloc_cb) == S_OK
+                        && alloc_info.hAllocation != 0
+                    {
+                        dev.cmd_buf_alloc = alloc_info.hAllocation;
+                        if let Some(map_va) = kt.pfnMapGpuVirtualAddressCb {
+                            let mut map_req = D3DDDI_MAPGPUVIRTUALADDRESS {
+                                hPagingQueue: dev.h_paging_queue,
+                                BaseAddress: 0,
+                                MinimumAddress: 0,
+                                MaximumAddress: 0,
+                                hAllocation: dev.cmd_buf_alloc,
+                                OffsetInPages: 0,
+                                SizeInPages: 1,
+                                Protection: 1,
+                                DriverProtection: 0,
+                                Reserved0: 0,
+                                Reserved1: 0,
+                                VirtualAddress: 0,
+                                PagingFenceValue: 0,
+                            };
+                            let mhr = map_va(dev.h_rt_device, &mut map_req);
+                            if (mhr == S_OK || mhr == 0x0000_0103) && map_req.VirtualAddress != 0 {
+                                dev.cmd_buf_gpu_va = map_req.VirtualAddress;
+                            }
+                        }
+                        if let Some(make_res) = kt.pfnMakeResidentCb {
+                            let handles = [dev.cmd_buf_alloc];
+                            let mut mr = D3DDDI_MAKERESIDENT {
+                                hPagingQueue: dev.h_paging_queue,
+                                NumAllocations: 1,
+                                AllocationList: handles.as_ptr(),
+                                PriorityList: core::ptr::null(),
+                                Flags: 0,
+                                PagingFenceValue: 0,
+                                NumBytesToTrim: 0,
+                            };
+                            let _ = make_res(dev.h_rt_device, &mut mr);
+                        }
+                    }
                 }
             }
         }
@@ -2198,19 +2405,29 @@ unsafe extern "system" fn umd_create_resource(
             | D3DWDDM1_3DDI_RESOURCE_MISC_CROSS_ADAPTER
             | D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE))
         != 0;
+    let is_cpu_staging_or_dynamic = desc.Usage >= 2 || desc.MapFlags != 0;
+    let want_dedicated_vram = !is_primary && !is_present && !is_shared && !is_cpu_staging_or_dynamic;
     let mut km_alloc_handle: D3DKMT_HANDLE = 0;
     let mut km_resource_handle: D3DKMT_HANDLE = 0;
     let mut kmd_owns_host_res = false;
 
-    if (is_primary || is_present || is_shared)
+    // Register primaries, shared/present surfaces, and GPU 3D resources (>= 4 KiB) with
+    // `dxgkrnl.sys` via `pfnAllocateCb` so shared handles, Present, GPU VA mapping, and
+    // Windows Task Manager Dedicated/Shared GPU memory counters track live allocations accurately.
+    if (is_primary || is_present || is_shared || total_bytes >= 4096)
         && !dev.kt_callbacks.is_null()
         && !dev.h_rt_device.is_null()
     {
         if let Some(alloc_cb_fn) = (*dev.kt_callbacks).pfnAllocateCb {
+            let alloc_flags = if want_dedicated_vram {
+                viogpu_abi::alloc_flags::DEDICATED_VRAM
+            } else {
+                0
+            };
             let mut priv_data = viogpu_abi::ViogpuAllocationPrivateData {
                 magic: viogpu_abi::VIOGPU_ABI_MAGIC,
                 version: viogpu_abi::VIOGPU_ABI_VERSION,
-                flags: 0,
+                flags: alloc_flags,
                 target: target as u32,
                 pipe_format: pipe_fmt as u32,
                 bind_flags: pipe_bind,

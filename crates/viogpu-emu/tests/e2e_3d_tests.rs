@@ -567,3 +567,43 @@ fn test_virtqueue_auto_drain_prevents_ring_full_under_burst_load() {
 
     gpu.destroy_resource(res_id).expect("destroy 2d");
 }
+
+#[test]
+fn test_wddm2_submit_private_data_and_in_flight_fence_linking() {
+    let bus = QemuVirtioGpuBus::new();
+    let mut gpu = VirtioGpuDevice::init(bus).expect("init device");
+
+    // Verify 0.6.0 driver version reported by QueryAdapterCaps
+    let mut caps_buf = vec![0u8; core::mem::size_of::<viogpu_abi::ViogpuEscapeAdapterCaps>()];
+    let hdr = viogpu_abi::ViogpuEscapeHeader::new(
+        viogpu_abi::ViogpuEscapeOpcode::QueryAdapterCaps,
+        caps_buf.len() as u32,
+    );
+    unsafe {
+        core::ptr::write_unaligned(
+            caps_buf.as_mut_ptr() as *mut viogpu_abi::ViogpuEscapeHeader,
+            hdr,
+        );
+    }
+    assert_eq!(gpu.handle_escape(&mut caps_buf), viogpu_abi::ViogpuStatus::Ok);
+    let caps = unsafe {
+        core::ptr::read_unaligned(caps_buf.as_ptr() as *const viogpu_abi::ViogpuEscapeAdapterCaps)
+    };
+    assert_eq!(
+        (
+            caps.driver_version_major,
+            caps.driver_version_minor,
+            caps.driver_version_patch
+        ),
+        (0, 6, 0)
+    );
+
+    // Verify ViogpuSubmitPrivateData constructor & attach_wddm_fence_to_in_flight on completed fence
+    let priv_data = viogpu_abi::ViogpuSubmitPrivateData::new(1, 128, 999);
+    assert_eq!(priv_data.magic, viogpu_abi::VIOGPU_ABI_MAGIC);
+    assert_eq!(priv_data.ctx_id, 1);
+    assert_eq!(priv_data.cmd_bytes, 128);
+    assert_eq!(priv_data.virtio_fence_id, 999);
+    assert!(!gpu.attach_wddm_fence_to_in_flight(0, 1));
+    assert!(!gpu.attach_wddm_fence_to_in_flight(999, 1));
+}

@@ -445,6 +445,8 @@ fn test_wddm2_0_d3d11_1_dxgi1_4_directflip_paging_and_gpuva_lifecycle() {
     static OFFER_CALLS: AtomicU32 = AtomicU32::new(0);
     static RECLAIM2_CALLS: AtomicU32 = AtomicU32::new(0);
     static PRESENT1_CB_CALLS: AtomicU32 = AtomicU32::new(0);
+    static SUBMIT_CMD_CALLS: AtomicU32 = AtomicU32::new(0);
+    static DEDICATED_ALLOC_CALLS: AtomicU32 = AtomicU32::new(0);
     static LAST_MAPPED_VA: AtomicU64 = AtomicU64::new(0);
 
     unsafe extern "system" fn mock_create_pq(
@@ -491,6 +493,17 @@ fn test_wddm2_0_d3d11_1_dxgi1_4_directflip_paging_and_gpuva_lifecycle() {
     ) -> HRESULT {
         let n = ALLOC_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
         let info = &mut *(*args).pAllocationInfo;
+        if !info.pPrivateDriverData.is_null()
+            && (info.PrivateDriverDataSize as usize)
+                >= core::mem::size_of::<viogpu_abi::ViogpuAllocationPrivateData>()
+        {
+            let priv_data = core::ptr::read_unaligned(
+                info.pPrivateDriverData as *const viogpu_abi::ViogpuAllocationPrivateData,
+            );
+            if (priv_data.flags & viogpu_abi::alloc_flags::DEDICATED_VRAM) != 0 {
+                DEDICATED_ALLOC_CALLS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
         info.hAllocation = 0xA000_0000 | n;
         (*args).hKMResource = 0xB000_0000 | n;
         S_OK
@@ -573,6 +586,26 @@ fn test_wddm2_0_d3d11_1_dxgi1_4_directflip_paging_and_gpuva_lifecycle() {
         S_OK
     }
 
+    unsafe extern "system" fn mock_submit_cmd(
+        _h_dev: HANDLE,
+        args: *const D3DDDICB_SUBMITCOMMAND,
+    ) -> HRESULT {
+        assert_eq!((*args).BroadcastContextCount, 1);
+        assert_eq!((*args).BroadcastContext[0] as usize, 0x2020_8888usize);
+        assert!((*args).Commands >= 0x0000_0001_0000_0000u64);
+        assert_eq!((*args).CommandLength, 64);
+        assert_eq!(
+            (*args).PrivateDriverDataSize as usize,
+            core::mem::size_of::<viogpu_abi::ViogpuSubmitPrivateData>()
+        );
+        let priv_data = core::ptr::read_unaligned(
+            (*args).pPrivateDriverData as *const viogpu_abi::ViogpuSubmitPrivateData,
+        );
+        assert_eq!(priv_data.magic, viogpu_abi::VIOGPU_ABI_MAGIC);
+        SUBMIT_CMD_CALLS.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
     // 1. OpenAdapter10_2 & verify all WDDM 2.0 / D3D11.1+ GetCaps queries
     let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
     let mut open_args = D3D10DDIARG_OPENADAPTER {
@@ -629,6 +662,7 @@ fn test_wddm2_0_d3d11_1_dxgi1_4_directflip_paging_and_gpuva_lifecycle() {
     kt_cbs.pfnMapGpuVirtualAddressCb = Some(mock_map_va);
     kt_cbs.pfnFreeGpuVirtualAddressCb = Some(mock_free_va);
     kt_cbs.pfnCreateContextVirtualCb = Some(mock_create_ctx_v);
+    kt_cbs.pfnSubmitCommandCb = Some(mock_submit_cmd);
     kt_cbs.pfnDeallocate2Cb = Some(mock_dealloc2);
     kt_cbs.pfnReclaimAllocations2Cb = Some(mock_reclaim2);
 
@@ -765,10 +799,33 @@ fn test_wddm2_0_d3d11_1_dxgi1_4_directflip_paging_and_gpuva_lifecycle() {
             },
         );
     }
-    assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), 2);
-    assert_eq!(MAP_VA_CALLS.load(Ordering::SeqCst), 2);
-    assert_eq!(MAKE_RES_CALLS.load(Ordering::SeqCst), 2);
-    assert!(LAST_MAPPED_VA.load(Ordering::SeqCst) >= 0x0000_0001_0020_0000u64);
+    assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), 3); // 1 cmd_buf + 2 resources
+    assert_eq!(MAP_VA_CALLS.load(Ordering::SeqCst), 3);
+    assert_eq!(MAKE_RES_CALLS.load(Ordering::SeqCst), 3);
+    assert!(LAST_MAPPED_VA.load(Ordering::SeqCst) >= 0x0000_0001_0030_0000u64);
+
+    // Also create a non-shared, non-present 3D render target to verify DEDICATED_VRAM registration
+    let mut s3 = vec![0u8; res_sz];
+    let h_r3 = D3D10DDI_HRESOURCE {
+        pDrvPrivate: s3.as_mut_ptr() as PVOID,
+    };
+    let cr_3d = D3D11DDIARG_CREATERESOURCE {
+        BindFlags: D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE,
+        MiscFlags: 0,
+        ..cr
+    };
+    unsafe {
+        create_res(
+            h_dev,
+            &cr_3d,
+            h_r3,
+            D3D10DDI_HRTRESOURCE {
+                handle: 0xC003usize as HANDLE,
+            },
+        );
+    }
+    assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), 4);
+    assert_eq!(DEDICATED_ALLOC_CALLS.load(Ordering::SeqCst), 1);
 
     // 5. CheckDirectFlipSupport + ClearView + GetResourceLayout + WDDM 2.0 Flush
     let check_df: unsafe extern "system" fn(
@@ -833,7 +890,7 @@ fn test_wddm2_0_d3d11_1_dxgi1_4_directflip_paging_and_gpuva_lifecycle() {
             &mut sub_layout,
         );
     }
-    assert_eq!(km_h, 0xA000_0001);
+    assert_eq!(km_h, 0xA000_0002);
     assert_eq!(layout_kind, 0);
     assert_eq!(sub_layout.RowPitch, 128 * 4);
 
@@ -937,11 +994,12 @@ fn test_wddm2_0_d3d11_1_dxgi1_4_directflip_paging_and_gpuva_lifecycle() {
     unsafe {
         destroy_res(h_dev, h_r1);
         destroy_res(h_dev, h_r2);
+        destroy_res(h_dev, h_r3);
         (f_base.pfnDestroyDevice.unwrap())(h_dev);
     }
-    assert_eq!(EVICT_CALLS.load(Ordering::SeqCst), 2);
-    assert_eq!(FREE_VA_CALLS.load(Ordering::SeqCst), 2);
-    assert_eq!(DEALLOC2_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(EVICT_CALLS.load(Ordering::SeqCst), 4); // 3 resources + 1 cmd_buf
+    assert_eq!(FREE_VA_CALLS.load(Ordering::SeqCst), 4);
+    assert_eq!(DEALLOC2_CALLS.load(Ordering::SeqCst), 4);
     assert_eq!(VCTX_DESTROYED.load(Ordering::SeqCst), 1);
     assert_eq!(PQ_DESTROYED.load(Ordering::SeqCst), 1);
     assert_eq!(
