@@ -38,6 +38,7 @@ pub enum ViogpuEscapeOpcode {
     PresentBlit = 17,
     FlushScanout = 18,
     GetResourceInfo = 19,
+    ReportUmdDiag = 20,
 }
 
 impl ViogpuEscapeOpcode {
@@ -62,6 +63,7 @@ impl ViogpuEscapeOpcode {
             17 => Some(Self::PresentBlit),
             18 => Some(Self::FlushScanout),
             19 => Some(Self::GetResourceInfo),
+            20 => Some(Self::ReportUmdDiag),
             _ => None,
         }
     }
@@ -302,6 +304,48 @@ pub struct ViogpuEscapeResourceInfo {
     pub depth: u32,
     pub is_blob: u32,
     pub byte_size: u64,
+}
+
+/// Bitflags reported by `viogpu3d_umd.dll` to `viogpu3d.sys` via `ReportUmdDiag`
+/// and persisted in `HKLM\SYSTEM\CurrentControlSet\Services\viogpu3d\DiagUmdFlags`.
+pub mod umd_diag_flags {
+    pub const OPEN_ADAPTER_OK: u32 = 1 << 0;
+    pub const CREATE_DEV_OK: u32 = 1 << 1;
+    pub const CREATE_DEV_OFFLINE_CTX0: u32 = 1 << 2;
+    pub const PROC_DWM: u32 = 1 << 3;
+    pub const PROC_WUDF: u32 = 1 << 4;
+    pub const PROC_LOGONUI: u32 = 1 << 5;
+    pub const SHADER_OK: u32 = 1 << 6;
+    pub const SHADER_FAIL: u32 = 1 << 7;
+    pub const DRAW_CALLED: u32 = 1 << 8;
+    pub const CLEAR_CALLED: u32 = 1 << 9;
+    pub const PRESENT_CALLED: u32 = 1 << 10;
+    pub const PRESENT_CB_OK: u32 = 1 << 11;
+    pub const PRESENT_CB_FAIL: u32 = 1 << 12;
+    pub const LOCK2_OK: u32 = 1 << 13;
+    pub const LOCK2_FAIL: u32 = 1 << 14;
+    pub const OPEN_RES_PRIV_OK: u32 = 1 << 15;
+    pub const OPEN_RES_FALLBACK: u32 = 1 << 16;
+    pub const MAP_READ_CALLED: u32 = 1 << 17;
+    pub const MAP_READ_NONZERO: u32 = 1 << 18;
+    pub const MAP_READ_ALLZERO: u32 = 1 << 19;
+    pub const LOCK2_SYNC_NONZERO: u32 = 1 << 20;
+    pub const LOCK2_SYNC_ALLZERO: u32 = 1 << 21;
+    pub const COPY_CALLED: u32 = 1 << 22;
+    pub const TRANSFER_FROM_HOST_FAIL: u32 = 1 << 23;
+    pub const LOCK1_FALLBACK_OK: u32 = 1 << 24;
+    pub const ALLOC_CB_FAIL: u32 = 1 << 25;
+}
+
+/// `ReportUmdDiag` escape payload (40 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViogpuEscapeUmdDiag {
+    pub header: ViogpuEscapeHeader,
+    pub flags_or: u32,
+    pub last_err: u32,
+    pub proc_tag: u32,
+    pub event_kind: u32,
 }
 
 /// Flags passed in `ViogpuAllocationPrivateData.flags`.

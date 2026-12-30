@@ -26,7 +26,7 @@ use crate::dxbc_to_tgsi::{translate_dxbc_to_tgsi, ShaderTranslateError};
 use crate::transport::{
     escape_attach_resource, escape_create_context, escape_create_resource_3d,
     escape_create_resource_3d_ex, escape_destroy_context, escape_destroy_resource,
-    escape_detach_resource, escape_flush_scanout, escape_submit_3d,
+    escape_detach_resource, escape_flush_scanout, escape_report_umd_diag, escape_submit_3d,
     escape_transfer_from_host_3d, escape_transfer_to_host_3d, escape_wait_fence, D3dkmtTransport,
     EscapeTransport, WddmCallbackTransport,
 };
@@ -163,6 +163,9 @@ pub struct UmdDevice {
     pub uav_metas: BTreeMap<u32, UavMeta>,
     pub resources: Vec<u32>,
     pub last_submitted_fence: u64,
+    /// Throttled telemetry bitmask already sent to KMD for this device (zero hot-path overhead).
+    pub reported_diag_flags: u32,
+    pub reported_diag_err: u32,
 }
 
 impl UmdDevice {
@@ -172,6 +175,7 @@ impl UmdDevice {
         let mut encoder = VirglEncoder::with_capacity(1024);
         encoder.create_sub_ctx(1);
         encoder.set_sub_ctx(1);
+        encoder.set_sample_mask(0xFFFF_FFFF);
         Ok(Self {
             transport,
             interface_version: D3D11_0_DDI_INTERFACE_VERSION,
@@ -214,7 +218,31 @@ impl UmdDevice {
             uav_metas: BTreeMap::new(),
             resources: Vec::new(),
             last_submitted_fence: 0,
+            reported_diag_flags: 0,
+            reported_diag_err: 0,
         })
+    }
+
+    /// Sends lightweight UMD runtime diagnostics to KMD only when a new flag bit or error appears.
+    pub fn report_diag(&mut self, flags: u32, err: u32, event_kind: u32) {
+        let (proc_flag, proc_tag) = current_process_diag_info();
+        let all_flags = flags | proc_flag;
+        let is_new_flag = (all_flags & !self.reported_diag_flags) != 0;
+        let is_new_err = err != 0 && err != self.reported_diag_err;
+        if !is_new_flag && !is_new_err {
+            return;
+        }
+        self.reported_diag_flags |= all_flags;
+        if err != 0 {
+            self.reported_diag_err = err;
+        }
+        let _ = escape_report_umd_diag(
+            self.transport.as_mut(),
+            all_flags,
+            err,
+            proc_tag,
+            event_kind,
+        );
     }
 
     pub fn alloc_handle(&mut self) -> u32 {
@@ -913,6 +941,46 @@ fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
     }
 }
 
+fn buffer_has_nonzero_pixel(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return false;
+    }
+    let step = (buf.len() / 4096).max(1);
+    let mut i = 0usize;
+    while i < buf.len() {
+        if buf[i] != 0 {
+            return true;
+        }
+        i += step;
+    }
+    false
+}
+
+fn current_process_diag_info() -> (u32, u32) {
+    let Ok(path) = std::env::current_exe() else {
+        return (0, 0);
+    };
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return (0, 0);
+    };
+    let lower = name.to_ascii_lowercase();
+    let flag = if lower == "dwm.exe" {
+        viogpu_abi::umd_diag_flags::PROC_DWM
+    } else if lower == "wudfhost.exe" {
+        viogpu_abi::umd_diag_flags::PROC_WUDF
+    } else if lower == "logonui.exe" {
+        viogpu_abi::umd_diag_flags::PROC_LOGONUI
+    } else {
+        0
+    };
+    let b = name.as_bytes();
+    let tag = ((b.first().copied().unwrap_or(b' ') as u32) << 24)
+        | ((b.get(1).copied().unwrap_or(b' ') as u32) << 16)
+        | ((b.get(2).copied().unwrap_or(b' ') as u32) << 8)
+        | (b.get(3).copied().unwrap_or(b' ') as u32);
+    (flag, tag)
+}
+
 fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
     if res.host_res_id == 0 || res.shadow.is_empty() {
         return;
@@ -923,6 +991,7 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
         return;
     }
 
+    let mut transfer_failed = false;
     if total_len <= MAX_ESCAPE_TRANSFER_BYTES {
         let box3d = VirtioGpuBox {
             x: 0,
@@ -932,7 +1001,7 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
             h: res.height.max(1),
             d: res.depth.max(1),
         };
-        let _ = escape_transfer_from_host_3d(
+        if escape_transfer_from_host_3d(
             dev.transport.as_mut(),
             dev.ctx_id,
             res.host_res_id,
@@ -942,11 +1011,12 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
             res.row_pitch,
             res.depth_pitch,
             &mut res.shadow[..total_len],
-        );
-        return;
-    }
-
-    if res.target == PipeTextureTarget::Buffer {
+        )
+        .is_err()
+        {
+            transfer_failed = true;
+        }
+    } else if res.target == PipeTextureTarget::Buffer {
         let mut off = 0usize;
         while off < total_len {
             let chunk_len = (total_len - off).min(MAX_ESCAPE_TRANSFER_BYTES);
@@ -958,7 +1028,7 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
                 h: 1,
                 d: 1,
             };
-            let _ = escape_transfer_from_host_3d(
+            if escape_transfer_from_host_3d(
                 dev.transport.as_mut(),
                 dev.ctx_id,
                 res.host_res_id,
@@ -968,7 +1038,11 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
                 0,
                 0,
                 &mut res.shadow[off..off + chunk_len],
-            );
+            )
+            .is_err()
+            {
+                transfer_failed = true;
+            }
             off += chunk_len;
         }
     } else {
@@ -1008,7 +1082,7 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
                     h: tex_h,
                     d: 1,
                 };
-                let _ = escape_transfer_from_host_3d(
+                if escape_transfer_from_host_3d(
                     dev.transport.as_mut(),
                     dev.ctx_id,
                     res.host_res_id,
@@ -1018,11 +1092,26 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
                     res.row_pitch,
                     res.depth_pitch,
                     &mut res.shadow[byte_off..byte_off + byte_len],
-                );
+                )
+                .is_err()
+                {
+                    transfer_failed = true;
+                }
                 row += chunk_rows;
             }
         }
     }
+
+    let mut df = viogpu_abi::umd_diag_flags::MAP_READ_CALLED;
+    if transfer_failed {
+        df |= viogpu_abi::umd_diag_flags::TRANSFER_FROM_HOST_FAIL;
+    }
+    if buffer_has_nonzero_pixel(&res.shadow[..total_len]) {
+        df |= viogpu_abi::umd_diag_flags::MAP_READ_NONZERO;
+    } else {
+        df |= viogpu_abi::umd_diag_flags::MAP_READ_ALLZERO;
+    }
+    dev.report_diag(df, 0, 0);
 }
 
 /// Synchronizes rendered host VirGL pixels back into a Windows WDDM Aperture (Segment 1)
@@ -1062,7 +1151,17 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
         Flags: 0,
         pData: core::ptr::null_mut(),
     };
-    if lock2_fn(dev.h_rt_device, &mut lock_req) != S_OK || lock_req.pData.is_null() {
+    let lock_hr = lock2_fn(dev.h_rt_device, &mut lock_req);
+    if lock_hr != S_OK || lock_req.pData.is_null() {
+        dev.report_diag(
+            viogpu_abi::umd_diag_flags::LOCK2_FAIL,
+            if lock_hr != S_OK {
+                lock_hr as u32
+            } else {
+                0xDEAD_0002
+            },
+            0,
+        );
         return;
     }
 
@@ -1094,6 +1193,8 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
         (0, num_rows)
     };
 
+    let mut transfer_failed = false;
+    let mut saw_nonzero = false;
     let mut row = start_row;
     while row < end_row {
         let chunk_rows = rows_per_chunk.min(end_row - row);
@@ -1122,7 +1223,7 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
             d: 1,
         };
         let dst_slice = core::slice::from_raw_parts_mut(dst_ptr.add(byte_off), byte_len);
-        let _ = escape_transfer_from_host_3d(
+        if escape_transfer_from_host_3d(
             dev.transport.as_mut(),
             dev.ctx_id,
             res.host_res_id,
@@ -1132,7 +1233,13 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
             res.row_pitch,
             res.depth_pitch,
             dst_slice,
-        );
+        )
+        .is_err()
+        {
+            transfer_failed = true;
+        } else if !saw_nonzero && buffer_has_nonzero_pixel(dst_slice) {
+            saw_nonzero = true;
+        }
         row += chunk_rows;
     }
 
@@ -1141,6 +1248,16 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
     };
     let _ = unlock2_fn(dev.h_rt_device, &unlock_req);
     res.aperture_synced_once = true;
+    let mut df = viogpu_abi::umd_diag_flags::LOCK2_OK;
+    if transfer_failed {
+        df |= viogpu_abi::umd_diag_flags::TRANSFER_FROM_HOST_FAIL;
+    }
+    if saw_nonzero {
+        df |= viogpu_abi::umd_diag_flags::LOCK2_SYNC_NONZERO;
+    } else {
+        df |= viogpu_abi::umd_diag_flags::LOCK2_SYNC_ALLZERO;
+    }
+    dev.report_diag(df, 0, 0);
 }
 
 #[inline]
@@ -1505,6 +1622,8 @@ unsafe extern "system" fn umd_create_device(
                 uav_metas: BTreeMap::new(),
                 resources: Vec::new(),
                 last_submitted_fence: 0,
+                reported_diag_flags: 0,
+                reported_diag_err: 0,
             })
         }
     };
@@ -1514,6 +1633,22 @@ unsafe extern "system" fn umd_create_device(
     dev.h_rt_device = (*args).hRTDevice.handle;
     dev.kt_callbacks = (*args).pKTCallbacks;
     dev.dxgi_callbacks = (*args).DXGIBaseDDI.pDXGIBaseCallbacks;
+
+    if dev.ctx_id != 0 {
+        dev.report_diag(
+            viogpu_abi::umd_diag_flags::OPEN_ADAPTER_OK
+                | viogpu_abi::umd_diag_flags::CREATE_DEV_OK,
+            0,
+            1,
+        );
+    } else {
+        dev.report_diag(
+            viogpu_abi::umd_diag_flags::OPEN_ADAPTER_OK
+                | viogpu_abi::umd_diag_flags::CREATE_DEV_OFFLINE_CTX0,
+            0xDEAD_0001,
+            1,
+        );
+    }
 
     // Initialize WDDM 2.0 paging queue & virtual context (or legacy WDDM 1.x context) on Node 0
     // so `pfnMakeResidentCb`, `pfnMapGpuVirtualAddressCb`, and `pfnPresentCb` work end-to-end.
@@ -1939,6 +2074,7 @@ unsafe extern "system" fn dxgi_present(args: *mut DXGI_DDI_ARG_PRESENT) -> HRESU
         pDrvPrivate: p.hDevice as PVOID,
     };
     if let Some(dev) = get_dev(h_dev) {
+        dev.report_diag(viogpu_abi::umd_diag_flags::PRESENT_CALLED, 0, 4);
         let h_src = D3D10DDI_HRESOURCE {
             pDrvPrivate: p.hSurfaceToPresent as PVOID,
         };
@@ -2013,11 +2149,16 @@ unsafe extern "system" fn dxgi_present(args: *mut DXGI_DDI_ARG_PRESENT) -> HRESU
                     present_cb.pDXGIContext = p.pDXGIContext;
                     present_cb.hContext = dev.h_kmt_context;
                     let hr = present_cb_fn(dev.h_rt_device, &mut present_cb);
-                    if hr != S_OK && umd_trace_enabled() {
-                        eprintln!(
-                            "[viogpu3d_umd] pfnPresentCb returned 0x{:08X} (src_km={} dst_km={} hCtx={:p})",
-                            hr as u32, src.km_alloc_handle, dst_km_alloc, dev.h_kmt_context
-                        );
+                    if hr == S_OK {
+                        dev.report_diag(viogpu_abi::umd_diag_flags::PRESENT_CB_OK, 0, 0);
+                    } else {
+                        dev.report_diag(viogpu_abi::umd_diag_flags::PRESENT_CB_FAIL, hr as u32, 0);
+                        if umd_trace_enabled() {
+                            eprintln!(
+                                "[viogpu3d_umd] pfnPresentCb returned 0x{:08X} (src_km={} dst_km={} hCtx={:p})",
+                                hr as u32, src.km_alloc_handle, dst_km_alloc, dev.h_kmt_context
+                            );
+                        }
                     }
                 }
             }
@@ -2173,6 +2314,7 @@ unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRE
         pDrvPrivate: p.hDevice as PVOID,
     };
     if let Some(dev) = get_dev(h_dev) {
+        dev.report_diag(viogpu_abi::umd_diag_flags::PRESENT_CALLED, 0, 4);
         if dev.interface_version >= D3DWDDM2_0_DDI_INTERFACE_VERSION {
             p.BackBufferMultiplicity = 1;
         }
@@ -2300,7 +2442,12 @@ unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRE
                     present_cb.hDstAllocation = dst_km_alloc;
                     present_cb.pDXGIContext = p.pDXGIContext;
                     present_cb.hContext = dev.h_kmt_context;
-                    let _ = present_cb_fn(dev.h_rt_device, &mut present_cb);
+                    let hr = present_cb_fn(dev.h_rt_device, &mut present_cb);
+                    if hr == S_OK {
+                        dev.report_diag(viogpu_abi::umd_diag_flags::PRESENT_CB_OK, 0, 0);
+                    } else {
+                        dev.report_diag(viogpu_abi::umd_diag_flags::PRESENT_CB_FAIL, hr as u32, 0);
+                    }
                 }
             }
             let (flush_id, flush_w, flush_h, should_flush) = match dst_info {
@@ -2871,11 +3018,14 @@ unsafe extern "system" fn umd_create_resource(
                     }
                 }
                 kmd_owns_host_res = true;
-            } else if umd_trace_enabled() {
-                eprintln!(
-                    "[viogpu3d_umd] pfnAllocateCb returned 0x{:08X} (w={} h={} primary={} mandatory={} present={} shared={})",
-                    hr as u32, width, height, is_primary, mandatory_scanout, is_present, is_shared
-                );
+            } else {
+                dev.report_diag(viogpu_abi::umd_diag_flags::ALLOC_CB_FAIL, hr as u32, 0);
+                if umd_trace_enabled() {
+                    eprintln!(
+                        "[viogpu3d_umd] pfnAllocateCb returned 0x{:08X} (w={} h={} primary={} mandatory={} present={} shared={})",
+                        hr as u32, width, height, is_primary, mandatory_scanout, is_present, is_shared
+                    );
+                }
             }
         }
     }
@@ -3215,6 +3365,11 @@ unsafe extern "system" fn umd_open_resource(
     });
     if let Some(dev) = get_dev(h_dev) {
         wddm2_bind_gpuva_and_residency(dev, &mut res);
+        if opened_from_priv_data && res.host_res_id != 0 {
+            dev.report_diag(viogpu_abi::umd_diag_flags::OPEN_RES_PRIV_OK, 0, 2);
+        } else {
+            dev.report_diag(viogpu_abi::umd_diag_flags::OPEN_RES_FALLBACK, 0, 2);
+        }
     }
     *(h_res.pDrvPrivate as *mut *mut UmdResource) = Box::into_raw(res);
 }
@@ -3805,6 +3960,7 @@ unsafe extern "system" fn umd_resource_copy(
         dst.shadow[..copy_len].copy_from_slice(&src.shadow[..copy_len]);
     }
     mark_resource_dirty_for_aperture(dev, dst as *mut UmdResource);
+    dev.report_diag(viogpu_abi::umd_diag_flags::COPY_CALLED, 0, 0);
 }
 
 unsafe extern "system" fn umd_resource_resolve_subresource(
@@ -3862,6 +4018,7 @@ unsafe extern "system" fn umd_resource_resolve_subresource(
         src_d: 1,
     });
     mark_resource_dirty_for_aperture(dev, dst as *mut UmdResource);
+    dev.report_diag(viogpu_abi::umd_diag_flags::COPY_CALLED, 0, 0);
 }
 
 unsafe extern "system" fn umd_resource_copy_region(
@@ -4209,17 +4366,30 @@ unsafe extern "system" fn umd_create_shader_resource_view(
                     swizzle,
                 );
             } else {
+                let is_3d_or_cube = desc.ResourceDimension == D3D10DDIRESOURCE_TEXTURE3D
+                    || desc.ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE;
                 let first_level = desc.Data[0].min(res.mip_levels.saturating_sub(1));
-                let mip_count = if desc.Data[2] == 0 || desc.Data[2] == u32::MAX {
-                    res.mip_levels.saturating_sub(first_level).max(1)
+                let raw_mip_count = if is_3d_or_cube {
+                    desc.Data[1]
                 } else {
                     desc.Data[2]
+                };
+                let mip_count = if raw_mip_count == 0 || raw_mip_count == u32::MAX {
+                    res.mip_levels.saturating_sub(first_level).max(1)
+                } else {
+                    raw_mip_count
                 };
                 let last_level = first_level
                     .saturating_add(mip_count.saturating_sub(1))
                     .min(res.mip_levels.saturating_sub(1));
-                let first_layer = desc.Data[1].min(res.array_size.saturating_sub(1));
-                let layer_count = if desc.Data[3] == 0 || desc.Data[3] == u32::MAX {
+                let first_layer = if is_3d_or_cube {
+                    0
+                } else {
+                    desc.Data[1].min(res.array_size.saturating_sub(1))
+                };
+                let layer_count = if is_3d_or_cube {
+                    res.array_size.max(1)
+                } else if desc.Data[3] == 0 || desc.Data[3] == u32::MAX {
                     res.array_size.saturating_sub(first_layer).max(1)
                 } else {
                     desc.Data[3]
@@ -4843,7 +5013,16 @@ unsafe fn create_shader_common(
     };
     let num_dwords = (*shader_code.add(1) as usize).clamp(2, 65536);
     let raw_bytes = core::slice::from_raw_parts(shader_code as *const u8, num_dwords * 4);
-    let handle = dev.create_shader_from_dxbc(raw_bytes).unwrap_or(0);
+    let handle = match dev.create_shader_from_dxbc(raw_bytes) {
+        Ok(h) if h != 0 => {
+            dev.report_diag(viogpu_abi::umd_diag_flags::SHADER_OK, 0, 0);
+            h
+        }
+        _ => {
+            dev.report_diag(viogpu_abi::umd_diag_flags::SHADER_FAIL, *shader_code, 0);
+            0
+        }
+    };
     write_handle_u32(h_shader.pDrvPrivate, handle);
 }
 
@@ -5519,6 +5698,7 @@ unsafe extern "system" fn umd_draw(h_dev: D3D10DDI_HDEVICE, count: UINT, start: 
     if let Some(dev) = get_dev(h_dev) {
         dev.draw(count, start);
         mark_active_rtvs_dirty_for_aperture(dev);
+        dev.report_diag(viogpu_abi::umd_diag_flags::DRAW_CALLED, 0, 3);
     }
 }
 
@@ -5531,6 +5711,7 @@ unsafe extern "system" fn umd_draw_indexed(
     if let Some(dev) = get_dev(h_dev) {
         dev.draw_indexed(index_count, start_index, base_vertex);
         mark_active_rtvs_dirty_for_aperture(dev);
+        dev.report_diag(viogpu_abi::umd_diag_flags::DRAW_CALLED, 0, 3);
     }
 }
 
@@ -5544,6 +5725,7 @@ unsafe extern "system" fn umd_draw_instanced(
     if let Some(dev) = get_dev(h_dev) {
         dev.draw_instanced(vtx_per_inst, inst_count, start_vtx, start_inst);
         mark_active_rtvs_dirty_for_aperture(dev);
+        dev.report_diag(viogpu_abi::umd_diag_flags::DRAW_CALLED, 0, 3);
     }
 }
 
@@ -5568,6 +5750,7 @@ unsafe extern "system" fn umd_draw_indexed_instanced(
             ..VirglDrawVbo::default()
         });
         mark_active_rtvs_dirty_for_aperture(dev);
+        dev.report_diag(viogpu_abi::umd_diag_flags::DRAW_CALLED, 0, 3);
     }
 }
 
@@ -5767,6 +5950,7 @@ unsafe extern "system" fn umd_clear_rtv(
         };
         let rtv_handle = read_handle_u32(h_rtv.pDrvPrivate);
         clear_specific_rtv(dev, rtv_handle, rgba);
+        dev.report_diag(viogpu_abi::umd_diag_flags::CLEAR_CALLED, 0, 0);
     }
 }
 

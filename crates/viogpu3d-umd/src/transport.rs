@@ -8,7 +8,7 @@ use viogpu_abi::{
     ViogpuEscapeAdapterCaps, ViogpuEscapeCreateContext, ViogpuEscapeCreateResource3d,
     ViogpuEscapeDestroyContext, ViogpuEscapeFence, ViogpuEscapeFlushScanout, ViogpuEscapeHeader,
     ViogpuEscapeOpcode, ViogpuEscapeResourceOp, ViogpuEscapeSubmit3d, ViogpuEscapeTransfer3d,
-    ViogpuStatus,
+    ViogpuEscapeUmdDiag, ViogpuStatus,
 };
 use virtio_gpu_proto::gpu::{VirtioGpuBox, VirtioGpuRect};
 use wddm_sys::nt::{HANDLE, HRESULT, LUID, NTSTATUS, PVOID, STATUS_SUCCESS, S_OK};
@@ -559,6 +559,35 @@ pub fn escape_flush_scanout(
         core::slice::from_raw_parts_mut(
             (&mut req as *mut ViogpuEscapeFlushScanout) as *mut u8,
             size_of::<ViogpuEscapeFlushScanout>(),
+        )
+    };
+    transport.escape(slice)
+}
+
+/// Reports lightweight UMD runtime telemetry (`DiagUmd*`) to `viogpu3d.sys` so sandboxed
+/// processes (`dwm.exe`, `WUDFHost.exe`/`RdpIdd.dll`, `LogonUI.exe`) persist diagnostic bits
+/// in `HKLM\SYSTEM\CurrentControlSet\Services\viogpu3d`.
+pub fn escape_report_umd_diag(
+    transport: &mut dyn EscapeTransport,
+    flags_or: u32,
+    last_err: u32,
+    proc_tag: u32,
+    event_kind: u32,
+) -> Result<(), ViogpuStatus> {
+    let mut req = ViogpuEscapeUmdDiag {
+        header: ViogpuEscapeHeader::new(
+            ViogpuEscapeOpcode::ReportUmdDiag,
+            size_of::<ViogpuEscapeUmdDiag>() as u32,
+        ),
+        flags_or,
+        last_err,
+        proc_tag,
+        event_kind,
+    };
+    let slice = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut req as *mut ViogpuEscapeUmdDiag) as *mut u8,
+            size_of::<ViogpuEscapeUmdDiag>(),
         )
     };
     transport.escape(slice)

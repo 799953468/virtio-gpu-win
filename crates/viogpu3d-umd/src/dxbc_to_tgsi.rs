@@ -360,7 +360,7 @@ impl ResTarget {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImmEntry {
     Flt32([u32; 4]),
     Uint32([u32; 4]),
@@ -398,6 +398,10 @@ struct TranslateCtx {
     /// Indexable temp arrays (`x0`, `x1`, ...) mapped into `TEMP[base..base+len]`.
     xtemps: Vec<(u32, IndexableTempInfo)>,
     next_xtemp_array_id: u32,
+    icb_array_id: u32,
+    declared_in_mask: u64,
+    declared_out_mask: u64,
+    declared_buf_mask: u32,
     sampler_pairs: Vec<(u32, u32)>,
     clip_count: u32,
     cull_count: u32,
@@ -427,6 +431,10 @@ impl TranslateCtx {
             next_sv_idx: 0,
             xtemps: Vec::new(),
             next_xtemp_array_id: 1,
+            icb_array_id: 1,
+            declared_in_mask: 0,
+            declared_out_mask: 0,
+            declared_buf_mask: 0,
             sampler_pairs: Vec::new(),
             clip_count: 0,
             cull_count: 0,
@@ -457,6 +465,9 @@ impl TranslateCtx {
         } else {
             ImmEntry::Flt32(vals)
         };
+        if let Some(pos) = self.immediates.iter().position(|e| *e == entry) {
+            return pos as u32;
+        }
         let idx = self.immediates.len() as u32;
         self.immediates.push(entry);
         idx
@@ -601,7 +612,7 @@ impl DecodedOperand {
                         ctx.use_addr = true;
                         writeln!(body, "  0: UARL ADDR[0].x, {}", rel.reg_expr).ok();
                         let off = info.base_temp + self.secondary_index;
-                        format!("TEMP[ADDR[0].x+{off}]")
+                        format!("TEMP[ADDR[0].x+{off}]({})", info.array_id)
                     } else {
                         let off = info.base_temp + self.secondary_index.min(info.len.saturating_sub(1));
                         format!("TEMP[{off}]")
@@ -613,11 +624,12 @@ impl DecodedOperand {
             sm_reg::IMMEDIATE_CONSTANT_BUFFER => {
                 if !ctx.icb_values.is_empty() {
                     let base = ctx.icb_base_temp;
+                    let arr_id = ctx.icb_array_id;
                     if let Some(rel) = &self.rel_dim0 {
                         ctx.use_addr = true;
                         writeln!(body, "  0: UARL ADDR[0].x, {}", rel.reg_expr).ok();
                         let off = base + self.index;
-                        format!("TEMP[ADDR[0].x+{off}]")
+                        format!("TEMP[ADDR[0].x+{off}]({arr_id})")
                     } else {
                         let off = base + (self.index as usize).min(ctx.icb_values.len() - 1) as u32;
                         format!("TEMP[{off}]")
@@ -797,6 +809,7 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
         next_temp += info.len;
     }
     ctx.icb_base_temp = next_temp;
+    ctx.icb_array_id = ctx.next_xtemp_array_id;
 
     let mut decls = String::new();
     let mut io_decls = String::new();
@@ -820,6 +833,7 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
 
     let mut pos = 2usize;
     let mut emitted_ops = 0u32;
+    let mut cf_depth = 0u32;
 
     while pos < limit {
         let op_tok = tokens[pos];
@@ -876,8 +890,12 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
 
             sm_opcode::DCL_INPUT => {
                 if let Some((op, _)) = decode_operand(inst, op_idx, &mut ctx, false) {
-                    if op.reg_type == sm_reg::INPUT {
-                        writeln!(&mut io_decls, "DCL IN[{}]", op.index).ok();
+                    if op.reg_type == sm_reg::INPUT && op.index < 64 {
+                        let bit = 1u64 << op.index;
+                        if (ctx.declared_in_mask & bit) == 0 {
+                            ctx.declared_in_mask |= bit;
+                            writeln!(&mut io_decls, "DCL IN[{}]", op.index).ok();
+                        }
                     }
                 }
             }
@@ -898,8 +916,12 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                             ctx.sv_input_map.push((op.index, sv_idx));
                         }
                         _ => {
-                            if op.reg_type == sm_reg::INPUT {
-                                writeln!(&mut io_decls, "DCL IN[{}]", op.index).ok();
+                            if op.reg_type == sm_reg::INPUT && op.index < 64 {
+                                let bit = 1u64 << op.index;
+                                if (ctx.declared_in_mask & bit) == 0 {
+                                    ctx.declared_in_mask |= bit;
+                                    writeln!(&mut io_decls, "DCL IN[{}]", op.index).ok();
+                                }
                             }
                         }
                     }
@@ -913,14 +935,20 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                     _ => "PERSPECTIVE",
                 };
                 if let Some((op, _)) = decode_operand(inst, op_idx, &mut ctx, false) {
-                    // Use exact register index `op.index` for GENERIC[op.index] so VS OUT[k]
-                    // ALWAYS links 1-to-1 with PS IN[k]!
-                    writeln!(
-                        &mut io_decls,
-                        "DCL IN[{}], GENERIC[{}], {interp}",
-                        op.index, op.index
-                    )
-                    .ok();
+                    if op.index < 64 {
+                        let bit = 1u64 << op.index;
+                        if (ctx.declared_in_mask & bit) == 0 {
+                            ctx.declared_in_mask |= bit;
+                            // Use exact register index `op.index` for GENERIC[op.index] so VS OUT[k]
+                            // ALWAYS links 1-to-1 with PS IN[k]!
+                            writeln!(
+                                &mut io_decls,
+                                "DCL IN[{}], GENERIC[{}], {interp}",
+                                op.index, op.index
+                            )
+                            .ok();
+                        }
+                    }
                 }
             }
             sm_opcode::DCL_INPUT_PS_SIV | sm_opcode::DCL_INPUT_PS_SGV => {
@@ -928,25 +956,40 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                     let sv = inst.get(next_idx).copied().unwrap_or(0);
                     match sv {
                         sm_sv::POSITION => {
-                            writeln!(&mut io_decls, "DCL IN[{}], POSITION, LINEAR", op.index).ok();
+                            if op.index < 64 && (ctx.declared_in_mask & (1u64 << op.index)) == 0 {
+                                ctx.declared_in_mask |= 1u64 << op.index;
+                                writeln!(&mut io_decls, "DCL IN[{}], POSITION, LINEAR", op.index)
+                                    .ok();
+                            }
                         }
                         sm_sv::IS_FRONT_FACE => {
-                            writeln!(&mut io_decls, "DCL IN[{}], FACE, CONSTANT", op.index).ok();
+                            if op.index < 64 && (ctx.declared_in_mask & (1u64 << op.index)) == 0 {
+                                ctx.declared_in_mask |= 1u64 << op.index;
+                                writeln!(&mut io_decls, "DCL IN[{}], FACE, CONSTANT", op.index)
+                                    .ok();
+                            }
                         }
                         sm_sv::PRIMITIVE_ID => {
-                            writeln!(&mut io_decls, "DCL IN[{}], PRIMID, CONSTANT", op.index).ok();
+                            if op.index < 64 && (ctx.declared_in_mask & (1u64 << op.index)) == 0 {
+                                ctx.declared_in_mask |= 1u64 << op.index;
+                                writeln!(&mut io_decls, "DCL IN[{}], PRIMID, CONSTANT", op.index)
+                                    .ok();
+                            }
                         }
                         sm_sv::SAMPLE_INDEX => {
                             let sv_idx = ctx.alloc_sv("SAMPLEID");
                             ctx.sv_input_map.push((op.index, sv_idx));
                         }
                         _ => {
-                            writeln!(
-                                &mut io_decls,
-                                "DCL IN[{}], GENERIC[{}], LINEAR",
-                                op.index, op.index
-                            )
-                            .ok();
+                            if op.index < 64 && (ctx.declared_in_mask & (1u64 << op.index)) == 0 {
+                                ctx.declared_in_mask |= 1u64 << op.index;
+                                writeln!(
+                                    &mut io_decls,
+                                    "DCL IN[{}], GENERIC[{}], LINEAR",
+                                    op.index, op.index
+                                )
+                                .ok();
+                            }
                         }
                     }
                 }
@@ -964,14 +1007,25 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                         if op.index > ctx.max_out_idx {
                             ctx.max_out_idx = op.index;
                         }
-                        if stage == PipeShaderType::Fragment {
-                            writeln!(&mut io_decls, "DCL OUT[{}], COLOR[{}]", op.index, op.index)
+                        if op.index < 64 && (ctx.declared_out_mask & (1u64 << op.index)) == 0 {
+                            ctx.declared_out_mask |= 1u64 << op.index;
+                            if stage == PipeShaderType::Fragment {
+                                writeln!(
+                                    &mut io_decls,
+                                    "DCL OUT[{}], COLOR[{}]",
+                                    op.index, op.index
+                                )
                                 .ok();
-                        } else {
-                            // Use exact register index `op.index` for GENERIC[op.index] so VS OUT[k]
-                            // matches PS IN[k] even if SV_Position is not in o0!
-                            writeln!(&mut io_decls, "DCL OUT[{}], GENERIC[{}]", op.index, op.index)
+                            } else {
+                                // Use exact register index `op.index` for GENERIC[op.index] so VS OUT[k]
+                                // matches PS IN[k] even if SV_Position is not in o0!
+                                writeln!(
+                                    &mut io_decls,
+                                    "DCL OUT[{}], GENERIC[{}]",
+                                    op.index, op.index
+                                )
                                 .ok();
+                            }
                         }
                     }
                 }
@@ -982,27 +1036,30 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                     if op.index > ctx.max_out_idx {
                         ctx.max_out_idx = op.index;
                     }
-                    let sem = if stage == PipeShaderType::Fragment {
-                        "COLOR[0]".to_string()
-                    } else {
-                        match sv {
-                            sm_sv::POSITION => "POSITION".to_string(),
-                            sm_sv::CLIP_DISTANCE => {
-                                let c = ctx.clip_count;
-                                ctx.clip_count += 1;
-                                format!("CLIPDIST[{c}]")
+                    if op.index < 64 && (ctx.declared_out_mask & (1u64 << op.index)) == 0 {
+                        ctx.declared_out_mask |= 1u64 << op.index;
+                        let sem = if stage == PipeShaderType::Fragment {
+                            "COLOR[0]".to_string()
+                        } else {
+                            match sv {
+                                sm_sv::POSITION => "POSITION".to_string(),
+                                sm_sv::CLIP_DISTANCE => {
+                                    let c = ctx.clip_count;
+                                    ctx.clip_count += 1;
+                                    format!("CLIPDIST[{c}]")
+                                }
+                                sm_sv::CULL_DISTANCE => {
+                                    let c = ctx.cull_count;
+                                    ctx.cull_count += 1;
+                                    format!("CULLDIST[{c}]")
+                                }
+                                sm_sv::RENDER_TARGET_ARRAY_INDEX => "LAYER".to_string(),
+                                sm_sv::VIEWPORT_ARRAY_INDEX => "VIEWPORT_INDEX".to_string(),
+                                _ => format!("GENERIC[{}]", op.index),
                             }
-                            sm_sv::CULL_DISTANCE => {
-                                let c = ctx.cull_count;
-                                ctx.cull_count += 1;
-                                format!("CULLDIST[{c}]")
-                            }
-                            sm_sv::RENDER_TARGET_ARRAY_INDEX => "LAYER".to_string(),
-                            sm_sv::VIEWPORT_ARRAY_INDEX => "VIEWPORT_INDEX".to_string(),
-                            _ => format!("GENERIC[{}]", op.index),
-                        }
-                    };
-                    writeln!(&mut io_decls, "DCL OUT[{}], {sem}", op.index).ok();
+                        };
+                        writeln!(&mut io_decls, "DCL OUT[{}], {sem}", op.index).ok();
+                    }
                 }
             }
             sm_opcode::DCL_CONSTANT_BUFFER => {
@@ -1065,7 +1122,10 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
             }
             sm_opcode::DCL_UAV_TYPED | sm_opcode::DCL_UAV_RAW | sm_opcode::DCL_UAV_STRUCTURED => {
                 if let Some((op, _)) = decode_operand(inst, op_idx, &mut ctx, false) {
-                    writeln!(&mut io_decls, "DCL BUFFER[{}]", op.index).ok();
+                    if op.index < 32 && (ctx.declared_buf_mask & (1u32 << op.index)) == 0 {
+                        ctx.declared_buf_mask |= 1u32 << op.index;
+                        writeln!(&mut io_decls, "DCL BUFFER[{}]", op.index).ok();
+                    }
                 }
             }
 
@@ -1669,6 +1729,97 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                 }
             }
 
+            // --- Raw / Structured / Typed UAV buffer load & store (Direct2D compute & geometry) ---
+            sm_opcode::LD_RAW | sm_opcode::LD_UAV_TYPED => {
+                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    if let Some((addr, n2)) = decode_operand(inst, n1, &mut ctx, true) {
+                        if let Some((src_buf, _)) = decode_operand(inst, n2, &mut ctx, true) {
+                            if !dst.is_null() {
+                                let d = dst.fmt_dst(&mut ctx, &mut body);
+                                let a = addr.fmt_src(&mut ctx, &mut body);
+                                if src_buf.reg_type == sm_reg::UNORDERED_ACCESS_VIEW {
+                                    let b = src_buf.index;
+                                    writeln!(&mut body, "  0: LOAD {d}, BUFFER[{b}], {a}").ok();
+                                } else {
+                                    let slot = src_buf.index.min(31);
+                                    writeln!(&mut body, "  0: TXF {d}, {a}, SAMP[{slot}], BUFFER")
+                                        .ok();
+                                }
+                                emitted_ops += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            sm_opcode::LD_STRUCTURED => {
+                // ld_structured dst, struct_idx, byte_offset, src_buf_or_uav
+                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    if let Some((idx_op, n2)) = decode_operand(inst, n1, &mut ctx, true) {
+                        if let Some((off_op, n3)) = decode_operand(inst, n2, &mut ctx, true) {
+                            if let Some((src_buf, _)) = decode_operand(inst, n3, &mut ctx, true) {
+                                if !dst.is_null() {
+                                    let d = dst.fmt_dst(&mut ctx, &mut body);
+                                    let s_idx = idx_op.fmt_src(&mut ctx, &mut body);
+                                    let s_off = off_op.fmt_src(&mut ctx, &mut body);
+                                    let s0 = ctx.scratch0;
+                                    writeln!(&mut body, "  0: UADD TEMP[{s0}].x, {s_idx}, {s_off}")
+                                        .ok();
+                                    if src_buf.reg_type == sm_reg::UNORDERED_ACCESS_VIEW {
+                                        let b = src_buf.index;
+                                        writeln!(
+                                            &mut body,
+                                            "  0: LOAD {d}, BUFFER[{b}], TEMP[{s0}].xxxx"
+                                        )
+                                        .ok();
+                                    } else {
+                                        let slot = src_buf.index.min(31);
+                                        writeln!(
+                                            &mut body,
+                                            "  0: TXF {d}, TEMP[{s0}].xxxx, SAMP[{slot}], BUFFER"
+                                        )
+                                        .ok();
+                                    }
+                                    emitted_ops += 2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sm_opcode::STORE_RAW | sm_opcode::STORE_UAV_TYPED => {
+                if let Some((dst_uav, n1)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    if let Some((addr, n2)) = decode_operand(inst, n1, &mut ctx, true) {
+                        if let Some((val, _)) = decode_operand(inst, n2, &mut ctx, true) {
+                            let d = dst_uav.fmt_dst(&mut ctx, &mut body);
+                            let a = addr.fmt_src(&mut ctx, &mut body);
+                            let v = val.fmt_src(&mut ctx, &mut body);
+                            writeln!(&mut body, "  0: STORE {d}, {a}, {v}").ok();
+                            emitted_ops += 1;
+                        }
+                    }
+                }
+            }
+            sm_opcode::STORE_STRUCTURED => {
+                // store_structured dst_uav, struct_idx, byte_offset, val
+                if let Some((dst_uav, n1)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    if let Some((idx_op, n2)) = decode_operand(inst, n1, &mut ctx, true) {
+                        if let Some((off_op, n3)) = decode_operand(inst, n2, &mut ctx, true) {
+                            if let Some((val, _)) = decode_operand(inst, n3, &mut ctx, true) {
+                                let d = dst_uav.fmt_dst(&mut ctx, &mut body);
+                                let s_idx = idx_op.fmt_src(&mut ctx, &mut body);
+                                let s_off = off_op.fmt_src(&mut ctx, &mut body);
+                                let v = val.fmt_src(&mut ctx, &mut body);
+                                let s0 = ctx.scratch0;
+                                writeln!(&mut body, "  0: UADD TEMP[{s0}].x, {s_idx}, {s_off}")
+                                    .ok();
+                                writeln!(&mut body, "  0: STORE {d}, TEMP[{s0}].xxxx, {v}").ok();
+                                emitted_ops += 2;
+                            }
+                        }
+                    }
+                }
+            }
+
             // --- Control flow (honoring bit 18 TEST_ZERO vs TEST_NONZERO!) ---
             sm_opcode::DISCARD => {
                 if let Some((cond, _)) = decode_operand(inst, op_idx, &mut ctx, true) {
@@ -1682,6 +1833,7 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                 }
             }
             sm_opcode::IF => {
+                cf_depth += 1;
                 if let Some((cond, _)) = decode_operand(inst, op_idx, &mut ctx, true) {
                     let c = cond.fmt_src(&mut ctx, &mut body);
                     if test_nz {
@@ -1701,14 +1853,17 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                 emitted_ops += 1;
             }
             sm_opcode::ENDIF => {
+                cf_depth = cf_depth.saturating_sub(1);
                 writeln!(&mut body, "  0: ENDIF").ok();
                 emitted_ops += 1;
             }
             sm_opcode::LOOP => {
+                cf_depth += 1;
                 writeln!(&mut body, "  0: BGNLOOP").ok();
                 emitted_ops += 1;
             }
             sm_opcode::ENDLOOP => {
+                cf_depth = cf_depth.saturating_sub(1);
                 writeln!(&mut body, "  0: ENDLOOP").ok();
                 emitted_ops += 1;
             }
@@ -1754,6 +1909,7 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                 }
             }
             sm_opcode::SWITCH => {
+                cf_depth += 1;
                 if let Some((sel, _)) = decode_operand(inst, op_idx, &mut ctx, true) {
                     let s = sel.fmt_src(&mut ctx, &mut body);
                     writeln!(&mut body, "  0: SWITCH {s}").ok();
@@ -1772,12 +1928,18 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                 emitted_ops += 1;
             }
             sm_opcode::ENDSWITCH => {
+                cf_depth = cf_depth.saturating_sub(1);
                 writeln!(&mut body, "  0: ENDSWITCH").ok();
                 emitted_ops += 1;
             }
             sm_opcode::RET => {
-                // Only emit END for top-level RET (or RET in main); `END` is appended below if absent.
-                writeln!(&mut body, "  0: END").ok();
+                // Mid-shader `RET` (e.g., inside `IF`/`LOOP`/`SWITCH` or before remaining blocks)
+                // MUST emit TGSI `RET`, never `END` (which terminates `tgsi_text` parsing!).
+                if cf_depth > 0 || pos < limit {
+                    writeln!(&mut body, "  0: RET").ok();
+                } else {
+                    writeln!(&mut body, "  0: END").ok();
+                }
                 emitted_ops += 1;
             }
             _ => {}

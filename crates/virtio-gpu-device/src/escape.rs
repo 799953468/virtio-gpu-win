@@ -45,6 +45,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
                 self.esc_flush_scanout(buf)
             }
             ViogpuEscapeOpcode::GetResourceInfo => self.esc_get_resource_info(buf),
+            ViogpuEscapeOpcode::ReportUmdDiag => ViogpuStatus::Ok,
         };
 
         write_escape_status(buf, status);
@@ -92,7 +93,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             last_completed_fence: self.last_completed_fence,
             driver_version_major: 0,
             driver_version_minor: 7,
-            driver_version_patch: 3,
+            driver_version_patch: 4,
             reserved: 0,
         };
         unsafe {

@@ -7,7 +7,8 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use viogpu_abi::{
     alloc_flags, submit_flags, ViogpuAllocationPrivateData, ViogpuContextPrivateData,
     ViogpuEscapeAdapterCaps, ViogpuEscapeFence, ViogpuEscapeHeader, ViogpuEscapeOpcode,
-    ViogpuEscapeTransfer3d, ViogpuStatus, ViogpuSubmitPrivateData, VIOGPU_ABI_MAGIC,
+    ViogpuEscapeTransfer3d, ViogpuEscapeUmdDiag, ViogpuStatus, ViogpuSubmitPrivateData,
+    VIOGPU_ABI_MAGIC,
 };
 use virtio_gpu_device::{DeviceError, VirtioBusError, VirtioGpuDevice};
 use virtio_gpu_proto::gpu::VirtioGpuRect;
@@ -65,6 +66,14 @@ pub struct ViogpuAdapter {
     pub flushed_ddi_mask: AtomicU32,
     /// Packed diagnostic sizes: `(phys_caps_size << 16) | driver_caps_size`.
     pub qai_sizes: AtomicU32,
+    /// Accumulated UMD runtime diagnostic telemetry across all processes.
+    pub umd_diag_flags: AtomicU32,
+    pub umd_diag_err: AtomicU32,
+    pub umd_diag_proc: AtomicU32,
+    pub umd_diag_devs: AtomicU32,
+    pub umd_diag_opens: AtomicU32,
+    pub umd_diag_draws: AtomicU32,
+    pub umd_diag_presents: AtomicU32,
 }
 
 /// Per-process KMD state (`DxgkDdiCreateProcess`).
@@ -210,6 +219,22 @@ const DIAG_LAST_DDI: [u16; 12] = [
     b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'L' as u16, b'a' as u16, b's' as u16,
     b't' as u16, b'D' as u16, b'd' as u16, b'i' as u16, 0,
 ];
+const DIAG_UMD_FLAGS: [u16; 13] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'U' as u16, b'm' as u16, b'd' as u16,
+    b'F' as u16, b'l' as u16, b'a' as u16, b'g' as u16, b's' as u16, 0,
+];
+const DIAG_UMD_ERR: [u16; 11] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'U' as u16, b'm' as u16, b'd' as u16,
+    b'E' as u16, b'r' as u16, b'r' as u16, 0,
+];
+const DIAG_UMD_COUNTS: [u16; 14] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'U' as u16, b'm' as u16, b'd' as u16,
+    b'C' as u16, b'o' as u16, b'u' as u16, b'n' as u16, b't' as u16, b's' as u16, 0,
+];
+const DIAG_UMD_PROC: [u16; 12] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'U' as u16, b'm' as u16, b'd' as u16,
+    b'P' as u16, b'r' as u16, b'o' as u16, b'c' as u16, 0,
+];
 
 /// Records a bit in `adapter.ddi_mask` and flushes any newly accumulated bits (including bits
 /// set atomically at DISPATCH_LEVEL / DIRQL) to the registry. MUST only be called at PASSIVE_LEVEL.
@@ -251,6 +276,10 @@ pub unsafe fn driver_entry(
     kdiag_u32(&DIAG_QAI_SZ, 0);
     kdiag_u32(&DIAG_SYNC, 0);
     kdiag_u32(&DIAG_LAST_DDI, 0);
+    kdiag_u32(&DIAG_UMD_FLAGS, 0);
+    kdiag_u32(&DIAG_UMD_ERR, 0);
+    kdiag_u32(&DIAG_UMD_COUNTS, 0);
+    kdiag_u32(&DIAG_UMD_PROC, 0);
 
     let mut init = Box::new(DRIVER_INITIALIZATION_DATA::default());
     init.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
@@ -386,6 +415,13 @@ unsafe extern "system" fn ddi_add_device(
         ddi_mask: AtomicU32::new(0),
         flushed_ddi_mask: AtomicU32::new(0),
         qai_sizes: AtomicU32::new(0),
+        umd_diag_flags: AtomicU32::new(0),
+        umd_diag_err: AtomicU32::new(0),
+        umd_diag_proc: AtomicU32::new(0),
+        umd_diag_devs: AtomicU32::new(0),
+        umd_diag_opens: AtomicU32::new(0),
+        umd_diag_draws: AtomicU32::new(0),
+        umd_diag_presents: AtomicU32::new(0),
     });
     KeInitializeSpinLock(&mut adapter.lock);
 
@@ -2079,10 +2115,63 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
         esc_len,
     );
 
-    // Handle `WaitFence` cooperatively at PASSIVE_LEVEL using `KeDelayExecutionThread` (1 ms
-    // sleep between brief spinlock polls) so we never stall a CPU core at DISPATCH_LEVEL.
+    // Handle `WaitFence`, `TransferFromHost3d`, and `ReportUmdDiag` cooperatively at PASSIVE_LEVEL.
     let mut latest_hw_wddm_fence = 0u32;
-    let status = if esc_len >= size_of::<ViogpuEscapeFence>() {
+    let status = if esc_len >= size_of::<ViogpuEscapeUmdDiag>()
+        && matches!(
+            core::ptr::read_unaligned(kernel_buf.as_ptr() as *const ViogpuEscapeHeader).validate(),
+            Ok(ViogpuEscapeOpcode::ReportUmdDiag)
+        )
+    {
+        let req = core::ptr::read_unaligned(kernel_buf.as_ptr() as *const ViogpuEscapeUmdDiag);
+        let prev_flags = adapter
+            .umd_diag_flags
+            .fetch_or(req.flags_or, Ordering::AcqRel);
+        let new_flags = prev_flags | req.flags_or;
+        if new_flags != prev_flags {
+            kdiag_u32(&DIAG_UMD_FLAGS, new_flags);
+        }
+        if req.last_err != 0 {
+            let prev_err = adapter.umd_diag_err.swap(req.last_err, Ordering::AcqRel);
+            if prev_err != req.last_err {
+                kdiag_u32(&DIAG_UMD_ERR, req.last_err);
+            }
+        }
+        if req.proc_tag != 0 {
+            let prev_proc = adapter.umd_diag_proc.swap(req.proc_tag, Ordering::AcqRel);
+            if prev_proc != req.proc_tag {
+                kdiag_u32(&DIAG_UMD_PROC, req.proc_tag);
+            }
+        }
+        let mut count_changed = false;
+        match req.event_kind {
+            1 => {
+                adapter.umd_diag_devs.fetch_add(1, Ordering::AcqRel);
+                count_changed = true;
+            }
+            2 => {
+                adapter.umd_diag_opens.fetch_add(1, Ordering::AcqRel);
+                count_changed = true;
+            }
+            3 => {
+                adapter.umd_diag_draws.fetch_add(1, Ordering::AcqRel);
+                count_changed = true;
+            }
+            4 => {
+                adapter.umd_diag_presents.fetch_add(1, Ordering::AcqRel);
+                count_changed = true;
+            }
+            _ => {}
+        }
+        if count_changed {
+            let packed = ((adapter.umd_diag_presents.load(Ordering::Acquire).min(0xFF)) << 24)
+                | ((adapter.umd_diag_draws.load(Ordering::Acquire).min(0xFF)) << 16)
+                | ((adapter.umd_diag_opens.load(Ordering::Acquire).min(0xFF)) << 8)
+                | (adapter.umd_diag_devs.load(Ordering::Acquire).min(0xFF));
+            kdiag_u32(&DIAG_UMD_COUNTS, packed);
+        }
+        ViogpuStatus::Ok
+    } else if esc_len >= size_of::<ViogpuEscapeFence>() {
         let hdr = core::ptr::read_unaligned(kernel_buf.as_ptr() as *const ViogpuEscapeHeader);
         if matches!(hdr.validate(), Ok(ViogpuEscapeOpcode::WaitFence)) {
             let mut req =
