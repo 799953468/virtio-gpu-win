@@ -27,7 +27,8 @@ use crate::transport::{
     escape_attach_resource, escape_create_context, escape_create_resource_3d,
     escape_create_resource_3d_ex, escape_destroy_context, escape_destroy_resource,
     escape_detach_resource, escape_flush_scanout, escape_report_umd_diag, escape_report_umd_log,
-    escape_submit_3d, escape_transfer_from_host_3d, escape_transfer_to_host_3d, escape_wait_fence,
+    escape_submit_3d_dwords, escape_transfer_from_host_3d, escape_transfer_from_host_3d_inplace,
+    escape_transfer_to_host_3d, escape_transfer_to_host_3d_inplace, escape_wait_fence,
     D3dkmtTransport, EscapeTransport, WddmCallbackTransport,
 };
 
@@ -37,6 +38,66 @@ pub struct UmdAdapter {
     pub interface_version: u32,
     pub runtime_version: u32,
     pub callbacks: *const D3DDDI_ADAPTERCALLBACKS,
+}
+
+const TRANSFER_HDR_BYTES: usize = size_of::<viogpu_abi::ViogpuEscapeTransfer3d>();
+
+/// CPU shadow buffer with a reserved `ViogpuEscapeTransfer3d` prefix header so full-frame
+/// `TransferFromHost3d` / `TransferToHost3d` runs zero-copy directly in place without
+/// copying 33+ MiB through an intermediate scratch buffer.
+#[derive(Default)]
+pub struct ShadowBuffer {
+    raw: Vec<u8>,
+}
+
+impl ShadowBuffer {
+    pub fn new() -> Self {
+        Self { raw: Vec::new() }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.raw.len() <= TRANSFER_HDR_BYTES
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.raw.len().saturating_sub(TRANSFER_HDR_BYTES)
+    }
+
+    pub fn resize_payload(&mut self, payload_len: usize) {
+        self.raw.resize(TRANSFER_HDR_BYTES + payload_len, 0);
+    }
+
+    #[inline]
+    pub fn escape_slice_mut(&mut self, payload_len: usize) -> &mut [u8] {
+        let end = (TRANSFER_HDR_BYTES + payload_len).min(self.raw.len());
+        &mut self.raw[..end]
+    }
+}
+
+impl core::ops::Deref for ShadowBuffer {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        if self.raw.len() > TRANSFER_HDR_BYTES {
+            &self.raw[TRANSFER_HDR_BYTES..]
+        } else {
+            &[]
+        }
+    }
+}
+
+impl core::ops::DerefMut for ShadowBuffer {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        if self.raw.len() > TRANSFER_HDR_BYTES {
+            &mut self.raw[TRANSFER_HDR_BYTES..]
+        } else {
+            &mut []
+        }
+    }
 }
 
 /// Per-resource UMD metadata + lazily-allocated CPU shadow backing (for Map/Unmap, UpdateSubresource, Staging readback).
@@ -64,6 +125,9 @@ pub struct UmdResource {
     pub needs_aperture_sync: bool,
     pub is_dedicated_vram: bool,
     pub aperture_synced_once: bool,
+    pub has_downloaded_once: bool,
+    pub dirty_read_full: bool,
+    pub dirty_read_box: Option<(u32, u32, u32, u32)>,
     pub dimension: u32,
     pub target: PipeTextureTarget,
     pub raw_dxgi_format: u32,
@@ -78,7 +142,7 @@ pub struct UmdResource {
     pub row_pitch: u32,
     pub depth_pitch: u32,
     pub byte_size: usize,
-    pub shadow: Vec<u8>,
+    pub shadow: ShadowBuffer,
     pub mapped_for_write: bool,
     pub mapped_subresource: u32,
     pub subres_shadow: Vec<u8>,
@@ -138,8 +202,32 @@ impl UmdResource {
     fn ensure_shadow(&mut self) {
         if self.shadow.is_empty() {
             let cap = self.byte_size.clamp(16, 128 * 1024 * 1024);
-            self.shadow.resize(cap, 0);
+            self.shadow.resize_payload(cap);
         }
+    }
+
+    #[inline]
+    fn mark_dirty_read_full(&mut self) {
+        self.dirty_read_full = true;
+        self.dirty_read_box = None;
+    }
+
+    #[inline]
+    fn mark_dirty_read_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        if self.dirty_read_full {
+            return;
+        }
+        let x0 = x.min(self.width);
+        let y0 = y.min(self.height);
+        let x1 = x.saturating_add(w).min(self.width);
+        let y1 = y.saturating_add(h).min(self.height);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.dirty_read_box = match self.dirty_read_box {
+            Some((ax0, ay0, ax1, ay1)) => Some((ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1))),
+            None => Some((x0, y0, x1, y1)),
+        };
     }
 }
 
@@ -700,14 +788,10 @@ impl UmdDevice {
             if slice_dwords.is_empty() {
                 break;
             }
-            let mut chunk_bytes = Vec::with_capacity(slice_dwords.len() * 4);
-            for &w in slice_dwords {
-                chunk_bytes.extend_from_slice(&w.to_le_bytes());
-            }
             total_submitted_bytes =
-                total_submitted_bytes.saturating_add(chunk_bytes.len() as u32);
+                total_submitted_bytes.saturating_add((slice_dwords.len() * 4) as u32);
 
-            match escape_submit_3d(self.transport.as_mut(), self.ctx_id, &chunk_bytes) {
+            match escape_submit_3d_dwords(self.transport.as_mut(), self.ctx_id, slice_dwords) {
                 Ok(fence) => {
                     last_fence = fence;
                     self.last_submitted_fence = fence;
@@ -959,12 +1043,11 @@ fn map_d3d11_dimension(dim: u32) -> PipeTextureTarget {
     }
 }
 
-/// Maximum payload bytes per single `D3DKMTEscape` 3D transfer (1 MiB) so 4K/8K textures
-/// (`3840x2160x4 = 33 MiB`) transfer cleanly in horizontal strips without exceeding KMD or
-/// Windows escape buffer limits.
-const MAX_ESCAPE_TRANSFER_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum payload bytes per single `D3DKMTEscape` 3D transfer (36 MiB) so an entire 4K BGRA8
+/// frame (`3840x2160x4 = 33.2 MiB`) transfers in ONE VirtIO command & ONE host `glReadPixels`.
+const MAX_ESCAPE_TRANSFER_BYTES: usize = 36 * 1024 * 1024;
 
-fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
+fn upload_resource_to_host(dev: &mut UmdDevice, res: &mut UmdResource) {
     if res.host_res_id == 0 || res.shadow.is_empty() {
         return;
     }
@@ -1005,7 +1088,7 @@ fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
             h: res.height.max(1),
             d: res.depth.max(1),
         };
-        let _ = escape_transfer_to_host_3d(
+        let _ = escape_transfer_to_host_3d_inplace(
             dev.transport.as_mut(),
             dev.ctx_id,
             res.host_res_id,
@@ -1014,7 +1097,7 @@ fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
             0,
             res.row_pitch,
             res.depth_pitch,
-            &res.shadow[..total_len],
+            res.shadow.escape_slice_mut(total_len),
         );
         return;
     }
@@ -1142,15 +1225,128 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
     if res.host_res_id == 0 || res.shadow.is_empty() {
         return;
     }
-    // `controlq` is strictly FIFO: flushing pending `SUBMIT_3D` packets before enqueuing
-    // `TransferFromHost3d` guarantees ordering without an extra synchronous `WaitFence` round-trip.
-    let _ = dev.flush();
     let total_len = res.byte_size.min(res.shadow.len());
     if total_len == 0 {
         return;
     }
 
+    // Skip transfer altogether if this resource has already been downloaded and no GPU write
+    // or copy has touched it since the previous `Map(READ)`.
+    if res.has_downloaded_once && !res.dirty_read_full && res.dirty_read_box.is_none() {
+        return;
+    }
+
+    // `controlq` is strictly FIFO: flushing pending `SUBMIT_3D` packets before enqueuing
+    // `TransferFromHost3d` guarantees ordering without an extra synchronous `WaitFence` round-trip.
+    let _ = dev.flush();
+
     let mut transfer_failed = false;
+
+    // Fast path for partial dirty sub-rect readback (e.g., `RdpIdd.dll` `CopySubresourceRegion`
+    // updating a cursor, text caret, button, or dragged window inside a persistent 4K staging
+    // texture): read ONLY the dirty bounding box instead of all 33.2 MiB!
+    if res.has_downloaded_once
+        && !res.dirty_read_full
+        && res.target == PipeTextureTarget::Texture2d
+        && !res.pipe_format.is_block_compressed()
+        && res.depth <= 1
+    {
+        if let Some((x0, y0, x1, y1)) = res.dirty_read_box {
+            let bpp = res.pipe_format.bytes_per_pixel().max(1);
+            let w = x1.saturating_sub(x0).max(1);
+            let h = y1.saturating_sub(y0).max(1);
+            let rp = (res.row_pitch as usize).max(1);
+            if w > (res.width * 3) / 4 {
+                // Full-width horizontal strip: stream straight into `res.shadow[y0*rp .. y1*rp]`.
+                let byte_off = (y0 as usize).saturating_mul(rp);
+                let byte_len = (h as usize)
+                    .saturating_mul(rp)
+                    .min(total_len.saturating_sub(byte_off));
+                if byte_len > 0 && byte_len <= MAX_ESCAPE_TRANSFER_BYTES {
+                    let box3d = VirtioGpuBox {
+                        x: 0,
+                        y: y0,
+                        z: 0,
+                        w: res.width.max(1),
+                        h,
+                        d: 1,
+                    };
+                    if escape_transfer_from_host_3d(
+                        dev.transport.as_mut(),
+                        dev.ctx_id,
+                        res.host_res_id,
+                        box3d,
+                        byte_off as u64,
+                        0,
+                        res.row_pitch,
+                        res.depth_pitch,
+                        &mut res.shadow[byte_off..byte_off + byte_len],
+                    )
+                    .is_err()
+                    {
+                        transfer_failed = true;
+                    }
+                    res.dirty_read_box = None;
+                    if transfer_failed {
+                        dev.report_diag(
+                            viogpu_abi::umd_diag_flags::MAP_READ_CALLED
+                                | viogpu_abi::umd_diag_flags::TRANSFER_FROM_HOST_FAIL,
+                            0,
+                            0,
+                        );
+                    }
+                    return;
+                }
+            } else {
+                // Tight partial box (e.g., 64x64 cursor = 16 KiB): download packed rows with
+                // `offset=0, stride=w*bpp` and scatter into `res.shadow` at `(x0, y0)`.
+                let box_stride = w.saturating_mul(bpp);
+                let packed_len = (box_stride as usize).saturating_mul(h as usize);
+                if packed_len > 0 && packed_len <= MAX_ESCAPE_TRANSFER_BYTES {
+                    let mut packed = vec![0u8; packed_len];
+                    let box3d = VirtioGpuBox {
+                        x: x0,
+                        y: y0,
+                        z: 0,
+                        w,
+                        h,
+                        d: 1,
+                    };
+                    if escape_transfer_from_host_3d(
+                        dev.transport.as_mut(),
+                        dev.ctx_id,
+                        res.host_res_id,
+                        box3d,
+                        0,
+                        0,
+                        box_stride,
+                        packed_len as u32,
+                        &mut packed,
+                    )
+                    .is_ok()
+                    {
+                        let x_bytes = (x0 as usize).saturating_mul(bpp as usize);
+                        let row_bytes = box_stride as usize;
+                        for r in 0..(h as usize) {
+                            let dst_off = ((y0 as usize) + r)
+                                .saturating_mul(rp)
+                                .saturating_add(x_bytes);
+                            let src_off = r.saturating_mul(row_bytes);
+                            if dst_off + row_bytes <= total_len {
+                                res.shadow[dst_off..dst_off + row_bytes]
+                                    .copy_from_slice(&packed[src_off..src_off + row_bytes]);
+                            }
+                        }
+                        res.dirty_read_box = None;
+                        return;
+                    } else {
+                        transfer_failed = true;
+                    }
+                }
+            }
+        }
+    }
+
     if total_len <= MAX_ESCAPE_TRANSFER_BYTES {
         let box3d = VirtioGpuBox {
             x: 0,
@@ -1160,7 +1356,7 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
             h: res.height.max(1),
             d: res.depth.max(1),
         };
-        if escape_transfer_from_host_3d(
+        if escape_transfer_from_host_3d_inplace(
             dev.transport.as_mut(),
             dev.ctx_id,
             res.host_res_id,
@@ -1169,7 +1365,7 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
             0,
             res.row_pitch,
             res.depth_pitch,
-            &mut res.shadow[..total_len],
+            res.shadow.escape_slice_mut(total_len),
         )
         .is_err()
         {
@@ -1261,27 +1457,50 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
         }
     }
 
+    if !transfer_failed {
+        res.has_downloaded_once = true;
+        res.dirty_read_full = false;
+        res.dirty_read_box = None;
+    }
+
     let mut df = viogpu_abi::umd_diag_flags::MAP_READ_CALLED;
     if transfer_failed {
         df |= viogpu_abi::umd_diag_flags::TRANSFER_FROM_HOST_FAIL;
     }
-    let nz = buffer_has_nonzero_pixel(&res.shadow[..total_len]);
-    if nz {
-        df |= viogpu_abi::umd_diag_flags::MAP_READ_NONZERO;
-    } else {
-        df |= viogpu_abi::umd_diag_flags::MAP_READ_ALLZERO;
+    let need_diag_scan = (dev.reported_diag_flags
+        & (viogpu_abi::umd_diag_flags::MAP_READ_NONZERO
+            | viogpu_abi::umd_diag_flags::MAP_READ_ALLZERO))
+        == 0
+        || dev.diag_log_lines < 24;
+    if need_diag_scan {
+        let nz = buffer_has_nonzero_pixel(&res.shadow[..total_len]);
+        if nz {
+            df |= viogpu_abi::umd_diag_flags::MAP_READ_NONZERO;
+        } else {
+            df |= viogpu_abi::umd_diag_flags::MAP_READ_ALLZERO;
+        }
+        dev.report_diag(df, 0, 0);
+        if dev.diag_log_lines < 24 {
+            let px0 = if total_len >= 4 {
+                u32::from_le_bytes([res.shadow[0], res.shadow[1], res.shadow[2], res.shadow[3]])
+            } else {
+                0
+            };
+            let line = format!(
+                "MAP c{} r{} {}x{} nz={} px={:08X} f={}",
+                dev.ctx_id,
+                res.host_res_id,
+                res.width,
+                res.height,
+                u8::from(nz),
+                px0,
+                u8::from(transfer_failed)
+            );
+            dev.log_trace(&line);
+        }
+    } else if transfer_failed {
+        dev.report_diag(df, 0, 0);
     }
-    dev.report_diag(df, 0, 0);
-    let px0 = if total_len >= 4 {
-        u32::from_le_bytes([res.shadow[0], res.shadow[1], res.shadow[2], res.shadow[3]])
-    } else {
-        0
-    };
-    let line = format!(
-        "MAP c{} r{} {}x{} nz={} px={:08X} f={}",
-        dev.ctx_id, res.host_res_id, res.width, res.height, u8::from(nz), px0, u8::from(transfer_failed)
-    );
-    dev.log_trace(&line);
 }
 
 /// Synchronizes rendered host VirGL pixels back into a Windows WDDM Aperture (Segment 1)
@@ -1507,7 +1726,8 @@ unsafe fn mark_resource_dirty_for_aperture(dev: &mut UmdDevice, res_ptr: *mut Um
     if res_ptr.is_null() {
         return;
     }
-    let res = &*res_ptr;
+    let res = &mut *res_ptr;
+    res.mark_dirty_read_full();
     if res.host_res_id != 0
         && res.km_alloc_handle != 0
         && !res.is_scanout_primary
@@ -1526,13 +1746,18 @@ unsafe fn mark_active_rtvs_dirty_for_aperture(dev: &mut UmdDevice) {
     if dev.active_rtv_handles.is_empty() {
         return;
     }
-    let mut ptrs = Vec::with_capacity(dev.active_rtv_handles.len());
+    let mut ptrs = [core::ptr::null_mut::<UmdResource>(); 8];
+    let mut cnt = 0usize;
     for &h in &dev.active_rtv_handles {
+        if cnt >= 8 {
+            break;
+        }
         if let Some(&p) = dev.rtv_resources.get(&h) {
-            ptrs.push(p);
+            ptrs[cnt] = p;
+            cnt += 1;
         }
     }
-    for p in ptrs {
+    for &p in &ptrs[..cnt] {
         mark_resource_dirty_for_aperture(dev, p);
     }
 }
@@ -2491,6 +2716,7 @@ unsafe extern "system" fn dxgi_blt(args: *mut DXGI_DDI_ARG_BLT) -> HRESULT {
                     h,
                     1,
                 );
+                dst.mark_dirty_read_rect(b.DstLeft, b.DstTop, w, h);
             }
         }
     } else {
@@ -2582,6 +2808,9 @@ unsafe extern "system" fn dxgi_rotate_resource_identities(
     let saved_gpu_va_size = first.gpu_va_size;
     let saved_is_resident = first.is_resident;
     let saved_synced_once = first.aperture_synced_once;
+    let saved_downloaded_once = first.has_downloaded_once;
+    let saved_dirty_full = first.dirty_read_full;
+    let saved_dirty_box = first.dirty_read_box;
     let saved_shadow = core::mem::take(&mut first.shadow);
 
     for i in 0..(count - 1) {
@@ -2595,6 +2824,9 @@ unsafe extern "system" fn dxgi_rotate_resource_identities(
         dst.gpu_va_size = src.gpu_va_size;
         dst.is_resident = src.is_resident;
         dst.aperture_synced_once = src.aperture_synced_once;
+        dst.has_downloaded_once = src.has_downloaded_once;
+        dst.dirty_read_full = src.dirty_read_full;
+        dst.dirty_read_box = src.dirty_read_box;
         dst.shadow = core::mem::take(&mut src.shadow);
     }
 
@@ -2607,6 +2839,9 @@ unsafe extern "system" fn dxgi_rotate_resource_identities(
     last.gpu_va_size = saved_gpu_va_size;
     last.is_resident = saved_is_resident;
     last.aperture_synced_once = saved_synced_once;
+    last.has_downloaded_once = saved_downloaded_once;
+    last.dirty_read_full = saved_dirty_full;
+    last.dirty_read_box = saved_dirty_box;
     last.shadow = saved_shadow;
 
     // Rebind any existing VirGL RTV Surfaces pointing to rotated resources so subsequent
@@ -3482,11 +3717,11 @@ unsafe extern "system" fn umd_create_resource(
         }
     }
 
-    let mut shadow = Vec::new();
+    let mut shadow = ShadowBuffer::new();
     if !desc.pInitialDataUP.is_null() {
         let init = &*desc.pInitialDataUP;
         if !init.pSysMem.is_null() {
-            shadow.resize(total_bytes.clamp(16, 128 * 1024 * 1024), 0);
+            shadow.resize_payload(total_bytes.clamp(16, 128 * 1024 * 1024));
             let src_ptr = init.pSysMem as *const u8;
             if target == PipeTextureTarget::Buffer {
                 // Never read past `width` bytes even when `shadow` is padded to 16 bytes.
@@ -3544,6 +3779,9 @@ unsafe extern "system" fn umd_create_resource(
         is_opened: false,
         needs_aperture_sync,
         aperture_synced_once: false,
+        has_downloaded_once: false,
+        dirty_read_full: true,
+        dirty_read_box: None,
         dimension: desc.ResourceDimension,
         target,
         raw_dxgi_format: desc.Format,
@@ -3588,7 +3826,7 @@ unsafe extern "system" fn umd_create_resource(
     }
 
     if !desc.pInitialDataUP.is_null() && res.host_res_id != 0 {
-        upload_resource_to_host(dev, &res);
+        upload_resource_to_host(dev, &mut res);
 
         // Upload any additional mip levels / array slices provided in `pInitialDataUP[1..]`.
         let total_subresources = mip_levels.saturating_mul(array_size);
@@ -3814,6 +4052,9 @@ unsafe extern "system" fn umd_open_resource(
         is_opened: true,
         needs_aperture_sync: false,
         aperture_synced_once: false,
+        has_downloaded_once: false,
+        dirty_read_full: true,
+        dirty_read_box: None,
         dimension,
         target,
         raw_dxgi_format: dxgi_format as u32,
@@ -3828,7 +4069,7 @@ unsafe extern "system" fn umd_open_resource(
         row_pitch,
         depth_pitch,
         byte_size,
-        shadow: Vec::new(),
+        shadow: ShadowBuffer::new(),
         mapped_for_write: false,
         mapped_subresource: 0,
         subres_shadow: Vec::new(),
@@ -4659,13 +4900,33 @@ unsafe extern "system" fn umd_resource_copy_region(
                 d,
             );
         }
-        mark_resource_dirty_for_aperture(dev, dst as *mut UmdResource);
+        if dst_subres == 0
+            && dst.target == PipeTextureTarget::Texture2d
+            && !dst.pipe_format.is_block_compressed()
+            && dst.depth <= 1
+        {
+            dst.mark_dirty_read_rect(dst_x, dst_y, w, h);
+            if dst.host_res_id != 0
+                && dst.km_alloc_handle != 0
+                && !dst.is_scanout_primary
+                && !dst.is_opened
+                && dst.needs_aperture_sync
+                && !dst.is_dedicated_vram
+                && !dev.dirty_aperture_resources.contains(&(dst as *mut UmdResource))
+            {
+                dev.dirty_aperture_resources.push(dst as *mut UmdResource);
+            }
+        } else {
+            mark_resource_dirty_for_aperture(dev, dst as *mut UmdResource);
+        }
         dev.report_diag(viogpu_abi::umd_diag_flags::COPY_REGION_CALLED, 0, 0);
-        let line = format!(
-            "CPYR c{} d={} s={} {}x{}",
-            dev.ctx_id, dst.host_res_id, src.host_res_id, w, h
-        );
-        dev.log_trace(&line);
+        if dev.diag_log_lines < 24 {
+            let line = format!(
+                "CPYR c{} d={} s={} {}x{}",
+                dev.ctx_id, dst.host_res_id, src.host_res_id, w, h
+            );
+            dev.log_trace(&line);
+        }
         dev.maybe_auto_flush();
     }
 }
@@ -6655,12 +6916,14 @@ unsafe extern "system" fn umd_clear_rtv(
         let rtv_handle = read_handle_u32(h_rtv.pDrvPrivate);
         clear_specific_rtv(dev, rtv_handle, rgba);
         dev.report_diag(viogpu_abi::umd_diag_flags::CLEAR_CALLED, 0, 0);
-        let res_id = dev.surfaces.get(&rtv_handle).copied().unwrap_or(0);
-        let line = format!(
-            "CLR c{} rtv={}({}) {:.2},{:.2},{:.2},{:.2}",
-            dev.ctx_id, rtv_handle, res_id, rgba[0], rgba[1], rgba[2], rgba[3]
-        );
-        dev.log_trace(&line);
+        if dev.diag_log_lines < 24 {
+            let res_id = dev.surfaces.get(&rtv_handle).copied().unwrap_or(0);
+            let line = format!(
+                "CLR c{} rtv={}({}) {:.2},{:.2},{:.2},{:.2}",
+                dev.ctx_id, rtv_handle, res_id, rgba[0], rgba[1], rgba[2], rgba[3]
+            );
+            dev.log_trace(&line);
+        }
     }
 }
 

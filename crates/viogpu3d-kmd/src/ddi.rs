@@ -2245,15 +2245,17 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
     record_ddi_bit(adapter, 1 << 12);
     let esc = &*args;
     let esc_len = esc.PrivateDriverDataSize as usize;
-    if esc.pPrivateDriverData.is_null() || esc_len == 0 || esc_len > 16 * 1024 * 1024 {
+    // Allow up to 40 MiB so a full 4K BGRA8 frame (33.2 MiB) completes in a single
+    // `TransferFromHost3d` / `TransferToHost3d` round-trip instead of 4 serial strips.
+    if esc.pPrivateDriverData.is_null() || esc_len == 0 || esc_len > 40 * 1024 * 1024 {
         return STATUS_INVALID_PARAMETER;
     }
 
     // Fast path for multi-megabyte `TransferFromHost3d` and `TransferToHost3d` escapes:
-    // peek the header at PASSIVE_LEVEL and stream payload bytes in cache-friendly 256 KiB
-    // NonPagedPoolNx stripes directly to/from guest DMA backing without allocating an 8 MiB
-    // kernel bounce buffer or redundantly copying payload bytes in the wrong direction.
-    const ESC_STRIPE_BYTES: usize = 256 * 1024;
+    // peek the header at PASSIVE_LEVEL and stream payload bytes in 1 MiB uninitialized
+    // NonPagedPoolNx stripes directly to/from guest DMA backing without zero-filling or
+    // allocating a full-frame bounce buffer.
+    const ESC_STRIPE_BYTES: usize = 1024 * 1024;
     if esc_len >= size_of::<ViogpuEscapeTransfer3d>() {
         let peek_hdr =
             core::ptr::read_unaligned(esc.pPrivateDriverData as *const ViogpuEscapeHeader);
@@ -2307,7 +2309,7 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
                                 if stripe.try_reserve_exact(stripe_cap).is_err() {
                                     ViogpuStatus::OutOfMemory
                                 } else {
-                                    stripe.resize(stripe_cap, 0);
+                                    stripe.set_len(stripe_cap);
                                     let dst_base = (esc.pPrivateDriverData as *mut u8).add(hdr_sz);
                                     let mut off = 0usize;
                                     let mut copy_ok = true;
@@ -2386,7 +2388,7 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
                             );
                             return STATUS_NO_MEMORY;
                         }
-                        stripe.resize(stripe_cap, 0);
+                        stripe.set_len(stripe_cap);
                         let src_base = (esc.pPrivateDriverData as *const u8).add(hdr_sz);
                         let mut off = 0usize;
                         while off < data_len {

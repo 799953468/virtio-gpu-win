@@ -428,24 +428,44 @@ pub fn escape_submit_3d(
     cmd_bytes: &[u8],
 ) -> Result<u64, ViogpuStatus> {
     let hdr_sz = size_of::<ViogpuEscapeSubmit3d>();
-    let mut buf = vec![0u8; hdr_sz + cmd_bytes.len()];
-    let req = ViogpuEscapeSubmit3d {
-        header: ViogpuEscapeHeader::new(ViogpuEscapeOpcode::Submit3d, buf.len() as u32),
-        ctx_id,
-        cmd_size: cmd_bytes.len() as u32,
-        ring_idx: 0,
-        request_fence: 1,
-        reserved: [0; 2],
-        pad: 0,
-        out_fence_id: 0,
+    let total_len = hdr_sz + cmd_bytes.len();
+    TRANSFER_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < total_len {
+            buf.resize(total_len, 0);
+        }
+        let slice = &mut buf[..total_len];
+        let req = ViogpuEscapeSubmit3d {
+            header: ViogpuEscapeHeader::new(ViogpuEscapeOpcode::Submit3d, total_len as u32),
+            ctx_id,
+            cmd_size: cmd_bytes.len() as u32,
+            ring_idx: 0,
+            request_fence: 1,
+            reserved: [0; 2],
+            pad: 0,
+            out_fence_id: 0,
+        };
+        unsafe {
+            core::ptr::write_unaligned(slice.as_mut_ptr() as *mut ViogpuEscapeSubmit3d, req);
+        }
+        slice[hdr_sz..total_len].copy_from_slice(cmd_bytes);
+        let res = transport.escape(slice);
+        let resp = unsafe { core::ptr::read_unaligned(slice.as_ptr() as *const ViogpuEscapeSubmit3d) };
+        res?;
+        Ok(resp.out_fence_id)
+    })
+}
+
+/// Zero-allocation variant of `escape_submit_3d` for a little-endian VirGL DWORD slice.
+pub fn escape_submit_3d_dwords(
+    transport: &mut dyn EscapeTransport,
+    ctx_id: u32,
+    cmd_dwords: &[u32],
+) -> Result<u64, ViogpuStatus> {
+    let bytes = unsafe {
+        core::slice::from_raw_parts(cmd_dwords.as_ptr() as *const u8, cmd_dwords.len() * 4)
     };
-    unsafe {
-        core::ptr::write_unaligned(buf.as_mut_ptr() as *mut ViogpuEscapeSubmit3d, req);
-    }
-    buf[hdr_sz..].copy_from_slice(cmd_bytes);
-    transport.escape(&mut buf)?;
-    let resp = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const ViogpuEscapeSubmit3d) };
-    Ok(resp.out_fence_id)
+    escape_submit_3d(transport, ctx_id, bytes)
 }
 
 pub fn escape_wait_fence(
@@ -523,6 +543,94 @@ pub fn escape_transfer_to_host_3d(
     })
 }
 
+/// Zero-copy `TransferToHost3d` operating directly on a caller-owned buffer whose first
+/// `size_of::<ViogpuEscapeTransfer3d>()` bytes are reserved for the escape header and whose
+/// remaining `data_len` bytes already contain the payload.
+#[allow(clippy::too_many_arguments)]
+pub fn escape_transfer_to_host_3d_inplace(
+    transport: &mut dyn EscapeTransport,
+    ctx_id: u32,
+    res_id: u32,
+    box3d: VirtioGpuBox,
+    offset: u64,
+    level: u32,
+    stride: u32,
+    layer_stride: u32,
+    hdr_plus_data: &mut [u8],
+) -> Result<u64, ViogpuStatus> {
+    let hdr_sz = size_of::<ViogpuEscapeTransfer3d>();
+    if hdr_plus_data.len() < hdr_sz {
+        return Err(ViogpuStatus::BufferTooSmall);
+    }
+    let data_len = hdr_plus_data.len() - hdr_sz;
+    let req = ViogpuEscapeTransfer3d {
+        header: ViogpuEscapeHeader::new(
+            ViogpuEscapeOpcode::TransferToHost3d,
+            hdr_plus_data.len() as u32,
+        ),
+        ctx_id,
+        res_id,
+        box3d,
+        offset,
+        level,
+        stride,
+        layer_stride,
+        data_size: data_len as u32,
+        out_fence_id: 0,
+    };
+    unsafe {
+        core::ptr::write_unaligned(hdr_plus_data.as_mut_ptr() as *mut ViogpuEscapeTransfer3d, req);
+    }
+    transport.escape(hdr_plus_data)?;
+    let resp =
+        unsafe { core::ptr::read_unaligned(hdr_plus_data.as_ptr() as *const ViogpuEscapeTransfer3d) };
+    Ok(resp.out_fence_id)
+}
+
+/// Zero-copy `TransferFromHost3d` operating directly on a caller-owned buffer whose first
+/// `size_of::<ViogpuEscapeTransfer3d>()` bytes are reserved for the escape header so `dxgkrnl`
+/// writes downloaded pixels straight into the resource shadow buffer with zero extra copy.
+#[allow(clippy::too_many_arguments)]
+pub fn escape_transfer_from_host_3d_inplace(
+    transport: &mut dyn EscapeTransport,
+    ctx_id: u32,
+    res_id: u32,
+    box3d: VirtioGpuBox,
+    offset: u64,
+    level: u32,
+    stride: u32,
+    layer_stride: u32,
+    hdr_plus_out_data: &mut [u8],
+) -> Result<(), ViogpuStatus> {
+    let hdr_sz = size_of::<ViogpuEscapeTransfer3d>();
+    if hdr_plus_out_data.len() < hdr_sz {
+        return Err(ViogpuStatus::BufferTooSmall);
+    }
+    let data_len = hdr_plus_out_data.len() - hdr_sz;
+    let req = ViogpuEscapeTransfer3d {
+        header: ViogpuEscapeHeader::new(
+            ViogpuEscapeOpcode::TransferFromHost3d,
+            hdr_plus_out_data.len() as u32,
+        ),
+        ctx_id,
+        res_id,
+        box3d,
+        offset,
+        level,
+        stride,
+        layer_stride,
+        data_size: data_len as u32,
+        out_fence_id: 0,
+    };
+    unsafe {
+        core::ptr::write_unaligned(
+            hdr_plus_out_data.as_mut_ptr() as *mut ViogpuEscapeTransfer3d,
+            req,
+        );
+    }
+    transport.escape(hdr_plus_out_data)
+}
+
 /// Downloads rendered host 3D resource contents back to guest memory via `TransferFromHost3d`.
 pub fn escape_transfer_from_host_3d(
     transport: &mut dyn EscapeTransport,
@@ -565,7 +673,7 @@ pub fn escape_transfer_from_host_3d(
         if res.is_ok() && !out_data.is_empty() {
             out_data.copy_from_slice(&slice[hdr_sz..total_len]);
         }
-        if buf.capacity() > 9 * 1024 * 1024 {
+        if buf.capacity() > 38 * 1024 * 1024 {
             buf.clear();
             buf.shrink_to_fit();
         }

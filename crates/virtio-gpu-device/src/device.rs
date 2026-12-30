@@ -92,12 +92,15 @@ pub struct CompletedFence {
     pub wddm_submission_fence: Option<u32>,
 }
 
-/// In-flight async fenced request tracking (so temporary DMA buffers are reclaimed upon completion).
+/// In-flight async fenced request tracking (so temporary DMA buffers and deferred resource
+/// backing pages are reclaimed safely once QEMU finishes processing the virtqueue chain).
 struct InFlightSubmission {
     virtio_fence_id: u64,
     wddm_submission_fence: Option<u32>,
-    cmd_dma: DmaAllocation,
-    resp_dma: DmaAllocation,
+    /// Single combined DMA buffer holding both the command request and trailing response header.
+    dma: DmaAllocation,
+    /// Resource backing DMA pages held alive until `VIRTIO_GPU_CMD_RESOURCE_UNREF` completes.
+    deferred_free_backing: Vec<DmaAllocation>,
 }
 
 /// Complete VirtIO-GPU 3D device driver state machine.
@@ -121,6 +124,10 @@ pub struct VirtioGpuDevice<B: VirtioHardwareBus> {
     pub last_completed_wddm_fence: u32,
     shm_cursor: u64,
     in_flight: BTreeMap<u64, InFlightSubmission>,
+    /// Pooled DMA command buffers (4 KiB & 64 KiB) to eliminate per-command
+    /// `MmAllocateContiguousMemory`/`MmFreeContiguousMemory` PFN locks and TLB shootdown IPIs.
+    free_dma_4k: Vec<DmaAllocation>,
+    free_dma_64k: Vec<DmaAllocation>,
     /// Reusable bounce buffers for synchronous control commands (16 KiB each) and cursor commands (4 KiB).
     sync_cmd_dma: DmaAllocation,
     sync_resp_dma: DmaAllocation,
@@ -314,6 +321,13 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             }
         };
 
+        let mut free_dma_4k = Vec::with_capacity(64);
+        for _ in 0..4 {
+            if let Ok(d) = bus.alloc_dma(4096) {
+                free_dma_4k.push(d);
+            }
+        }
+
         let mut dev = Box::new(Self {
             bus,
             caps,
@@ -334,6 +348,8 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             last_completed_wddm_fence: 0,
             shm_cursor: 0,
             in_flight: BTreeMap::new(),
+            free_dma_4k,
+            free_dma_64k: Vec::with_capacity(16),
             sync_cmd_dma,
             sync_resp_dma,
             sync_dma_in_flight_token: None,
@@ -612,6 +628,32 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         !self.in_flight.is_empty()
     }
 
+    fn alloc_cmd_dma(&mut self, min_size: usize) -> Result<DmaAllocation, VirtioBusError> {
+        if min_size <= 4096 {
+            if let Some(dma) = self.free_dma_4k.pop() {
+                return Ok(dma);
+            }
+            return self.bus.alloc_dma(4096);
+        }
+        if min_size <= 64 * 1024 {
+            if let Some(dma) = self.free_dma_64k.pop() {
+                return Ok(dma);
+            }
+            return self.bus.alloc_dma(64 * 1024);
+        }
+        self.bus.alloc_dma(min_size)
+    }
+
+    fn recycle_cmd_dma(&mut self, dma: DmaAllocation) {
+        if dma.size == 4096 && self.free_dma_4k.len() < 64 {
+            self.free_dma_4k.push(dma);
+        } else if dma.size == 64 * 1024 && self.free_dma_64k.len() < 16 {
+            self.free_dma_64k.push(dma);
+        } else {
+            self.bus.free_dma(dma);
+        }
+    }
+
     /// Drains all completed entries from `controlq` and `cursorq` (called in `DxgkDdiDpcRoutine`).
     pub fn process_completed_queues(&mut self) -> Vec<CompletedFence> {
         let mut completed = Vec::new();
@@ -632,8 +674,10 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
                     virtio_fence_id: sub.virtio_fence_id,
                     wddm_submission_fence: sub.wddm_submission_fence,
                 });
-                self.bus.free_dma(sub.cmd_dma);
-                self.bus.free_dma(sub.resp_dma);
+                self.recycle_cmd_dma(sub.dma);
+                for backing_dma in sub.deferred_free_backing {
+                    self.bus.free_dma(backing_dma);
+                }
             }
         }
 
@@ -783,8 +827,10 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
                     if let Some(wf) = sub.wddm_submission_fence {
                         self.advance_wddm_fence(wf);
                     }
-                    self.bus.free_dma(sub.cmd_dma);
-                    self.bus.free_dma(sub.resp_dma);
+                    self.recycle_cmd_dma(sub.dma);
+                    for backing_dma in sub.deferred_free_backing {
+                        self.bus.free_dma(backing_dma);
+                    }
                 }
             }
             if found {
@@ -833,6 +879,21 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         extra_bytes: Option<&[u8]>,
         wddm_submission_fence: Option<u32>,
     ) -> Result<u64, DeviceError> {
+        self.send_control_async_fenced_with_cleanup(
+            cmd_bytes,
+            extra_bytes,
+            wddm_submission_fence,
+            Vec::new(),
+        )
+    }
+
+    fn send_control_async_fenced_with_cleanup(
+        &mut self,
+        cmd_bytes: &[u8],
+        extra_bytes: Option<&[u8]>,
+        wddm_submission_fence: Option<u32>,
+        deferred_free_backing: Vec<DmaAllocation>,
+    ) -> Result<u64, DeviceError> {
         let _ = self.process_completed_queues();
 
         let fence_id = self.next_fence_id;
@@ -840,7 +901,6 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
 
         // Reclaim completed async descriptors and apply gentle backpressure if the 256-entry
         // `controlq` ring (128 descriptor pairs) is near saturation under heavy 3D workload.
-        let _ = self.process_completed_queues();
         let mut spins = 0u32;
         while self.in_flight.len() >= 96 && spins < 500 {
             self.bus.stall_us(10);
@@ -849,20 +909,23 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         }
 
         let total_cmd = cmd_bytes.len() + extra_bytes.map_or(0, |b| b.len());
-        let cmd_dma = self.bus.alloc_dma(total_cmd.max(64))?;
-        let resp_dma = self.bus.alloc_dma(size_of::<VirtioGpuCtrlHdr>().max(64))?;
+        let resp_offset = (total_cmd + 63) & !63;
+        let resp_len = size_of::<VirtioGpuCtrlHdr>();
+        let combined_size = resp_offset + resp_len;
+        let dma = self.alloc_cmd_dma(combined_size)?;
 
         unsafe {
-            core::ptr::copy_nonoverlapping(cmd_bytes.as_ptr(), cmd_dma.va, cmd_bytes.len());
+            core::ptr::copy_nonoverlapping(cmd_bytes.as_ptr(), dma.va, cmd_bytes.len());
             if let Some(extra) = extra_bytes {
                 core::ptr::copy_nonoverlapping(
                     extra.as_ptr(),
-                    cmd_dma.va.add(cmd_bytes.len()),
+                    dma.va.add(cmd_bytes.len()),
                     extra.len(),
                 );
             }
+            core::ptr::write_bytes(dma.va.add(resp_offset), 0, resp_len);
             // Patch fence flag & fence_id into the VirtioGpuCtrlHdr at byte 0
-            let hdr_ptr = cmd_dma.va as *mut VirtioGpuCtrlHdr;
+            let hdr_ptr = dma.va as *mut VirtioGpuCtrlHdr;
             let mut hdr = core::ptr::read_unaligned(hdr_ptr);
             hdr.flags |= VIRTIO_GPU_FLAG_FENCE;
             hdr.fence_id = fence_id;
@@ -871,17 +934,19 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
 
         if let Err(e) = self.controlq.push_chain(
             &[SgEntry {
-                phys_addr: cmd_dma.pa,
+                phys_addr: dma.pa,
                 len: total_cmd as u32,
             }],
             &[SgEntry {
-                phys_addr: resp_dma.pa,
-                len: size_of::<VirtioGpuCtrlHdr>() as u32,
+                phys_addr: dma.pa + resp_offset as u64,
+                len: resp_len as u32,
             }],
             fence_id,
         ) {
-            self.bus.free_dma(cmd_dma);
-            self.bus.free_dma(resp_dma);
+            self.recycle_cmd_dma(dma);
+            for b in deferred_free_backing {
+                self.bus.free_dma(b);
+            }
             return Err(DeviceError::Virtqueue(e));
         }
 
@@ -890,8 +955,8 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             InFlightSubmission {
                 virtio_fence_id: fence_id,
                 wddm_submission_fence,
-                cmd_dma,
-                resp_dma,
+                dma,
+                deferred_free_backing,
             },
         );
 
@@ -1166,7 +1231,11 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             flags,
             padding: 0,
         };
-        self.send_control_sync(as_bytes(&cmd), None, size_of::<VirtioGpuCtrlHdr>())?;
+        if self.init_complete && normalized_samples == 0 {
+            let _ = self.send_control_async_fenced(as_bytes(&cmd), None, None)?;
+        } else {
+            self.send_control_sync(as_bytes(&cmd), None, size_of::<VirtioGpuCtrlHdr>())?;
+        }
 
         let byte_size = if target == 0 {
             width as u64
@@ -1350,11 +1419,18 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             entries_bytes.extend_from_slice(as_bytes(&entry));
         }
 
-        if let Err(e) = self.send_control_sync(
-            as_bytes(&cmd),
-            Some(&entries_bytes),
-            size_of::<VirtioGpuCtrlHdr>(),
-        ) {
+        let attach_res = if self.init_complete {
+            self.send_control_async_fenced(as_bytes(&cmd), Some(&entries_bytes), None)
+                .map(|_| ())
+        } else {
+            self.send_control_sync(
+                as_bytes(&cmd),
+                Some(&entries_bytes),
+                size_of::<VirtioGpuCtrlHdr>(),
+            )
+            .map(|_| ())
+        };
+        if let Err(e) = attach_res {
             for c in chunks {
                 self.bus.free_dma(c);
             }
@@ -1374,7 +1450,11 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             resource_id: res_id,
             padding: 0,
         };
-        self.send_control_sync(as_bytes(&cmd), None, size_of::<VirtioGpuCtrlHdr>())?;
+        if self.init_complete {
+            let _ = self.send_control_async_fenced(as_bytes(&cmd), None, None)?;
+        } else {
+            self.send_control_sync(as_bytes(&cmd), None, size_of::<VirtioGpuCtrlHdr>())?;
+        }
         if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
             if !ctx.attached_resources.contains(&res_id) {
                 ctx.attached_resources.push(res_id);
@@ -1390,7 +1470,11 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             resource_id: res_id,
             padding: 0,
         };
-        self.send_control_sync(as_bytes(&cmd), None, size_of::<VirtioGpuCtrlHdr>())?;
+        if self.init_complete {
+            let _ = self.send_control_async_fenced(as_bytes(&cmd), None, None)?;
+        } else {
+            self.send_control_sync(as_bytes(&cmd), None, size_of::<VirtioGpuCtrlHdr>())?;
+        }
         if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
             ctx.attached_resources.retain(|&id| id != res_id);
         }
@@ -1409,11 +1493,24 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             resource_id: res_id,
             padding: 0,
         };
-        self.send_control_sync(as_bytes(&cmd), None, size_of::<VirtioGpuCtrlHdr>())?;
-        if let Some(res) = self.resources.remove(&res_id) {
-            for dma in res.backing {
+        let backing = self
+            .resources
+            .remove(&res_id)
+            .map(|r| r.backing)
+            .unwrap_or_default();
+        if self.init_complete {
+            let _ = self.send_control_async_fenced_with_cleanup(
+                as_bytes(&cmd),
+                None,
+                None,
+                backing,
+            )?;
+        } else {
+            let res = self.send_control_sync(as_bytes(&cmd), None, size_of::<VirtioGpuCtrlHdr>());
+            for dma in backing {
                 self.bus.free_dma(dma);
             }
+            res?;
         }
         Ok(())
     }
@@ -1857,9 +1954,17 @@ impl<B: VirtioHardwareBus> Drop for VirtioGpuDevice<B> {
         let in_flight_keys: Vec<u64> = self.in_flight.keys().copied().collect();
         for k in in_flight_keys {
             if let Some(sub) = self.in_flight.remove(&k) {
-                self.bus.free_dma(sub.cmd_dma);
-                self.bus.free_dma(sub.resp_dma);
+                self.bus.free_dma(sub.dma);
+                for backing_dma in sub.deferred_free_backing {
+                    self.bus.free_dma(backing_dma);
+                }
             }
+        }
+        while let Some(dma) = self.free_dma_4k.pop() {
+            self.bus.free_dma(dma);
+        }
+        while let Some(dma) = self.free_dma_64k.pop() {
+            self.bus.free_dma(dma);
         }
         let res_keys: Vec<u32> = self.resources.keys().copied().collect();
         for id in res_keys {
