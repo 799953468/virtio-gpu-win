@@ -131,7 +131,6 @@ pub struct UmdDevice {
     /// `pfnSubmitCommandCb` submits real non-zero GPU virtual command packets to `VidSch`.
     pub cmd_buf_alloc: D3DKMT_HANDLE,
     pub cmd_buf_gpu_va: u64,
-    pub has_pending_virtual_submit: bool,
     pub ctx_id: u32,
     pub sub_ctx_id: u32,
     pub encoder: VirglEncoder,
@@ -177,7 +176,6 @@ impl UmdDevice {
             paging_fence_va: core::ptr::null(),
             cmd_buf_alloc: 0,
             cmd_buf_gpu_va: 0,
-            has_pending_virtual_submit: false,
             ctx_id,
             sub_ctx_id: 1,
             encoder,
@@ -488,62 +486,18 @@ impl UmdDevice {
 
     /// Flushes the encoded VirGL 3D command stream to `viogpu3d.sys` and returns the VirtIO fence ID.
     ///
-    /// On WDDM 2.0 devices, streams `<= VIOGPU_MAX_INLINE_SUBMIT_PRIV_BYTES` are submitted directly
-    /// through `pfnSubmitCommandCb` -> `DxgkDdiSubmitCommandVirtual` -> VirtIO `controlq` so Windows
-    /// `VidSch` starts engine accounting BEFORE QEMU executes and stops on the real VirtIO IRQ,
-    /// reporting genuine live 3D Engine % utilization in Task Manager. Larger streams fall back to
-    /// `DxgkDdiEscape(Submit3d)` + fence-linked `pfnSubmitCommandCb`.
+    /// Always submits the VirGL payload in strict global FIFO order via `DxgkDdiEscape(Submit3d)`
+    /// first so subsequent `Escape` operations (`TransferToHost3d`, `TransferFromHost3d`,
+    /// `DestroyResource`, or cross-process shared surface reads) can NEVER overtake an earlier
+    /// `CREATE_OBJECT` / `DRAW` stream queued in `VidSch`. On WDDM 2.0 devices, immediately
+    /// follows with a 24-byte fence-linked `pfnSubmitCommandCb` so `VidSch` tracks host VirGL
+    /// completion time and reports live 3D Engine % utilization in Windows Task Manager.
     pub fn flush(&mut self) -> Result<u64, viogpu_abi::ViogpuStatus> {
         if self.encoder.is_empty() {
             return Ok(self.last_submitted_fence);
         }
         let cmd_bytes = self.encoder.to_bytes();
         self.encoder.clear_buffer();
-
-        if self.interface_version >= D3DWDDM2_0_DDI_INTERFACE_VERSION
-            && self.ctx_id != 0
-            && self.cmd_buf_gpu_va != 0
-            && !self.h_kmt_context.is_null()
-            && !self.kt_callbacks.is_null()
-            && !self.h_rt_device.is_null()
-            && cmd_bytes.len() <= viogpu_abi::VIOGPU_MAX_INLINE_SUBMIT_PRIV_BYTES
-        {
-            unsafe {
-                if let Some(submit_cb) = (*self.kt_callbacks).pfnSubmitCommandCb {
-                    let hdr = viogpu_abi::ViogpuSubmitPrivateData::new_inline(
-                        self.ctx_id,
-                        cmd_bytes.len() as u32,
-                    );
-                    let hdr_sz = size_of::<viogpu_abi::ViogpuSubmitPrivateData>();
-                    let mut priv_buf = Vec::with_capacity(hdr_sz + cmd_bytes.len());
-                    priv_buf.extend_from_slice(core::slice::from_raw_parts(
-                        (&hdr as *const viogpu_abi::ViogpuSubmitPrivateData) as *const u8,
-                        hdr_sz,
-                    ));
-                    priv_buf.extend_from_slice(&cmd_bytes);
-
-                    let mut req: D3DDDICB_SUBMITCOMMAND = core::mem::zeroed();
-                    req.Commands = self.cmd_buf_gpu_va;
-                    req.CommandLength = 64;
-                    req.BroadcastContextCount = 1;
-                    req.BroadcastContext[0] = self.h_kmt_context;
-                    req.pPrivateDriverData = priv_buf.as_mut_ptr() as PVOID;
-                    req.PrivateDriverDataSize = priv_buf.len() as UINT;
-                    let hr = submit_cb(self.h_rt_device, &req);
-                    if hr == S_OK {
-                        self.has_pending_virtual_submit = true;
-                        return Ok(self.last_submitted_fence);
-                    }
-                    if umd_trace_enabled() {
-                        eprintln!(
-                            "[viogpu3d_umd] inline pfnSubmitCommandCb returned 0x{:08X} (bytes={}), falling back to Escape",
-                            hr as u32,
-                            priv_buf.len()
-                        );
-                    }
-                }
-            }
-        }
 
         let fence = escape_submit_3d(self.transport.as_mut(), self.ctx_id, &cmd_bytes)?;
         self.last_submitted_fence = fence;
@@ -584,36 +538,18 @@ impl UmdDevice {
         Ok(fence)
     }
 
-    /// Flushes and waits for GPU completion of the submitted fence (including inline virtual submits).
+    /// Flushes and waits for GPU completion of the submitted VirtIO fence.
     pub fn finish(&mut self, timeout_ms: u32) -> Result<bool, viogpu_abi::ViogpuStatus> {
         let fence = self.flush()?;
-        if self.has_pending_virtual_submit {
-            self.has_pending_virtual_submit = false;
-            return escape_wait_fence(self.transport.as_mut(), u64::MAX, timeout_ms);
-        }
         if fence == 0 {
             return Ok(true);
         }
         escape_wait_fence(self.transport.as_mut(), fence, timeout_ms)
     }
 
-    /// Synchronously flushes any pending VirGL commands directly through `DxgkDdiEscape(Submit3d)`
-    /// (bypassing async `pfnSubmitCommandCb`) and waits for host completion before CPU readback
-    /// (`Map(READ)` or Aperture `pfnLock2Cb`), preventing readback from racing VidSch dispatch.
+    /// Flushes all pending VirGL commands in strict FIFO order and waits for host completion
+    /// before CPU readback (`Map(READ)` or Aperture `pfnLock2Cb`).
     pub fn finish_for_readback(&mut self, timeout_ms: u32) -> Result<bool, viogpu_abi::ViogpuStatus> {
-        if !self.encoder.is_empty() && self.ctx_id != 0 {
-            let cmd_bytes = self.encoder.to_bytes();
-            self.encoder.clear_buffer();
-            let fence = escape_submit_3d(self.transport.as_mut(), self.ctx_id, &cmd_bytes)?;
-            self.last_submitted_fence = fence;
-            if self.has_pending_virtual_submit {
-                self.has_pending_virtual_submit = false;
-            }
-            if fence != 0 {
-                return escape_wait_fence(self.transport.as_mut(), fence, timeout_ms);
-            }
-            return Ok(true);
-        }
         self.finish(timeout_ms)
     }
 }
@@ -819,11 +755,33 @@ fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
         return;
     }
 
-    let _ = dev.flush();
     let total_len = res.byte_size.min(res.shadow.len());
     if total_len == 0 {
         return;
     }
+
+    // Encode small buffer updates (<= 8 KiB, e.g. constant/vertex/index dynamic uploads)
+    // directly into the VirGL command stream so they execute strictly in-order between Draws
+    // without synchronous Escape+WaitFence round-trips.
+    if res.target == PipeTextureTarget::Buffer && total_len <= 8192 {
+        dev.encoder.resource_inline_write(
+            res.host_res_id,
+            0,
+            0,
+            total_len as u32,
+            0,
+            0,
+            0,
+            0,
+            total_len as u32,
+            1,
+            1,
+            &res.shadow[..total_len],
+        );
+        return;
+    }
+
+    let _ = dev.flush();
 
     if total_len <= MAX_ESCAPE_TRANSFER_BYTES {
         let box3d = VirtioGpuBox {
@@ -1447,7 +1405,6 @@ unsafe extern "system" fn umd_create_device(
                 paging_fence_va: core::ptr::null(),
                 cmd_buf_alloc: 0,
                 cmd_buf_gpu_va: 0,
-                has_pending_virtual_submit: false,
                 ctx_id: 0,
                 sub_ctx_id: 1,
                 encoder: VirglEncoder::new(),
@@ -3400,6 +3357,7 @@ unsafe extern "system" fn umd_resource_unmap(
             if sub == 0 || res.target == PipeTextureTarget::Buffer {
                 upload_resource_to_host(dev, res);
             } else if res.host_res_id != 0 && !res.subres_shadow.is_empty() {
+                let _ = dev.flush();
                 let mip_levels = res.mip_levels.max(1);
                 let level = sub % mip_levels;
                 let layer = sub / mip_levels;
@@ -3499,38 +3457,58 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
             core::ptr::copy_nonoverlapping(src_ptr, res.shadow.as_mut_ptr().add(start), len);
             if let Some(dev) = get_dev(h_dev) {
                 if res.host_res_id != 0 {
-                    let mut off = 0usize;
-                    let mut last_fence = 0u64;
-                    while off < len {
-                        let chunk = (len - off).min(MAX_ESCAPE_TRANSFER_BYTES);
-                        let cur_start = start + off;
-                        let box3d = VirtioGpuBox {
-                            x: cur_start as u32,
-                            y: 0,
-                            z: 0,
-                            w: chunk as u32,
-                            h: 1,
-                            d: 1,
-                        };
-                        if let Ok(f) = escape_transfer_to_host_3d(
-                            dev.transport.as_mut(),
-                            dev.ctx_id,
+                    if len <= 8192 {
+                        // In-stream inline write guarantees strict ordering with any buffered
+                        // Draws in `dev.encoder` (crucial for D2D/DWrite/DWM per-draw CB updates).
+                        dev.encoder.resource_inline_write(
                             res.host_res_id,
-                            box3d,
-                            cur_start as u64,
                             0,
                             0,
+                            len as u32,
                             0,
-                            &res.shadow[cur_start..cur_start + chunk],
-                        ) {
-                            if f != 0 {
-                                last_fence = f;
+                            start as u32,
+                            0,
+                            0,
+                            len as u32,
+                            1,
+                            1,
+                            &res.shadow[start..start + len],
+                        );
+                    } else {
+                        let _ = dev.flush();
+                        let mut off = 0usize;
+                        let mut last_fence = 0u64;
+                        while off < len {
+                            let chunk = (len - off).min(MAX_ESCAPE_TRANSFER_BYTES);
+                            let cur_start = start + off;
+                            let box3d = VirtioGpuBox {
+                                x: cur_start as u32,
+                                y: 0,
+                                z: 0,
+                                w: chunk as u32,
+                                h: 1,
+                                d: 1,
+                            };
+                            if let Ok(f) = escape_transfer_to_host_3d(
+                                dev.transport.as_mut(),
+                                dev.ctx_id,
+                                res.host_res_id,
+                                box3d,
+                                cur_start as u64,
+                                0,
+                                0,
+                                0,
+                                &res.shadow[cur_start..cur_start + chunk],
+                            ) {
+                                if f != 0 {
+                                    last_fence = f;
+                                }
                             }
+                            off += chunk;
                         }
-                        off += chunk;
-                    }
-                    if last_fence != 0 {
-                        let _ = escape_wait_fence(dev.transport.as_mut(), last_fence, 2000);
+                        if last_fence != 0 {
+                            let _ = escape_wait_fence(dev.transport.as_mut(), last_fence, 2000);
+                        }
                     }
                 }
             }
@@ -3608,6 +3586,7 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
 
     if let Some(dev) = get_dev(h_dev) {
         if res.host_res_id != 0 {
+            let _ = dev.flush();
             let rows_per_chunk = (MAX_ESCAPE_TRANSFER_BYTES / copy_bytes).max(1);
             let mut row = 0usize;
             while row < copy_rows {

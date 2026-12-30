@@ -37,6 +37,10 @@ pub struct ViogpuAdapter {
     pub pending_fence_id: AtomicU32,
     pub pending_node_ordinal: AtomicU32,
     pub pending_engine_ordinal: AtomicU32,
+    pub pending_preempt_dirty: AtomicBool,
+    pub pending_preempt_fence_id: AtomicU32,
+    pub pending_preempt_node: AtomicU32,
+    pub pending_preempt_engine: AtomicU32,
     pub last_completed_fence: AtomicU32,
     pub last_primary_address: AtomicU64,
     pub last_submitted_fence: AtomicU32,
@@ -361,6 +365,10 @@ unsafe extern "system" fn ddi_add_device(
         pending_fence_id: AtomicU32::new(0),
         pending_node_ordinal: AtomicU32::new(0),
         pending_engine_ordinal: AtomicU32::new(0),
+        pending_preempt_dirty: AtomicBool::new(false),
+        pending_preempt_fence_id: AtomicU32::new(0),
+        pending_preempt_node: AtomicU32::new(0),
+        pending_preempt_engine: AtomicU32::new(0),
         last_completed_fence: AtomicU32::new(0),
         last_primary_address: AtomicU64::new(0),
         last_submitted_fence: AtomicU32::new(0),
@@ -655,6 +663,27 @@ unsafe fn notify_dma_completed_at_dirql(
     dispatch_notify_interrupt(adapter, data);
 }
 
+/// Safely signals `DXGK_INTERRUPT_DMA_PREEMPTED` at DIRQL in response to `DxgkDdiPreemptCommand`.
+/// Without this notification, `VidSch` stalls for 2 seconds and triggers `LKD_0x141` TDR (`p4=4`)
+/// on every context preemption (boot DWM startup, session switch, or multi-app GPU sharing).
+unsafe fn notify_dma_preempted_at_dirql(
+    adapter: &ViogpuAdapter,
+    preemption_fence_id: u32,
+    last_completed_fence_id: u32,
+    node_ordinal: u32,
+    engine_ordinal: u32,
+) {
+    let mut data: DXGKARGCB_NOTIFY_INTERRUPT_DATA = core::mem::zeroed();
+    data.InterruptType = interrupt_type::DMA_PREEMPTED;
+    data.u.DmaPreempted = DXGK_INTERRUPT_DMA_PREEMPTED {
+        PreemptionFenceId: preemption_fence_id,
+        LastCompletedFenceId: last_completed_fence_id,
+        NodeOrdinal: node_ordinal,
+        EngineOrdinal: engine_ordinal,
+    };
+    dispatch_notify_interrupt(adapter, data);
+}
+
 /// Safely signals a 60 Hz `DXGK_INTERRUPT_CRTC_VSYNC` interrupt at DIRQL so `dxgkrnl` retires
 /// queued VSync flips and wakes `dwm.exe` / DXGI `WaitForVBlank` promptly.
 unsafe fn notify_vsync_at_dirql(adapter: &ViogpuAdapter, target_id: u32) {
@@ -687,11 +716,13 @@ unsafe extern "system" fn vsync_dpc_routine(
         adapter.pending_vsync_dirty.store(true, Ordering::Release);
         need_dpc = true;
     }
-    // Always poll `controlq` within <= 16 ms if any submitted WDDM fence has not yet been
-    // notified to `VidSch` (prevents TDR 0x141 when VirtIO IRQs are coalesced or drained inline).
+    // Always poll `controlq` within <= 16 ms if any submitted WDDM fence or preemption request
+    // has not yet been notified to `VidSch` (prevents TDR 0x141 when IRQs are coalesced).
     let submitted = adapter.last_submitted_fence.load(Ordering::Acquire);
     let completed = adapter.last_completed_fence.load(Ordering::Acquire);
-    if submitted != 0 && submitted != completed {
+    if (submitted != 0 && submitted != completed)
+        || adapter.pending_preempt_dirty.load(Ordering::Acquire)
+    {
         need_dpc = true;
     }
     if need_dpc {
@@ -775,6 +806,17 @@ unsafe extern "system" fn ddi_dpc_routine(miniport_device_context: PVOID) {
             notify_dma_completed_at_dirql(adapter, fence_id, node, engine);
             notified_any = true;
         }
+    }
+
+    // Complete pending `DxgkDdiPreemptCommand` once `controlq` has drained all previously
+    // submitted commands (DMA-buffer-boundary preemption), reporting `DXGK_INTERRUPT_DMA_PREEMPTED`.
+    if !has_in_flight && adapter.pending_preempt_dirty.swap(false, Ordering::AcqRel) {
+        let preempt_id = adapter.pending_preempt_fence_id.load(Ordering::Acquire);
+        let node = adapter.pending_preempt_node.load(Ordering::Acquire);
+        let engine = adapter.pending_preempt_engine.load(Ordering::Acquire);
+        let completed_id = adapter.last_completed_fence.load(Ordering::Acquire);
+        notify_dma_preempted_at_dirql(adapter, preempt_id, completed_id, node, engine);
+        notified_any = true;
     }
 
     if adapter.pending_vsync_dirty.swap(false, Ordering::AcqRel) {
@@ -1484,6 +1526,11 @@ unsafe extern "system" fn ddi_create_allocation(
                             priv_data.pipe_format
                         };
                         created_id = gpu.create_resource_2d(fmt_2d, width, height).unwrap_or(0);
+                        if created_id != 0 && priv_data.is_primary != 0 {
+                            // Ensure 2D boot/GDI primaries always have guest DMA backing attached
+                            // before `DxgkDdiSetVidPnSourceAddress` -> `SET_SCANOUT` runs.
+                            let _ = gpu.ensure_backing(created_id);
+                        }
                     }
 
                     (created_id, used_3d, used_blob)
@@ -1964,9 +2011,27 @@ unsafe extern "system" fn ddi_submit_command_virtual(
 }
 
 unsafe extern "system" fn ddi_preempt_command(
-    _h_adapter: HANDLE,
-    _args: *const DXGKARG_PREEMPTCOMMAND,
+    h_adapter: HANDLE,
+    args: *const DXGKARG_PREEMPTCOMMAND,
 ) -> NTSTATUS {
+    if h_adapter.is_null() || args.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let adapter = &*(h_adapter as *const ViogpuAdapter);
+    let p = &*args;
+    adapter
+        .pending_preempt_fence_id
+        .store(p.PreemptionFenceId, Ordering::Release);
+    adapter
+        .pending_preempt_node
+        .store(p.NodeOrdinal, Ordering::Release);
+    adapter
+        .pending_preempt_engine
+        .store(p.EngineOrdinal, Ordering::Release);
+    adapter.pending_preempt_dirty.store(true, Ordering::Release);
+    if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
+        queue_dpc(adapter.dxgk_interface.DeviceHandle);
+    }
     STATUS_SUCCESS
 }
 
@@ -2900,5 +2965,6 @@ unsafe extern "system" fn ddi_reset_engine(h_adapter: HANDLE, args: PVOID) -> NT
         let _ = try_advance_completed_fence(adapter, last_sub);
     }
     adapter.pending_fence_dirty.store(false, Ordering::Release);
+    adapter.pending_preempt_dirty.store(false, Ordering::Release);
     STATUS_SUCCESS
 }

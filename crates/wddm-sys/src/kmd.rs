@@ -1090,6 +1090,7 @@ pub struct DXGKARGCB_NOTIFY_INTERRUPT_DATA {
 #[derive(Clone, Copy)]
 pub union DXGKARGCB_NOTIFY_INTERRUPT_DATA_U {
     pub DmaCompleted: DXGK_INTERRUPT_DMA_COMPLETED,
+    pub DmaPreempted: DXGK_INTERRUPT_DMA_PREEMPTED,
     pub CrtcVsync: DXGK_INTERRUPT_CRTC_VSYNC,
     pub Raw: [u64; 8],
 }
@@ -1098,6 +1099,15 @@ pub union DXGKARGCB_NOTIFY_INTERRUPT_DATA_U {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DXGK_INTERRUPT_DMA_COMPLETED {
     pub SubmissionFenceId: UINT,
+    pub NodeOrdinal: UINT,
+    pub EngineOrdinal: UINT,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGK_INTERRUPT_DMA_PREEMPTED {
+    pub PreemptionFenceId: UINT,
+    pub LastCompletedFenceId: UINT,
     pub NodeOrdinal: UINT,
     pub EngineOrdinal: UINT,
 }

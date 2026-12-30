@@ -124,6 +124,8 @@ pub struct VirtioGpuDevice<B: VirtioHardwareBus> {
     /// Reusable bounce buffers for synchronous control commands (16 KiB each) and cursor commands (4 KiB).
     sync_cmd_dma: DmaAllocation,
     sync_resp_dma: DmaAllocation,
+    /// Token of a timed-out sync command still referencing `sync_cmd_dma`/`sync_resp_dma`, if any.
+    sync_dma_in_flight_token: Option<u64>,
     cursor_cmd_dma: DmaAllocation,
     /// `false` during `PASSIVE_LEVEL` `StartDevice` initialization (allows up to 3s for cold
     /// QEMU `virglrenderer` startup), `true` once runtime operation begins (200ms DPC-safe cap).
@@ -334,6 +336,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             in_flight: BTreeMap::new(),
             sync_cmd_dma,
             sync_resp_dma,
+            sync_dma_in_flight_token: None,
             cursor_cmd_dma,
             init_complete: false,
         });
@@ -614,6 +617,10 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         let mut completed = Vec::new();
 
         while let Some(used) = self.controlq.pop_used() {
+            if self.sync_dma_in_flight_token == Some(used.token) {
+                self.sync_dma_in_flight_token = None;
+                continue;
+            }
             if let Some(sub) = self.in_flight.remove(&used.token) {
                 if sub.virtio_fence_id > self.last_completed_fence {
                     self.last_completed_fence = sub.virtio_fence_id;
@@ -691,7 +698,8 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         }
 
         let total_cmd = cmd_bytes.len() + extra_bytes.map_or(0, |b| b.len());
-        let cmd_alloc_needed = total_cmd > self.sync_cmd_dma.size;
+        let shared_sync_busy = self.sync_dma_in_flight_token.is_some();
+        let cmd_alloc_needed = shared_sync_busy || total_cmd > self.sync_cmd_dma.size;
         let cmd_dma = if cmd_alloc_needed {
             self.bus.alloc_dma(total_cmd.max(64))?
         } else {
@@ -708,7 +716,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             }
         }
 
-        let resp_alloc_needed = resp_len > self.sync_resp_dma.size;
+        let resp_alloc_needed = shared_sync_busy || resp_len > self.sync_resp_dma.size;
         let resp_dma = if resp_alloc_needed {
             match self.bus.alloc_dma(resp_len) {
                 Ok(d) => d,
@@ -764,6 +772,10 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
                     found = true;
                     break;
                 }
+                if self.sync_dma_in_flight_token == Some(used.token) {
+                    self.sync_dma_in_flight_token = None;
+                    continue;
+                }
                 if let Some(sub) = self.in_flight.remove(&used.token) {
                     if sub.virtio_fence_id > self.last_completed_fence {
                         self.last_completed_fence = sub.virtio_fence_id;
@@ -782,8 +794,12 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         }
 
         if !found {
-            // Do NOT free dynamic cmd_dma/resp_dma on timeout because the host may still DMA
-            // from/to those physical addresses later.
+            // Do NOT free dynamic cmd_dma/resp_dma on timeout, and if this command used the
+            // reusable `sync_cmd_dma`/`sync_resp_dma` buffers, mark them in-flight so later
+            // sync commands allocate fresh buffers instead of overwriting active host DMA.
+            if !cmd_alloc_needed || !resp_alloc_needed {
+                self.sync_dma_in_flight_token = Some(sync_token);
+            }
             return Err(DeviceError::CommandTimeout);
         }
 
