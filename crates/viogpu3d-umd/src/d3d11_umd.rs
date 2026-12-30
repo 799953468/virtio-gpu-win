@@ -808,7 +808,16 @@ fn is_desktop_compositor_shell_process() -> bool {
                 || name.eq_ignore_ascii_case("winlogon.exe")
                 || name.eq_ignore_ascii_case("csrss.exe")
                 || name.eq_ignore_ascii_case("wudfhost.exe")
-                || name.eq_ignore_ascii_case("svchost.exe");
+                || name.eq_ignore_ascii_case("svchost.exe")
+                || name.eq_ignore_ascii_case("sihost.exe")
+                || name.eq_ignore_ascii_case("explorer.exe")
+                || name.eq_ignore_ascii_case("shellexperiencehost.exe")
+                || name.eq_ignore_ascii_case("startmenuexperiencehost.exe")
+                || name.eq_ignore_ascii_case("searchhost.exe")
+                || name.eq_ignore_ascii_case("searchapp.exe")
+                || name.eq_ignore_ascii_case("lockapp.exe")
+                || name.eq_ignore_ascii_case("applicationframehost.exe")
+                || name.eq_ignore_ascii_case("textinputhost.exe");
         }
     }
     false
@@ -828,12 +837,14 @@ pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
         );
     }
 
-    // When invoked by the real Windows D3D11/DXGI runtime (`pAdapterCallbacks != NULL`),
-    // enable full WDDM 2.0 D3D11.1+ / DXGI 1.4 / DirectFlip hardware acceleration by default
-    // for all processes unless:
-    //   1. Explicitly disabled via emergency kill switch `VIOGPU_DISABLE_D3D11_UMD=1`.
-    //   2. Desktop shell exclusion `VIOGPU_DISABLE_DWM_UMD=1` is set for troubleshooting.
-    //   3. The host VirtIO-GPU does not advertise 3D VirGL (`VIRTIO_GPU_F_VIRGL`).
+    // When invoked by the real Windows D3D11/DXGI runtime (`pAdapterCallbacks != NULL`):
+    //   1. Respect emergency kill switch `VIOGPU_DISABLE_D3D11_UMD=1`.
+    //   2. Keep Windows desktop compositor / RDP Indirect Display (`dwm.exe`, `LogonUI.exe`,
+    //      `WUDFHost.exe`/RdpIdd, `explorer.exe`, etc.) on WARP by default so RDP & console
+    //      desktop NEVER black-screen before cross-adapter VirGL->Aperture readback is finished.
+    //      Set `VIOGPU_ENABLE_DWM_UMD=1` to explicitly opt DWM/shell into experimental VirGL.
+    //   3. Enable full WDDM 2.0 D3D11.1+ VirGL hardware acceleration by default for all normal
+    //      user applications, benchmarks, `viogpu-ctl test-d3d11`, and Vulkan clients.
     if !(*args).pAdapterCallbacks.is_null() {
         let disabled = std::env::var("VIOGPU_DISABLE_D3D11_UMD")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -842,10 +853,10 @@ pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
             return DXGI_ERROR_UNSUPPORTED;
         }
         if is_desktop_compositor_shell_process() {
-            let disable_dwm = std::env::var("VIOGPU_DISABLE_DWM_UMD")
+            let enable_dwm = std::env::var("VIOGPU_ENABLE_DWM_UMD")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            if disable_dwm {
+            if !enable_dwm {
                 return DXGI_ERROR_UNSUPPORTED;
             }
         }
