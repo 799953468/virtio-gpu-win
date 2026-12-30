@@ -29,6 +29,10 @@ pub struct ViogpuAdapter {
     /// Cached MMIO virtual address of VirtIO `ISR_CFG` for lock-free DIRQL interrupt handling.
     pub isr_mmio_va: AtomicPtr<u8>,
     pub lock: KSPIN_LOCK,
+    /// Notification event signaled from `DxgkDdiDpcRoutine` whenever QEMU completes any
+    /// VirtIO-GPU `controlq` fence, enabling ~50 us interrupt-driven wakeups at `PASSIVE_LEVEL`
+    /// instead of 15.6 ms `KeDelayExecutionThread` polling sleeps.
+    pub fence_event: KEVENT,
     pub vsync_timer: KTIMER,
     pub vsync_dpc: KDPC,
     pub vsync_active: AtomicBool,
@@ -423,6 +427,7 @@ unsafe extern "system" fn ddi_add_device(
         gpu: None,
         isr_mmio_va: AtomicPtr::new(core::ptr::null_mut()),
         lock: 0,
+        fence_event: KEVENT::default(),
         vsync_timer: KTIMER::default(),
         vsync_dpc: KDPC::default(),
         vsync_active: AtomicBool::new(false),
@@ -463,6 +468,7 @@ unsafe extern "system" fn ddi_add_device(
         umd_diag_log: alloc::vec::Vec::new(),
     });
     KeInitializeSpinLock(&mut adapter.lock);
+    KeInitializeEvent(&mut adapter.fence_event, 0 /* NotificationEvent */, 0);
 
     kdiag_u32(&DIAG_STAGE, 2);
     *miniport_device_context = Box::into_raw(adapter) as PVOID;
@@ -818,6 +824,9 @@ unsafe extern "system" fn ddi_dpc_routine(miniport_device_context: PVOID) {
         match adapter.gpu.as_mut() {
             Some(gpu) => {
                 let done = gpu.process_completed_queues();
+                if !done.is_empty() {
+                    KeSetEvent(&mut adapter.fence_event, 0, 0);
+                }
 
                 // Drain any deferred scanout flip / visibility change queued from DIRQL
                 // using asynchronous fenced commands (zero busy-wait at DISPATCH_LEVEL).
@@ -2127,6 +2136,107 @@ unsafe extern "system" fn ddi_present(h_context: HANDLE, _args: *mut DXGKARG_PRE
     STATUS_SUCCESS
 }
 
+/// Interrupt-driven `PASSIVE_LEVEL` VirtIO fence waiter backed by `adapter.fence_event`
+/// (signaled from `DxgkDdiDpcRoutine` on QEMU MSI-X completion IRQ). Eliminates the
+/// 15.6 ms Windows timer-tick sleep penalty of `KeDelayExecutionThread`.
+unsafe fn wait_for_virtio_fence(
+    adapter: &mut ViogpuAdapter,
+    target_fence: u64,
+    max_ms: u32,
+) -> (bool, bool, u64, u32) {
+    let mut signaled = false;
+    let mut removed = false;
+    let mut last_done = 0u64;
+    let mut latest_hw_wddm_fence = 0u32;
+
+    // Phase 1: brief spin poll catches sub-50 us QEMU completions without touching dispatcher lock.
+    for _ in 0..128u32 {
+        {
+            let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+            match adapter.gpu.as_mut() {
+                Some(gpu) => {
+                    let _ = gpu.process_completed_queues();
+                    last_done = gpu.last_completed_fence;
+                    latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
+                    if last_done >= target_fence {
+                        signaled = true;
+                    }
+                }
+                None => {
+                    removed = true;
+                }
+            }
+        }
+        if removed || signaled {
+            return (signaled, removed, last_done, latest_hw_wddm_fence);
+        }
+        core::hint::spin_loop();
+    }
+
+    // Phase 2: interrupt-driven `KeWaitForSingleObject` with 2 ms safety timeout.
+    let mut qpc_freq: LARGE_INTEGER = 0;
+    let start_qpc = KeQueryPerformanceCounter(&mut qpc_freq);
+    let deadline_ticks = if qpc_freq > 0 {
+        ((qpc_freq as u128) * (max_ms as u128) / 1000) as i64
+    } else {
+        (max_ms as i64) * 10_000
+    };
+    let wait_slice: LARGE_INTEGER = -20_000; // 2 ms safety timeout (wakes in ~50 us on DPC)
+
+    loop {
+        {
+            let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+            match adapter.gpu.as_mut() {
+                Some(gpu) => {
+                    let _ = gpu.process_completed_queues();
+                    last_done = gpu.last_completed_fence;
+                    latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
+                    if last_done >= target_fence {
+                        signaled = true;
+                    } else {
+                        // Reset while holding `adapter.lock` so `ddi_dpc_routine` cannot race.
+                        KeResetEvent(&mut adapter.fence_event);
+                    }
+                }
+                None => {
+                    removed = true;
+                }
+            }
+        }
+        if removed || signaled {
+            break;
+        }
+        let now_qpc = KeQueryPerformanceCounter(core::ptr::null_mut());
+        if now_qpc.saturating_sub(start_qpc) >= deadline_ticks {
+            break;
+        }
+        let _ = KeWaitForSingleObject(
+            (&mut adapter.fence_event as *mut KEVENT) as PVOID,
+            0, // Executive
+            0, // KernelMode
+            0, // Alertable = FALSE
+            &wait_slice,
+        );
+    }
+
+    (signaled, removed, last_done, latest_hw_wddm_fence)
+}
+
+#[inline]
+fn viogpu_status_to_ntstatus(status: ViogpuStatus) -> NTSTATUS {
+    match status {
+        ViogpuStatus::Ok => STATUS_SUCCESS,
+        ViogpuStatus::BufferTooSmall => STATUS_BUFFER_TOO_SMALL,
+        ViogpuStatus::NotSupported => STATUS_NOT_SUPPORTED,
+        ViogpuStatus::InvalidParameter
+        | ViogpuStatus::InvalidMagic
+        | ViogpuStatus::UnsupportedVersion
+        | ViogpuStatus::InvalidOpcode => STATUS_INVALID_PARAMETER,
+        ViogpuStatus::OutOfMemory => STATUS_NO_MEMORY,
+        _ => STATUS_UNSUCCESSFUL,
+    }
+}
+
 unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESCAPE) -> NTSTATUS {
     if h_adapter.is_null() || args.is_null() {
         return STATUS_INVALID_PARAMETER;
@@ -2137,6 +2247,220 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
     let esc_len = esc.PrivateDriverDataSize as usize;
     if esc.pPrivateDriverData.is_null() || esc_len == 0 || esc_len > 16 * 1024 * 1024 {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    // Fast path for multi-megabyte `TransferFromHost3d` and `TransferToHost3d` escapes:
+    // peek the header at PASSIVE_LEVEL and stream payload bytes in cache-friendly 256 KiB
+    // NonPagedPoolNx stripes directly to/from guest DMA backing without allocating an 8 MiB
+    // kernel bounce buffer or redundantly copying payload bytes in the wrong direction.
+    const ESC_STRIPE_BYTES: usize = 256 * 1024;
+    if esc_len >= size_of::<ViogpuEscapeTransfer3d>() {
+        let peek_hdr =
+            core::ptr::read_unaligned(esc.pPrivateDriverData as *const ViogpuEscapeHeader);
+        match peek_hdr.validate() {
+            Ok(ViogpuEscapeOpcode::TransferFromHost3d) => {
+                let hdr_sz = size_of::<ViogpuEscapeTransfer3d>();
+                let mut req = core::ptr::read_unaligned(
+                    esc.pPrivateDriverData as *const ViogpuEscapeTransfer3d,
+                );
+                let data_len = req.data_size as usize;
+                let mut latest_hw_wddm_fence = 0u32;
+                let status = if hdr_sz.saturating_add(data_len) > esc_len {
+                    ViogpuStatus::BufferTooSmall
+                } else {
+                    let submit_res = {
+                        let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+                        match adapter.gpu.as_mut() {
+                            Some(gpu) => {
+                                let r = gpu.submit_transfer_from_host_3d_async(
+                                    req.ctx_id,
+                                    req.res_id,
+                                    req.box3d,
+                                    req.offset,
+                                    req.level,
+                                    req.stride,
+                                    req.layer_stride,
+                                );
+                                latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
+                                Some(r)
+                            }
+                            None => None,
+                        }
+                    };
+                    match submit_res {
+                        None => return STATUS_DEVICE_REMOVED,
+                        Some(Err(_)) => ViogpuStatus::DeviceError,
+                        Some(Ok(target_fence)) => {
+                            let (signaled, removed, _, wddm_f) =
+                                wait_for_virtio_fence(adapter, target_fence, 1500);
+                            if wddm_f != 0 {
+                                latest_hw_wddm_fence = wddm_f;
+                            }
+                            if removed {
+                                return STATUS_DEVICE_REMOVED;
+                            }
+                            if !signaled {
+                                ViogpuStatus::Timeout
+                            } else if data_len > 0 {
+                                let stripe_cap = data_len.min(ESC_STRIPE_BYTES);
+                                let mut stripe = alloc::vec::Vec::new();
+                                if stripe.try_reserve_exact(stripe_cap).is_err() {
+                                    ViogpuStatus::OutOfMemory
+                                } else {
+                                    stripe.resize(stripe_cap, 0);
+                                    let dst_base = (esc.pPrivateDriverData as *mut u8).add(hdr_sz);
+                                    let mut off = 0usize;
+                                    let mut copy_ok = true;
+                                    while off < data_len {
+                                        let chunk = (data_len - off).min(stripe_cap);
+                                        let ok = {
+                                            let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+                                            match adapter.gpu.as_ref() {
+                                                Some(gpu) => gpu
+                                                    .read_resource_backing(
+                                                        req.res_id,
+                                                        (req.offset as usize).saturating_add(off),
+                                                        &mut stripe[..chunk],
+                                                    )
+                                                    .is_ok(),
+                                                None => return STATUS_DEVICE_REMOVED,
+                                            }
+                                        };
+                                        if !ok {
+                                            copy_ok = false;
+                                            break;
+                                        }
+                                        core::ptr::copy_nonoverlapping(
+                                            stripe.as_ptr(),
+                                            dst_base.add(off),
+                                            chunk,
+                                        );
+                                        off += chunk;
+                                    }
+                                    if copy_ok {
+                                        ViogpuStatus::Ok
+                                    } else {
+                                        ViogpuStatus::DeviceError
+                                    }
+                                }
+                            } else {
+                                ViogpuStatus::Ok
+                            }
+                        }
+                    }
+                };
+                if latest_hw_wddm_fence != 0 {
+                    let prev = adapter.last_completed_fence.load(Ordering::Acquire);
+                    if prev == 0 || (latest_hw_wddm_fence.wrapping_sub(prev) as i32) > 0 {
+                        if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
+                            queue_dpc(adapter.dxgk_interface.DeviceHandle);
+                        }
+                    }
+                }
+                req.header.status = status as i32;
+                core::ptr::write_unaligned(
+                    esc.pPrivateDriverData as *mut ViogpuEscapeTransfer3d,
+                    req,
+                );
+                return viogpu_status_to_ntstatus(status);
+            }
+            Ok(ViogpuEscapeOpcode::TransferToHost3d) => {
+                let hdr_sz = size_of::<ViogpuEscapeTransfer3d>();
+                let mut req = core::ptr::read_unaligned(
+                    esc.pPrivateDriverData as *const ViogpuEscapeTransfer3d,
+                );
+                let data_len = req.data_size as usize;
+                let mut latest_hw_wddm_fence = 0u32;
+                let status = if hdr_sz.saturating_add(data_len) > esc_len {
+                    ViogpuStatus::BufferTooSmall
+                } else {
+                    let mut write_ok = true;
+                    if data_len > 0 {
+                        let stripe_cap = data_len.min(ESC_STRIPE_BYTES);
+                        let mut stripe = alloc::vec::Vec::new();
+                        if stripe.try_reserve_exact(stripe_cap).is_err() {
+                            req.header.status = ViogpuStatus::OutOfMemory as i32;
+                            core::ptr::write_unaligned(
+                                esc.pPrivateDriverData as *mut ViogpuEscapeTransfer3d,
+                                req,
+                            );
+                            return STATUS_NO_MEMORY;
+                        }
+                        stripe.resize(stripe_cap, 0);
+                        let src_base = (esc.pPrivateDriverData as *const u8).add(hdr_sz);
+                        let mut off = 0usize;
+                        while off < data_len {
+                            let chunk = (data_len - off).min(stripe_cap);
+                            core::ptr::copy_nonoverlapping(
+                                src_base.add(off),
+                                stripe.as_mut_ptr(),
+                                chunk,
+                            );
+                            let ok = {
+                                let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+                                match adapter.gpu.as_mut() {
+                                    Some(gpu) => gpu
+                                        .write_resource_backing(
+                                            req.res_id,
+                                            (req.offset as usize).saturating_add(off),
+                                            &stripe[..chunk],
+                                        )
+                                        .is_ok(),
+                                    None => return STATUS_DEVICE_REMOVED,
+                                }
+                            };
+                            if !ok {
+                                write_ok = false;
+                                break;
+                            }
+                            off += chunk;
+                        }
+                    }
+                    if !write_ok {
+                        ViogpuStatus::DeviceError
+                    } else {
+                        let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+                        match adapter.gpu.as_mut() {
+                            Some(gpu) => {
+                                let r = gpu.submit_transfer_to_host_3d_only(
+                                    req.ctx_id,
+                                    req.res_id,
+                                    req.box3d,
+                                    req.offset,
+                                    req.level,
+                                    req.stride,
+                                    req.layer_stride,
+                                );
+                                latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
+                                match r {
+                                    Ok(fence_id) => {
+                                        req.out_fence_id = fence_id;
+                                        ViogpuStatus::Ok
+                                    }
+                                    Err(_) => ViogpuStatus::DeviceError,
+                                }
+                            }
+                            None => return STATUS_DEVICE_REMOVED,
+                        }
+                    }
+                };
+                if latest_hw_wddm_fence != 0 {
+                    let prev = adapter.last_completed_fence.load(Ordering::Acquire);
+                    if prev == 0 || (latest_hw_wddm_fence.wrapping_sub(prev) as i32) > 0 {
+                        if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
+                            queue_dpc(adapter.dxgk_interface.DeviceHandle);
+                        }
+                    }
+                }
+                req.header.status = status as i32;
+                core::ptr::write_unaligned(
+                    esc.pPrivateDriverData as *mut ViogpuEscapeTransfer3d,
+                    req,
+                );
+                return viogpu_status_to_ntstatus(status);
+            }
+            _ => {}
+        }
     }
 
     // `dxgkrnl` may back `esc.pPrivateDriverData` in PagedPool! Copy to NonPagedPoolNx at
@@ -2282,68 +2606,14 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
                 }
             }
 
-            // Fast-path brief spin poll (avoids 15.6 ms Windows timer tick latency for fast QEMU frames).
             if !removed && !signaled {
-                for _ in 0..64u32 {
-                    {
-                        let _guard = SpinLockGuard::acquire(&mut adapter.lock);
-                        match adapter.gpu.as_mut() {
-                            Some(gpu) => {
-                                let _ = gpu.process_completed_queues();
-                                last_done = gpu.last_completed_fence;
-                                latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
-                                if last_done >= target_fence {
-                                    signaled = true;
-                                }
-                            }
-                            None => {
-                                removed = true;
-                            }
-                        }
-                    }
-                    if removed || signaled {
-                        break;
-                    }
-                    core::hint::spin_loop();
-                }
-            }
-
-            if !removed && !signaled {
-                let mut qpc_freq: LARGE_INTEGER = 0;
-                let start_qpc = KeQueryPerformanceCounter(&mut qpc_freq);
-                let deadline_ticks = if qpc_freq > 0 {
-                    ((qpc_freq as u128) * (max_ms as u128) / 1000) as i64
-                } else {
-                    (max_ms as i64) * 10_000
-                };
-                for iter in 0..max_ms {
-                    {
-                        let _guard = SpinLockGuard::acquire(&mut adapter.lock);
-                        match adapter.gpu.as_mut() {
-                            Some(gpu) => {
-                                let _ = gpu.process_completed_queues();
-                                last_done = gpu.last_completed_fence;
-                                latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
-                                if last_done >= target_fence {
-                                    signaled = true;
-                                }
-                            }
-                            None => {
-                                removed = true;
-                            }
-                        }
-                    }
-                    if removed || signaled {
-                        break;
-                    }
-                    let now_qpc = KeQueryPerformanceCounter(core::ptr::null_mut());
-                    if now_qpc.saturating_sub(start_qpc) >= deadline_ticks {
-                        break;
-                    }
-                    if iter + 1 < max_ms {
-                        let delay: LARGE_INTEGER = -10_000; // 1 ms relative sleep at PASSIVE_LEVEL
-                        let _ = KeDelayExecutionThread(0, 0, &delay);
-                    }
+                let (sig, rem, done, wddm_f) =
+                    wait_for_virtio_fence(adapter, target_fence, max_ms);
+                signaled = sig;
+                removed = rem;
+                last_done = done;
+                if wddm_f != 0 {
+                    latest_hw_wddm_fence = wddm_f;
                 }
             }
 
@@ -2362,133 +2632,6 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
                 ViogpuStatus::Ok
             } else {
                 ViogpuStatus::Timeout
-            }
-        } else if matches!(hdr.validate(), Ok(ViogpuEscapeOpcode::TransferFromHost3d))
-            && esc_len >= size_of::<ViogpuEscapeTransfer3d>()
-        {
-            // Cooperative PASSIVE_LEVEL `TransferFromHost3d`: enqueue the fenced VirtIO
-            // command under `adapter.lock` (< 5 us), release the spinlock while QEMU performs
-            // `glReadPixels`, wait cooperatively via `KeDelayExecutionThread`, then copy out.
-            // This guarantees `DxgkDdiDpcRoutine` & `DxgkDdiSubmitCommandVirtual` are NEVER
-            // starved on `adapter.lock` at DISPATCH_LEVEL (eliminating `LKD_0x141` TDR storms).
-            let hdr_sz = size_of::<ViogpuEscapeTransfer3d>();
-            let req = core::ptr::read_unaligned(kernel_buf.as_ptr() as *const ViogpuEscapeTransfer3d);
-            let data_len = req.data_size as usize;
-            if hdr_sz.saturating_add(data_len) > esc_len {
-                ViogpuStatus::BufferTooSmall
-            } else {
-                let submit_res = {
-                    let _guard = SpinLockGuard::acquire(&mut adapter.lock);
-                    match adapter.gpu.as_mut() {
-                        Some(gpu) => {
-                            let r = gpu.submit_transfer_from_host_3d_async(
-                                req.ctx_id,
-                                req.res_id,
-                                req.box3d,
-                                req.offset,
-                                req.level,
-                                req.stride,
-                                req.layer_stride,
-                            );
-                            latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
-                            Some(r)
-                        }
-                        None => None,
-                    }
-                };
-                match submit_res {
-                    None => return STATUS_DEVICE_REMOVED,
-                    Some(Err(_)) => ViogpuStatus::DeviceError,
-                    Some(Ok(target_fence)) => {
-                        let mut signaled = false;
-                        let mut removed = false;
-                        for _ in 0..64u32 {
-                            {
-                                let _guard = SpinLockGuard::acquire(&mut adapter.lock);
-                                match adapter.gpu.as_mut() {
-                                    Some(gpu) => {
-                                        let _ = gpu.process_completed_queues();
-                                        latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
-                                        if gpu.last_completed_fence >= target_fence {
-                                            signaled = true;
-                                        }
-                                    }
-                                    None => {
-                                        removed = true;
-                                    }
-                                }
-                            }
-                            if removed || signaled {
-                                break;
-                            }
-                            core::hint::spin_loop();
-                        }
-                        if !removed && !signaled {
-                            let mut qpc_freq: LARGE_INTEGER = 0;
-                            let start_qpc = KeQueryPerformanceCounter(&mut qpc_freq);
-                            let deadline_ticks = if qpc_freq > 0 {
-                                ((qpc_freq as u128) * 1500 / 1000) as i64
-                            } else {
-                                15_000_000
-                            };
-                            for iter in 0..1500u32 {
-                                {
-                                    let _guard = SpinLockGuard::acquire(&mut adapter.lock);
-                                    match adapter.gpu.as_mut() {
-                                        Some(gpu) => {
-                                            let _ = gpu.process_completed_queues();
-                                            latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
-                                            if gpu.last_completed_fence >= target_fence {
-                                                signaled = true;
-                                            }
-                                        }
-                                        None => {
-                                            removed = true;
-                                        }
-                                    }
-                                }
-                                if removed || signaled {
-                                    break;
-                                }
-                                let now_qpc = KeQueryPerformanceCounter(core::ptr::null_mut());
-                                if now_qpc.saturating_sub(start_qpc) >= deadline_ticks {
-                                    break;
-                                }
-                                if iter + 1 < 1500 {
-                                    let delay: LARGE_INTEGER = -10_000;
-                                    let _ = KeDelayExecutionThread(0, 0, &delay);
-                                }
-                            }
-                        }
-                        if removed {
-                            return STATUS_DEVICE_REMOVED;
-                        }
-                        if !signaled {
-                            ViogpuStatus::Timeout
-                        } else if data_len > 0 {
-                            let copy_ok = {
-                                let _guard = SpinLockGuard::acquire(&mut adapter.lock);
-                                match adapter.gpu.as_ref() {
-                                    Some(gpu) => gpu
-                                        .read_resource_backing(
-                                            req.res_id,
-                                            req.offset as usize,
-                                            &mut kernel_buf[hdr_sz..hdr_sz + data_len],
-                                        )
-                                        .is_ok(),
-                                    None => return STATUS_DEVICE_REMOVED,
-                                }
-                            };
-                            if copy_ok {
-                                ViogpuStatus::Ok
-                            } else {
-                                ViogpuStatus::DeviceError
-                            }
-                        } else {
-                            ViogpuStatus::Ok
-                        }
-                    }
-                }
             }
         } else {
             let _guard = SpinLockGuard::acquire(&mut adapter.lock);
@@ -2536,17 +2679,7 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
         esc_len,
     );
 
-    match status {
-        ViogpuStatus::Ok => STATUS_SUCCESS,
-        ViogpuStatus::BufferTooSmall => STATUS_BUFFER_TOO_SMALL,
-        ViogpuStatus::NotSupported => STATUS_NOT_SUPPORTED,
-        ViogpuStatus::InvalidParameter
-        | ViogpuStatus::InvalidMagic
-        | ViogpuStatus::UnsupportedVersion
-        | ViogpuStatus::InvalidOpcode => STATUS_INVALID_PARAMETER,
-        ViogpuStatus::OutOfMemory => STATUS_NO_MEMORY,
-        _ => STATUS_UNSUCCESSFUL,
-    }
+    viogpu_status_to_ntstatus(status)
 }
 
 unsafe extern "system" fn ddi_query_current_fence(

@@ -1,8 +1,15 @@
 //! Transport abstraction bridging UMD / Vulkan ICD / CLI tools to `viogpu3d.sys`
 //! via WDDM `pfnEscapeCb`, Windows `gdi32.dll` `D3DKMTEscape`, or an in-process test backend.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
+
+thread_local! {
+    /// Reusable per-thread escape transfer bounce buffer avoiding multi-megabyte
+    /// `VirtualAlloc` / `VirtualFree` churn on every `TransferFromHost3d` / `TransferToHost3d`.
+    static TRANSFER_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
 use viogpu_abi::{
     ViogpuEscapeAdapterCaps, ViogpuEscapeCreateContext, ViogpuEscapeCreateResource3d,
@@ -479,28 +486,41 @@ pub fn escape_transfer_to_host_3d(
     data: &[u8],
 ) -> Result<u64, ViogpuStatus> {
     let hdr_sz = size_of::<ViogpuEscapeTransfer3d>();
-    let mut buf = vec![0u8; hdr_sz + data.len()];
-    let req = ViogpuEscapeTransfer3d {
-        header: ViogpuEscapeHeader::new(ViogpuEscapeOpcode::TransferToHost3d, buf.len() as u32),
-        ctx_id,
-        res_id,
-        box3d,
-        offset,
-        level,
-        stride,
-        layer_stride,
-        data_size: data.len() as u32,
-        out_fence_id: 0,
-    };
-    unsafe {
-        core::ptr::write_unaligned(buf.as_mut_ptr() as *mut ViogpuEscapeTransfer3d, req);
-    }
-    if !data.is_empty() {
-        buf[hdr_sz..].copy_from_slice(data);
-    }
-    transport.escape(&mut buf)?;
-    let resp = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const ViogpuEscapeTransfer3d) };
-    Ok(resp.out_fence_id)
+    let total_len = hdr_sz + data.len();
+    TRANSFER_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < total_len {
+            buf.resize(total_len, 0);
+        }
+        let slice = &mut buf[..total_len];
+        let req = ViogpuEscapeTransfer3d {
+            header: ViogpuEscapeHeader::new(ViogpuEscapeOpcode::TransferToHost3d, total_len as u32),
+            ctx_id,
+            res_id,
+            box3d,
+            offset,
+            level,
+            stride,
+            layer_stride,
+            data_size: data.len() as u32,
+            out_fence_id: 0,
+        };
+        unsafe {
+            core::ptr::write_unaligned(slice.as_mut_ptr() as *mut ViogpuEscapeTransfer3d, req);
+        }
+        if !data.is_empty() {
+            slice[hdr_sz..total_len].copy_from_slice(data);
+        }
+        let res = transport.escape(slice);
+        let resp =
+            unsafe { core::ptr::read_unaligned(slice.as_ptr() as *const ViogpuEscapeTransfer3d) };
+        if buf.capacity() > 9 * 1024 * 1024 {
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+        res?;
+        Ok(resp.out_fence_id)
+    })
 }
 
 /// Downloads rendered host 3D resource contents back to guest memory via `TransferFromHost3d`.
@@ -516,27 +536,41 @@ pub fn escape_transfer_from_host_3d(
     out_data: &mut [u8],
 ) -> Result<(), ViogpuStatus> {
     let hdr_sz = size_of::<ViogpuEscapeTransfer3d>();
-    let mut buf = vec![0u8; hdr_sz + out_data.len()];
-    let req = ViogpuEscapeTransfer3d {
-        header: ViogpuEscapeHeader::new(ViogpuEscapeOpcode::TransferFromHost3d, buf.len() as u32),
-        ctx_id,
-        res_id,
-        box3d,
-        offset,
-        level,
-        stride,
-        layer_stride,
-        data_size: out_data.len() as u32,
-        out_fence_id: 0,
-    };
-    unsafe {
-        core::ptr::write_unaligned(buf.as_mut_ptr() as *mut ViogpuEscapeTransfer3d, req);
-    }
-    transport.escape(&mut buf)?;
-    if !out_data.is_empty() {
-        out_data.copy_from_slice(&buf[hdr_sz..hdr_sz + out_data.len()]);
-    }
-    Ok(())
+    let total_len = hdr_sz + out_data.len();
+    TRANSFER_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < total_len {
+            buf.resize(total_len, 0);
+        }
+        let slice = &mut buf[..total_len];
+        let req = ViogpuEscapeTransfer3d {
+            header: ViogpuEscapeHeader::new(
+                ViogpuEscapeOpcode::TransferFromHost3d,
+                total_len as u32,
+            ),
+            ctx_id,
+            res_id,
+            box3d,
+            offset,
+            level,
+            stride,
+            layer_stride,
+            data_size: out_data.len() as u32,
+            out_fence_id: 0,
+        };
+        unsafe {
+            core::ptr::write_unaligned(slice.as_mut_ptr() as *mut ViogpuEscapeTransfer3d, req);
+        }
+        let res = transport.escape(slice);
+        if res.is_ok() && !out_data.is_empty() {
+            out_data.copy_from_slice(&slice[hdr_sz..total_len]);
+        }
+        if buf.capacity() > 9 * 1024 * 1024 {
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+        res
+    })
 }
 
 /// Flushes a scanout rectangle to the host display via `FlushScanout`.

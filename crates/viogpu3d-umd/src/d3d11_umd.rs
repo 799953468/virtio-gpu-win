@@ -57,6 +57,11 @@ pub struct UmdResource {
     pub is_present: bool,
     pub is_shared: bool,
     pub is_opened: bool,
+    /// `true` ONLY for surfaces that genuinely need CPU-readable Aperture Segment 1 copies
+    /// (`GDI_COMPATIBLE` for `IDXGISurface1::GetDC`, or `CROSS_ADAPTER` for WARP/multi-GPU).
+    /// Normal DWM <-> `RdpIdd.dll` (`WUDFHost.exe`) and D2D/XAML <-> DWM shared surfaces share
+    /// directly on host VirGL via `host_res_id` without 30+ MiB/frame `glReadPixels` stalls.
+    pub needs_aperture_sync: bool,
     pub is_dedicated_vram: bool,
     pub aperture_synced_once: bool,
     pub dimension: u32,
@@ -931,7 +936,7 @@ fn map_d3d11_dimension(dim: u32) -> PipeTextureTarget {
 /// Maximum payload bytes per single `D3DKMTEscape` 3D transfer (1 MiB) so 4K/8K textures
 /// (`3840x2160x4 = 33 MiB`) transfer cleanly in horizontal strips without exceeding KMD or
 /// Windows escape buffer limits.
-const MAX_ESCAPE_TRANSFER_BYTES: usize = 1024 * 1024;
+const MAX_ESCAPE_TRANSFER_BYTES: usize = 8 * 1024 * 1024;
 
 fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
     if res.host_res_id == 0 || res.shadow.is_empty() {
@@ -974,7 +979,7 @@ fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
             h: res.height.max(1),
             d: res.depth.max(1),
         };
-        if let Ok(fence) = escape_transfer_to_host_3d(
+        let _ = escape_transfer_to_host_3d(
             dev.transport.as_mut(),
             dev.ctx_id,
             res.host_res_id,
@@ -984,15 +989,10 @@ fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
             res.row_pitch,
             res.depth_pitch,
             &res.shadow[..total_len],
-        ) {
-            if fence != 0 {
-                let _ = escape_wait_fence(dev.transport.as_mut(), fence, 2000);
-            }
-        }
+        );
         return;
     }
 
-    let mut last_fence = 0u64;
     if res.target == PipeTextureTarget::Buffer {
         let mut off = 0usize;
         while off < total_len {
@@ -1005,7 +1005,7 @@ fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
                 h: 1,
                 d: 1,
             };
-            if let Ok(fence) = escape_transfer_to_host_3d(
+            let _ = escape_transfer_to_host_3d(
                 dev.transport.as_mut(),
                 dev.ctx_id,
                 res.host_res_id,
@@ -1015,11 +1015,7 @@ fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
                 0,
                 0,
                 &res.shadow[off..off + chunk_len],
-            ) {
-                if fence != 0 {
-                    last_fence = fence;
-                }
-            }
+            );
             off += chunk_len;
         }
     } else {
@@ -1059,7 +1055,7 @@ fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
                     h: tex_h,
                     d: 1,
                 };
-                if let Ok(fence) = escape_transfer_to_host_3d(
+                let _ = escape_transfer_to_host_3d(
                     dev.transport.as_mut(),
                     dev.ctx_id,
                     res.host_res_id,
@@ -1069,18 +1065,10 @@ fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
                     res.row_pitch,
                     res.depth_pitch,
                     &res.shadow[byte_off..byte_off + byte_len],
-                ) {
-                    if fence != 0 {
-                        last_fence = fence;
-                    }
-                }
+                );
                 row += chunk_rows;
             }
         }
-    }
-
-    if last_fence != 0 {
-        let _ = escape_wait_fence(dev.transport.as_mut(), last_fence, 2000);
     }
 }
 
@@ -1128,7 +1116,9 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
     if res.host_res_id == 0 || res.shadow.is_empty() {
         return;
     }
-    let _ = dev.finish_for_readback(2000);
+    // `controlq` is strictly FIFO: flushing pending `SUBMIT_3D` packets before enqueuing
+    // `TransferFromHost3d` guarantees ordering without an extra synchronous `WaitFence` round-trip.
+    let _ = dev.flush();
     let total_len = res.byte_size.min(res.shadow.len());
     if total_len == 0 {
         return;
@@ -1286,7 +1276,7 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
         || res.km_alloc_handle == 0
         || res.is_scanout_primary
         || res.is_opened
-        || (!res.is_shared && !res.is_present)
+        || !res.needs_aperture_sync
         || res.is_dedicated_vram
         || res.byte_size == 0
         || res.target == PipeTextureTarget::Buffer
@@ -1295,7 +1285,7 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
     {
         return;
     }
-    let _ = dev.finish_for_readback(2000);
+    let _ = dev.flush();
     let kt = &*dev.kt_callbacks;
     let mut used_lock1 = false;
     let mut lock_data_ptr: PVOID = core::ptr::null_mut();
@@ -1495,7 +1485,8 @@ unsafe fn mark_resource_dirty_for_aperture(dev: &mut UmdDevice, res_ptr: *mut Um
     if res.host_res_id != 0
         && res.km_alloc_handle != 0
         && !res.is_scanout_primary
-        && (res.is_shared || res.is_present)
+        && !res.is_opened
+        && res.needs_aperture_sync
         && !res.is_dedicated_vram
         && res.target != PipeTextureTarget::Buffer
         && !dev.dirty_aperture_resources.contains(&res_ptr)
@@ -2366,9 +2357,9 @@ unsafe extern "system" fn dxgi_present(args: *mut DXGI_DDI_ARG_PRESENT) -> HRESU
             }
         }
 
-        let _ = dev.finish(2000);
+        let _ = dev.flush();
 
-        // Sync rendered VirGL pixels into Aperture for non-primary shared surfaces (DWM/WARP/RDP).
+        // Sync rendered VirGL pixels into Aperture ONLY for GDI / cross-adapter surfaces.
         if p.hDstResource != 0 && p.hDstResource != p.hSurfaceToPresent {
             if let Some(dst) = get_res(h_dst) {
                 sync_virgl_to_aperture_via_lock2(dev, dst, None);
@@ -2477,7 +2468,7 @@ unsafe extern "system" fn dxgi_blt(args: *mut DXGI_DDI_ARG_BLT) -> HRESULT {
         umd_resource_copy(h_dev, h_dst, h_src);
     }
     if let Some(dev) = get_dev(h_dev) {
-        let _ = dev.finish(2000);
+        let _ = dev.flush();
         if let Some(dst) = get_res(h_dst) {
             let dirty_y = if b.DstBottom > b.DstTop {
                 Some((b.DstTop, b.DstBottom))
@@ -2676,7 +2667,7 @@ unsafe extern "system" fn dxgi_resolve_shared_resource(
             pDrvPrivate: r.hResource as PVOID,
         };
         if let Some(dev) = get_dev(h_dev) {
-            let _ = dev.finish(2000);
+            let _ = dev.flush();
             if let Some(res) = get_res(h_res) {
                 sync_virgl_to_aperture_via_lock2(dev, res, None);
             }
@@ -2784,7 +2775,7 @@ unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRE
             }
         }
 
-        let _ = dev.finish(2000);
+        let _ = dev.flush();
 
         let dirty_y_range = if !p.pDirtyRects.is_null() && p.DirtyRects > 0 {
             let rect_count = (p.DirtyRects as usize).min(256);
@@ -2934,7 +2925,7 @@ unsafe extern "system" fn dxgi_blt1(args: *mut DXGI_DDI_ARG_BLT1) -> HRESULT {
                 1,
             );
         }
-        let _ = dev.finish(2000);
+        let _ = dev.flush();
         sync_virgl_to_aperture_via_lock2(dev, dst, Some((b.DstTop, b.DstTop.saturating_add(h))));
     }
     S_OK
@@ -3345,6 +3336,9 @@ unsafe extern "system" fn umd_create_resource(
             | D3DWDDM1_3DDI_RESOURCE_MISC_CROSS_ADAPTER
             | D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE))
         != 0;
+    let needs_aperture_sync = (desc.MiscFlags
+        & (D3D11_DDI_RESOURCE_MISC_GDI_COMPATIBLE | D3DWDDM1_3DDI_RESOURCE_MISC_CROSS_ADAPTER))
+        != 0;
     let is_cpu_staging_or_dynamic = desc.Usage >= 2 || desc.MapFlags != 0;
     let want_dedicated_vram = !is_primary && !is_present && !is_shared && !is_cpu_staging_or_dynamic;
     let mut km_alloc_handle: D3DKMT_HANDLE = 0;
@@ -3519,6 +3513,7 @@ unsafe extern "system" fn umd_create_resource(
         is_present,
         is_shared,
         is_opened: false,
+        needs_aperture_sync,
         aperture_synced_once: false,
         dimension: desc.ResourceDimension,
         target,
@@ -3625,7 +3620,8 @@ unsafe extern "system" fn umd_create_resource(
                     packed.len() as u32,
                     &packed,
                 ) {
-                    if fence != 0 {
+                    // Only wait when another subresource follows and will reuse backing offset 0.
+                    if fence != 0 && sub + 1 < total_subresources {
                         let _ = escape_wait_fence(dev.transport.as_mut(), fence, 2000);
                     }
                 }
@@ -3787,6 +3783,7 @@ unsafe extern "system" fn umd_open_resource(
         is_present: true,
         is_shared: true,
         is_opened: true,
+        needs_aperture_sync: false,
         aperture_synced_once: false,
         dimension,
         target,
@@ -4127,7 +4124,7 @@ unsafe extern "system" fn umd_resource_unmap(
                         byte_len as u32,
                         &res.subres_shadow[byte_off..byte_off + byte_len],
                     ) {
-                        if fence != 0 {
+                        if fence != 0 && row + chunk_rows < num_rows {
                             let _ = escape_wait_fence(dev.transport.as_mut(), fence, 2000);
                         }
                     }
@@ -4201,7 +4198,6 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
                     } else {
                         let _ = dev.flush();
                         let mut off = 0usize;
-                        let mut last_fence = 0u64;
                         while off < len {
                             let chunk = (len - off).min(MAX_ESCAPE_TRANSFER_BYTES);
                             let cur_start = start + off;
@@ -4213,7 +4209,7 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
                                 h: 1,
                                 d: 1,
                             };
-                            if let Ok(f) = escape_transfer_to_host_3d(
+                            let _ = escape_transfer_to_host_3d(
                                 dev.transport.as_mut(),
                                 dev.ctx_id,
                                 res.host_res_id,
@@ -4223,15 +4219,8 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
                                 0,
                                 0,
                                 &res.shadow[cur_start..cur_start + chunk],
-                            ) {
-                                if f != 0 {
-                                    last_fence = f;
-                                }
-                            }
+                            );
                             off += chunk;
-                        }
-                        if last_fence != 0 {
-                            let _ = escape_wait_fence(dev.transport.as_mut(), last_fence, 2000);
                         }
                     }
                 }
@@ -4310,6 +4299,40 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
 
     if let Some(dev) = get_dev(h_dev) {
         if res.host_res_id != 0 {
+            let total_packed_bytes = copy_rows.saturating_mul(copy_bytes);
+            if total_packed_bytes <= 40 * 1024 && !res.pipe_format.is_block_compressed() {
+                // Fast in-stream inline texture upload (e.g. DirectWrite glyph atlas & DWM dirty
+                // tiles <= 40 KiB): preserves strict FIFO order with buffered Draws with ZERO
+                // `flush()`, ZERO `DxgkDdiEscape(TransferToHost3d)`, and ZERO fence wait!
+                let mut packed = vec![0u8; total_packed_bytes];
+                for r in 0..copy_rows {
+                    let s_off = r.saturating_mul(src_p);
+                    let d_off = r.saturating_mul(copy_bytes);
+                    core::ptr::copy_nonoverlapping(
+                        src_ptr.add(s_off),
+                        packed.as_mut_ptr().add(d_off),
+                        safe_row_bytes,
+                    );
+                }
+                let tex_y = (by0 * bh) as u32;
+                let tex_h = (y1 - y0).max(1) as u32;
+                dev.encoder.resource_inline_write(
+                    res.host_res_id,
+                    level,
+                    0,
+                    copy_bytes as u32,
+                    packed.len() as u32,
+                    x0 as u32,
+                    tex_y.min(mip_h.saturating_sub(1)),
+                    layer,
+                    (x1 - x0) as u32,
+                    tex_h,
+                    1,
+                    &packed,
+                );
+                dev.maybe_auto_flush();
+                return;
+            }
             let _ = dev.flush();
             let rows_per_chunk = (MAX_ESCAPE_TRANSFER_BYTES / copy_bytes).max(1);
             let mut row = 0usize;
@@ -4347,7 +4370,7 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
                     packed.len() as u32,
                     &packed,
                 ) {
-                    if fence != 0 {
+                    if fence != 0 && row + chunk_rows < copy_rows {
                         let _ = escape_wait_fence(dev.transport.as_mut(), fence, 2000);
                     }
                 }

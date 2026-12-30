@@ -243,6 +243,19 @@ impl Default for KDPC {
     }
 }
 
+/// Opaque Windows kernel `KEVENT` (24 bytes / `DISPATCHER_HEADER`, 8-byte aligned on x64 WDK 10.0.26100).
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct KEVENT {
+    pub raw: [u64; 3],
+}
+
+impl Default for KEVENT {
+    fn default() -> Self {
+        Self { raw: [0; 3] }
+    }
+}
+
 pub type PKDEFERRED_ROUTINE = unsafe extern "system" fn(
     Dpc: *mut KDPC,
     DeferredContext: PVOID,
@@ -270,6 +283,16 @@ extern "system" {
         WaitMode: i8,
         Alertable: BOOLEAN,
         Interval: *const LARGE_INTEGER,
+    ) -> NTSTATUS;
+    pub fn KeInitializeEvent(Event: *mut KEVENT, Type: u32, State: BOOLEAN);
+    pub fn KeSetEvent(Event: *mut KEVENT, Increment: i32, Wait: BOOLEAN) -> LONG;
+    pub fn KeResetEvent(Event: *mut KEVENT) -> LONG;
+    pub fn KeWaitForSingleObject(
+        Object: PVOID,
+        WaitReason: u32,
+        WaitMode: i8,
+        Alertable: BOOLEAN,
+        Timeout: *const LARGE_INTEGER,
     ) -> NTSTATUS;
     pub fn KeQueryPerformanceCounter(PerformanceFrequency: *mut LARGE_INTEGER) -> LARGE_INTEGER;
     pub fn KeInitializeTimer(Timer: *mut KTIMER);

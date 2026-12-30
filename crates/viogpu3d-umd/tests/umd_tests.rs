@@ -2319,13 +2319,15 @@ fn test_rdp_indirect_flipmodel_and_flush_aperture_sync() {
         DirtyRects: 1,
         BackBufferMultiplicity: 0,
     };
+    // 1. Pure GPU-shared RDP Indirect Display swapchain (`DXGI_DDI_PRIMARY_INDIRECT` without
+    // GDI_COMPATIBLE / CROSS_ADAPTER) shares directly on host VirGL via `host_res_id` and must
+    // skip redundant 4K CPU `glReadPixels` Aperture syncs on Present1.
     assert_eq!(unsafe { (dxgi14.base1_3.pfnPresent1.unwrap())(&mut p1_rdp) }, S_OK);
     assert_eq!(
         LOCK2_CALLS.load(Ordering::SeqCst),
-        1,
-        "RDP indirect swapchain Present1 must sync VirGL pixels to Aperture via Lock2Cb"
+        0,
+        "GPU-shared RDP indirect swapchain Present1 must bypass redundant Aperture Lock2Cb"
     );
-    assert_eq!(UNLOCK2_CALLS.load(Ordering::SeqCst), 1);
 
     // 2. Mandatory hardware Console scanout primary (`Flags = 0`) must NOT lock Aperture on Present1.
     let mut scanout_primary = DXGI_DDI_PRIMARY_DESC {
@@ -2357,18 +2359,18 @@ fn test_rdp_indirect_flipmodel_and_flush_aperture_sync() {
     );
     assert_eq!(
         LOCK2_CALLS.load(Ordering::SeqCst),
-        1,
+        0,
         "Mandatory hardware scanout primary must bypass Lock2Cb"
     );
 
-    // 3. Shared surface cleared + Flush (IDXGIKeyedMutex::ReleaseSync pattern) MUST sync to Aperture.
+    // 3. GDI-compatible / Cross-Adapter shared surface cleared + Flush MUST still sync to Aperture.
     let mut shared_slot = vec![0u8; res_sz];
     let h_shared = D3D10DDI_HRESOURCE {
         pDrvPrivate: shared_slot.as_mut_ptr() as PVOID,
     };
     let shared_desc = D3D11DDIARG_CREATERESOURCE {
         BindFlags: D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE,
-        MiscFlags: D3D10_DDI_RESOURCE_MISC_SHARED | D3D11_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX,
+        MiscFlags: D3D10_DDI_RESOURCE_MISC_SHARED | D3D11_DDI_RESOURCE_MISC_GDI_COMPATIBLE,
         pPrimaryDesc: core::ptr::null_mut(),
         ..rdp_desc
     };
@@ -2396,10 +2398,10 @@ fn test_rdp_indirect_flipmodel_and_flush_aperture_sync() {
     }
     assert_eq!(
         LOCK2_CALLS.load(Ordering::SeqCst),
-        2,
-        "Flush after rendering into a shared surface must sync VirGL pixels to Aperture via Lock2Cb"
+        1,
+        "Flush after rendering into a GDI-compatible shared surface must sync VirGL pixels to Aperture via Lock2Cb"
     );
-    assert_eq!(UNLOCK2_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(UNLOCK2_CALLS.load(Ordering::SeqCst), 1);
 
     unsafe {
         destroy_rtv(h_dev, h_rtv);

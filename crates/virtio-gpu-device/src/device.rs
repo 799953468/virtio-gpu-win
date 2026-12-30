@@ -1464,6 +1464,45 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         self.send_control_async_fenced(as_bytes(&cmd), None, None)
     }
 
+    /// Writes bytes into a resource's guest DMA backing (allocating & attaching backing if needed)
+    /// so the KMD can stream large `TransferToHost3d` payloads in cache-friendly stripes without
+    /// allocating a multi-megabyte temporary NonPagedPool buffer.
+    pub fn write_resource_backing(
+        &mut self,
+        res_id: u32,
+        offset: usize,
+        src: &[u8],
+    ) -> Result<(), DeviceError> {
+        let chunks = self.ensure_backing(res_id)?;
+        write_backing_bytes(&chunks, offset, src)
+    }
+
+    /// Enqueues an asynchronous fenced `VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D` command assuming
+    /// guest DMA backing has already been populated via `write_resource_backing`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_transfer_to_host_3d_only(
+        &mut self,
+        ctx_id: u32,
+        res_id: u32,
+        box3d: VirtioGpuBox,
+        offset: u64,
+        level: u32,
+        stride: u32,
+        layer_stride: u32,
+    ) -> Result<u64, DeviceError> {
+        let _ = self.ensure_backing(res_id)?;
+        let cmd = VirtioGpuTransferHost3d {
+            hdr: VirtioGpuCtrlHdr::with_ctx(VirtioGpuCtrlType::CmdTransferToHost3d, ctx_id),
+            box3d,
+            offset,
+            resource_id: res_id,
+            level,
+            stride,
+            layer_stride,
+        };
+        self.send_control_async_fenced(as_bytes(&cmd), None, None)
+    }
+
     /// Reads bytes from a resource's guest DMA backing after `submit_transfer_from_host_3d_async`
     /// has completed its VirtIO fence.
     pub fn read_resource_backing(
