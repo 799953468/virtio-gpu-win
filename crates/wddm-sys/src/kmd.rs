@@ -981,6 +981,15 @@ pub struct DXGKARG_PREEMPTCOMMAND {
     pub Flags: UINT,
 }
 
+/// `DXGKARG_RESETENGINE` (12 bytes, verified against WDK 10.0.26100 `d3dkmddi.h`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DXGKARG_RESETENGINE {
+    pub NodeOrdinal: UINT,
+    pub EngineOrdinal: UINT,
+    pub LastAbortedFenceId: UINT,
+}
+
 /// `DXGKARG_ESCAPE` (40 bytes for WDDM 2.0).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -1400,6 +1409,8 @@ const _: () = {
     assert!(size_of::<DXGKARG_PATCH>() == 120);
     assert!(size_of::<DXGKARG_SUBMITCOMMAND>() == 96);
     assert!(size_of::<DXGKARG_PREEMPTCOMMAND>() == 16);
+    assert!(size_of::<DXGKARG_RESETENGINE>() == 12);
+    assert!(offset_of!(DXGKARG_RESETENGINE, LastAbortedFenceId) == 8);
     assert!(size_of::<DXGKARG_ESCAPE>() == 40);
     assert!(size_of::<DXGKARG_PRESENT>() == 168);
     assert!(size_of::<DXGKARG_SETVIDPNSOURCEADDRESS>() == 2112);

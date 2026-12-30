@@ -682,8 +682,19 @@ unsafe extern "system" fn vsync_dpc_routine(
     if !adapter.vsync_active.load(Ordering::Acquire) {
         return;
     }
+    let mut need_dpc = false;
     if adapter.vsync_enabled.load(Ordering::Acquire) {
         adapter.pending_vsync_dirty.store(true, Ordering::Release);
+        need_dpc = true;
+    }
+    // Always poll `controlq` within <= 16 ms if any submitted WDDM fence has not yet been
+    // notified to `VidSch` (prevents TDR 0x141 when VirtIO IRQs are coalesced or drained inline).
+    let submitted = adapter.last_submitted_fence.load(Ordering::Acquire);
+    let completed = adapter.last_completed_fence.load(Ordering::Acquire);
+    if submitted != 0 && submitted != completed {
+        need_dpc = true;
+    }
+    if need_dpc {
         if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
             queue_dpc(adapter.dxgk_interface.DeviceHandle);
         }
@@ -1870,6 +1881,7 @@ unsafe extern "system" fn ddi_submit_command_virtual(
     //   2. Fence-linked large stream (`virtio_fence_id != 0`): attach `sub.SubmissionFenceId`
     //      to the already in-flight VirtIO fence submitted via `DxgkDdiEscape(Submit3d)`.
     let mut linked_to_hw = false;
+    let mut latest_hw_wddm_fence = 0u32;
     let priv_len = (sub.DmaBufferUmdPrivateDataSize as usize)
         .max(sub.DmaBufferPrivateDataSize as usize);
     if !sub.pDmaBufferPrivateData.is_null() && priv_len >= size_of::<ViogpuSubmitPrivateData>() {
@@ -1895,6 +1907,7 @@ unsafe extern "system" fn ddi_submit_command_virtual(
                     {
                         linked_to_hw = true;
                     }
+                    latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
                 }
             } else if submit_priv.virtio_fence_id != 0 {
                 let _guard = SpinLockGuard::acquire(&mut adapter.lock);
@@ -1903,6 +1916,7 @@ unsafe extern "system" fn ddi_submit_command_virtual(
                         submit_priv.virtio_fence_id,
                         sub.SubmissionFenceId,
                     );
+                    latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
                 }
             }
         }
@@ -1924,6 +1938,15 @@ unsafe extern "system" fn ddi_submit_command_virtual(
         adapter.pending_fence_dirty.store(true, Ordering::Release);
         if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
             queue_dpc(adapter.dxgk_interface.DeviceHandle);
+        }
+    } else if latest_hw_wddm_fence != 0 {
+        // If `send_control_async_fenced` drained earlier completed VirtIO descriptors while
+        // submitting this packet, queue a DPC immediately so `VidSch` gets notified promptly.
+        let prev = adapter.last_completed_fence.load(Ordering::Acquire);
+        if prev == 0 || (latest_hw_wddm_fence.wrapping_sub(prev) as i32) > 0 {
+            if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
+                queue_dpc(adapter.dxgk_interface.DeviceHandle);
+            }
         }
     }
     STATUS_SUCCESS
@@ -2711,6 +2734,28 @@ unsafe extern "system" fn ddi_query_engine_status(_h_adapter: HANDLE, _args: PVO
     STATUS_SUCCESS
 }
 
-unsafe extern "system" fn ddi_reset_engine(_h_adapter: HANDLE, _args: PVOID) -> NTSTATUS {
+unsafe extern "system" fn ddi_reset_engine(h_adapter: HANDLE, args: PVOID) -> NTSTATUS {
+    if h_adapter.is_null() || args.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
+    let re = &mut *(args as *mut DXGKARG_RESETENGINE);
+    // WDDM contract: `LastAbortedFenceId` MUST be set to the latest submitted fence (never 0),
+    // otherwise `VidSch` triggers BugCheck 0x119 (0xA = DRIVER_REPORTED_INVALID_ABORTED_FENCE).
+    let last_sub = adapter.last_submitted_fence.load(Ordering::Acquire);
+    re.LastAbortedFenceId = last_sub;
+    {
+        let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+        if let Some(gpu) = adapter.gpu.as_mut() {
+            let _ = gpu.process_completed_queues();
+            if last_sub != 0 {
+                gpu.last_completed_wddm_fence = last_sub;
+            }
+        }
+    }
+    if last_sub != 0 {
+        let _ = try_advance_completed_fence(adapter, last_sub);
+    }
+    adapter.pending_fence_dirty.store(false, Ordering::Release);
     STATUS_SUCCESS
 }

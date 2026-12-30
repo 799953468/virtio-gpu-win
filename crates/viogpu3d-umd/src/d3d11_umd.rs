@@ -938,67 +938,46 @@ fn umd_trace_enabled() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(windows)]
-fn is_remote_desktop_session() -> bool {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetModuleHandleA(name: *const u8) -> *mut core::ffi::c_void;
-        fn LoadLibraryA(name: *const u8) -> *mut core::ffi::c_void;
-        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *mut core::ffi::c_void;
-    }
-    const SM_REMOTESESSION: i32 = 0x1000;
-    unsafe {
-        let mut user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
-        if user32.is_null() {
-            user32 = LoadLibraryA(b"user32.dll\0".as_ptr());
-        }
-        if user32.is_null() {
-            return false;
-        }
-        let proc = GetProcAddress(user32, b"GetSystemMetrics\0".as_ptr());
-        if proc.is_null() {
-            return false;
-        }
-        let get_sys_metrics: unsafe extern "system" fn(i32) -> i32 = core::mem::transmute(proc);
-        get_sys_metrics(SM_REMOTESESSION) != 0
-    }
-}
-
-#[cfg(not(windows))]
-fn is_remote_desktop_session() -> bool {
-    false
-}
-
 #[inline]
-fn should_fallback_to_warp_for_process() -> bool {
+fn should_enable_virgl_d3d11_for_process() -> bool {
+    let disabled = std::env::var("VIOGPU_DISABLE_D3D11_UMD")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if disabled {
+        return false;
+    }
+    // Explicit global or per-app opt-in for any D3D11 game / benchmark / 3D app.
+    let force_enable = std::env::var("VIOGPU_ENABLE_D3D11_UMD")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if force_enable {
+        return true;
+    }
     if let Ok(path) = std::env::current_exe() {
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-            // Always keep the UMDF Remote Desktop Indirect Display host (`RdpIdd.dll`) on WARP
-            // unless explicitly opted in via `VIOGPU_ENABLE_DWM_UMD=1`.
-            if name.eq_ignore_ascii_case("wudfhost.exe") {
-                return true;
+            let lower = name.to_ascii_lowercase();
+            // Always allow `dwm.exe` (unless explicitly disabled via `VIOGPU_DISABLE_DWM_UMD=1`)
+            // so `dwmcore.dll` NEVER hits the 8x FailFast `0xE0464645` crash loop on RDP login
+            // or console startup (while `bEnumerateHWBeforeSW=0` + `CrossAdapterResource=0` keep
+            // RDP display output safely on WARP).
+            if lower == "dwm.exe" {
+                let disable_dwm = std::env::var("VIOGPU_DISABLE_DWM_UMD")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                return !disable_dwm;
             }
-            // In Remote Desktop sessions (`SM_REMOTESESSION != 0`), keep the desktop compositor
-            // and Windows shell UI on WARP so RDP login NEVER black-screens. On local console
-            // sessions, allow `dwm.exe` to initialize cleanly without crash-looping every 60s.
-            if is_remote_desktop_session() {
-                return name.eq_ignore_ascii_case("dwm.exe")
-                    || name.eq_ignore_ascii_case("logonui.exe")
-                    || name.eq_ignore_ascii_case("winlogon.exe")
-                    || name.eq_ignore_ascii_case("csrss.exe")
-                    || name.eq_ignore_ascii_case("svchost.exe")
-                    || name.eq_ignore_ascii_case("sihost.exe")
-                    || name.eq_ignore_ascii_case("explorer.exe")
-                    || name.eq_ignore_ascii_case("shellexperiencehost.exe")
-                    || name.eq_ignore_ascii_case("startmenuexperiencehost.exe")
-                    || name.eq_ignore_ascii_case("searchhost.exe")
-                    || name.eq_ignore_ascii_case("searchapp.exe")
-                    || name.eq_ignore_ascii_case("lockapp.exe")
-                    || name.eq_ignore_ascii_case("applicationframehost.exe")
-                    || name.eq_ignore_ascii_case("textinputhost.exe");
+            // Enable by default for our diagnostic/benchmark CLI and Rust unit test harnesses.
+            if lower == "viogpu-ctl.exe"
+                || lower.starts_with("umd_tests")
+                || lower.starts_with("e2e_3d_tests")
+            {
+                return true;
             }
         }
     }
+    // Keep all Windows Direct2D / XAML / UWP UI apps (`SystemSettings.exe`, browsers, Explorer,
+    // `WUDFHost.exe`/RdpIdd, etc.) on WARP by default so system fonts and desktop UI remain 100%
+    // crisp and visible until full Direct2D SM4/SM5 shader + DWM readback support is complete.
     false
 }
 
@@ -1016,26 +995,9 @@ pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
         );
     }
 
-    // When invoked by the real Windows D3D11/DXGI runtime (`pAdapterCallbacks != NULL`):
-    //   1. Respect emergency kill switch `VIOGPU_DISABLE_D3D11_UMD=1`.
-    //   2. Keep `WUDFHost.exe` (`RdpIdd.dll`) and RDP-session desktop shell processes on WARP
-    //      by default so Remote Desktop NEVER black-screens, while allowing console `dwm.exe`
-    //      and all normal 3D applications / benchmarks / Vulkan clients to use VirGL 3D.
-    //      Set `VIOGPU_ENABLE_DWM_UMD=1` to explicitly opt RDP shell processes into VirGL.
     if !(*args).pAdapterCallbacks.is_null() {
-        let disabled = std::env::var("VIOGPU_DISABLE_D3D11_UMD")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        if disabled {
+        if !should_enable_virgl_d3d11_for_process() {
             return DXGI_ERROR_UNSUPPORTED;
-        }
-        if should_fallback_to_warp_for_process() {
-            let enable_dwm = std::env::var("VIOGPU_ENABLE_DWM_UMD")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
-            if !enable_dwm {
-                return DXGI_ERROR_UNSUPPORTED;
-            }
         }
         // Prefer the runtime's own `pfnQueryAdapterInfoCb` (sandbox/DWM/AppContainer safe and fast),
         // falling back to D3DKMT only if the callback pointer is absent.
