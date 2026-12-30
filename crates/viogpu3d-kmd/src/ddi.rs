@@ -7,8 +7,8 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use viogpu_abi::{
     alloc_flags, submit_flags, ViogpuAllocationPrivateData, ViogpuContextPrivateData,
     ViogpuEscapeAdapterCaps, ViogpuEscapeFence, ViogpuEscapeHeader, ViogpuEscapeOpcode,
-    ViogpuEscapeTransfer3d, ViogpuEscapeUmdDiag, ViogpuStatus, ViogpuSubmitPrivateData,
-    VIOGPU_ABI_MAGIC,
+    ViogpuEscapeTransfer3d, ViogpuEscapeUmdDiag, ViogpuEscapeUmdLog, ViogpuStatus,
+    ViogpuSubmitPrivateData, VIOGPU_ABI_MAGIC,
 };
 use virtio_gpu_device::{DeviceError, VirtioBusError, VirtioGpuDevice};
 use virtio_gpu_proto::gpu::VirtioGpuRect;
@@ -74,6 +74,7 @@ pub struct ViogpuAdapter {
     pub umd_diag_opens: AtomicU32,
     pub umd_diag_draws: AtomicU32,
     pub umd_diag_presents: AtomicU32,
+    pub umd_diag_log: alloc::vec::Vec<u8>,
 }
 
 /// Per-process KMD state (`DxgkDdiCreateProcess`).
@@ -152,6 +153,39 @@ unsafe fn kdiag_u32(name_utf16_nul: &[u16], val: u32) {
         REG_DWORD,
         (&mut v as *mut u32) as PVOID,
         4,
+    );
+}
+
+/// Writes a diagnostic `REG_SZ` string under `HKLM\SYSTEM\CurrentControlSet\Services\viogpu3d`
+/// at `PASSIVE_LEVEL` for high-signal live UMD playback diagnostics.
+unsafe fn kdiag_str(name_utf16_nul: &[u16], ascii: &[u8]) {
+    const SVC_PATH: [u16; 9] = [
+        b'v' as u16,
+        b'i' as u16,
+        b'o' as u16,
+        b'g' as u16,
+        b'p' as u16,
+        b'u' as u16,
+        b'3' as u16,
+        b'd' as u16,
+        0,
+    ];
+    const REG_SZ: u32 = 1;
+    let mut wide = alloc::vec::Vec::new();
+    if wide.try_reserve_exact(ascii.len() + 1).is_err() {
+        return;
+    }
+    for &b in ascii {
+        wide.push(b as u16);
+    }
+    wide.push(0);
+    let _ = RtlWriteRegistryValue(
+        RTL_REGISTRY_SERVICES,
+        SVC_PATH.as_ptr(),
+        name_utf16_nul.as_ptr(),
+        REG_SZ,
+        wide.as_mut_ptr() as PVOID,
+        (wide.len() * 2) as ULONG,
     );
 }
 
@@ -235,6 +269,9 @@ const DIAG_UMD_PROC: [u16; 12] = [
     b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'U' as u16, b'm' as u16, b'd' as u16,
     b'P' as u16, b'r' as u16, b'o' as u16, b'c' as u16, 0,
 ];
+const DIAG_LOG: [u16; 8] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'L' as u16, b'o' as u16, b'g' as u16, 0,
+];
 
 /// Records a bit in `adapter.ddi_mask` and flushes any newly accumulated bits (including bits
 /// set atomically at DISPATCH_LEVEL / DIRQL) to the registry. MUST only be called at PASSIVE_LEVEL.
@@ -280,6 +317,7 @@ pub unsafe fn driver_entry(
     kdiag_u32(&DIAG_UMD_ERR, 0);
     kdiag_u32(&DIAG_UMD_COUNTS, 0);
     kdiag_u32(&DIAG_UMD_PROC, 0);
+    kdiag_str(&DIAG_LOG, b"");
 
     let mut init = Box::new(DRIVER_INITIALIZATION_DATA::default());
     init.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
@@ -422,6 +460,7 @@ unsafe extern "system" fn ddi_add_device(
         umd_diag_opens: AtomicU32::new(0),
         umd_diag_draws: AtomicU32::new(0),
         umd_diag_presents: AtomicU32::new(0),
+        umd_diag_log: alloc::vec::Vec::new(),
     });
     KeInitializeSpinLock(&mut adapter.lock);
 
@@ -2169,6 +2208,47 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
                 | ((adapter.umd_diag_opens.load(Ordering::Acquire).min(0xFF)) << 8)
                 | (adapter.umd_diag_devs.load(Ordering::Acquire).min(0xFF));
             kdiag_u32(&DIAG_UMD_COUNTS, packed);
+        }
+        ViogpuStatus::Ok
+    } else if esc_len >= size_of::<ViogpuEscapeUmdLog>()
+        && matches!(
+            core::ptr::read_unaligned(kernel_buf.as_ptr() as *const ViogpuEscapeHeader).validate(),
+            Ok(ViogpuEscapeOpcode::ReportUmdLog)
+        )
+    {
+        let req = core::ptr::read_unaligned(kernel_buf.as_ptr() as *const ViogpuEscapeUmdLog);
+        let msg_len = (req.len as usize).min(req.msg.len());
+        let snapshot = if msg_len > 0 {
+            let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+            const MAX_DIAG_LOG_BYTES: usize = 3600;
+            if adapter.umd_diag_log.len() + msg_len + 1 <= MAX_DIAG_LOG_BYTES {
+                if !adapter.umd_diag_log.is_empty() {
+                    let _ = adapter.umd_diag_log.try_reserve(msg_len + 1);
+                    if adapter.umd_diag_log.capacity() >= adapter.umd_diag_log.len() + msg_len + 1 {
+                        adapter.umd_diag_log.push(b'\n');
+                        adapter.umd_diag_log.extend_from_slice(&req.msg[..msg_len]);
+                    }
+                } else {
+                    let _ = adapter.umd_diag_log.try_reserve(msg_len);
+                    if adapter.umd_diag_log.capacity() >= msg_len {
+                        adapter.umd_diag_log.extend_from_slice(&req.msg[..msg_len]);
+                    }
+                }
+                let mut copy = alloc::vec::Vec::new();
+                if copy.try_reserve_exact(adapter.umd_diag_log.len()).is_ok() {
+                    copy.extend_from_slice(&adapter.umd_diag_log);
+                    Some(copy)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(bytes) = snapshot {
+            kdiag_str(&DIAG_LOG, &bytes);
         }
         ViogpuStatus::Ok
     } else if esc_len >= size_of::<ViogpuEscapeFence>() {

@@ -8,7 +8,7 @@ use viogpu_abi::{
     ViogpuEscapeAdapterCaps, ViogpuEscapeCreateContext, ViogpuEscapeCreateResource3d,
     ViogpuEscapeDestroyContext, ViogpuEscapeFence, ViogpuEscapeFlushScanout, ViogpuEscapeHeader,
     ViogpuEscapeOpcode, ViogpuEscapeResourceOp, ViogpuEscapeSubmit3d, ViogpuEscapeTransfer3d,
-    ViogpuEscapeUmdDiag, ViogpuStatus,
+    ViogpuEscapeUmdDiag, ViogpuEscapeUmdLog, ViogpuStatus,
 };
 use virtio_gpu_proto::gpu::{VirtioGpuBox, VirtioGpuRect};
 use wddm_sys::nt::{HANDLE, HRESULT, LUID, NTSTATUS, PVOID, STATUS_SUCCESS, S_OK};
@@ -588,6 +588,32 @@ pub fn escape_report_umd_diag(
         core::slice::from_raw_parts_mut(
             (&mut req as *mut ViogpuEscapeUmdDiag) as *mut u8,
             size_of::<ViogpuEscapeUmdDiag>(),
+        )
+    };
+    transport.escape(slice)
+}
+
+/// Appends a single ASCII diagnostic trace line to KMD `HKLM\...\viogpu3d\DiagLog` (`REG_SZ`).
+pub fn escape_report_umd_log(
+    transport: &mut dyn EscapeTransport,
+    msg: &str,
+) -> Result<(), ViogpuStatus> {
+    let bytes = msg.as_bytes();
+    let copy_len = bytes.len().min(224);
+    let mut buf = [0u8; 224];
+    buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+    let mut req = ViogpuEscapeUmdLog {
+        header: ViogpuEscapeHeader::new(
+            ViogpuEscapeOpcode::ReportUmdLog,
+            size_of::<ViogpuEscapeUmdLog>() as u32,
+        ),
+        len: copy_len as u32,
+        msg: buf,
+    };
+    let slice = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut req as *mut ViogpuEscapeUmdLog) as *mut u8,
+            size_of::<ViogpuEscapeUmdLog>(),
         )
     };
     transport.escape(slice)

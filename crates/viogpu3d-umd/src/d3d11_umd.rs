@@ -26,9 +26,9 @@ use crate::dxbc_to_tgsi::{translate_dxbc_to_tgsi, ShaderTranslateError};
 use crate::transport::{
     escape_attach_resource, escape_create_context, escape_create_resource_3d,
     escape_create_resource_3d_ex, escape_destroy_context, escape_destroy_resource,
-    escape_detach_resource, escape_flush_scanout, escape_report_umd_diag, escape_submit_3d,
-    escape_transfer_from_host_3d, escape_transfer_to_host_3d, escape_wait_fence, D3dkmtTransport,
-    EscapeTransport, WddmCallbackTransport,
+    escape_detach_resource, escape_flush_scanout, escape_report_umd_diag, escape_report_umd_log,
+    escape_submit_3d, escape_transfer_from_host_3d, escape_transfer_to_host_3d, escape_wait_fence,
+    D3dkmtTransport, EscapeTransport, WddmCallbackTransport,
 };
 
 /// UMD Adapter state created in `OpenAdapter10_2`.
@@ -184,6 +184,11 @@ pub struct UmdDevice {
     /// Throttled telemetry bitmask already sent to KMD for this device (zero hot-path overhead).
     pub reported_diag_flags: u32,
     pub reported_diag_err: u32,
+    pub default_blend_handle: u32,
+    pub default_rs_handle: u32,
+    pub default_dsa_handle: u32,
+    pub last_vp_wh: (u32, u32),
+    pub diag_log_lines: u32,
 }
 
 impl UmdDevice {
@@ -194,6 +199,18 @@ impl UmdDevice {
         encoder.create_sub_ctx(1);
         encoder.set_sub_ctx(1);
         encoder.set_sample_mask(0xFFFF_FFFF);
+        // Create and bind canonical D3D11 default Blend / Rasterizer / DSA objects (handles 1..3)
+        // so Draws using D3D11 default state (or `OMSetBlendState(NULL)` / `RSSetState(NULL)`)
+        // never inherit virglrenderer's zeroed `colormask=0` or stale `GL_SCISSOR_TEST`/`GL_CULL_FACE`.
+        let default_blend_handle = 1u32;
+        let default_rs_handle = 2u32;
+        let default_dsa_handle = 3u32;
+        encoder.create_blend(default_blend_handle, &VirglBlendState::default());
+        encoder.create_rasterizer(default_rs_handle, &VirglRasterizerState::default());
+        encoder.create_dsa(default_dsa_handle, &VirglDsaState::default());
+        encoder.bind_object(VirglObjectType::Blend, default_blend_handle);
+        encoder.bind_object(VirglObjectType::Rasterizer, default_rs_handle);
+        encoder.bind_object(VirglObjectType::Dsa, default_dsa_handle);
         Ok(Self {
             transport,
             interface_version: D3D11_0_DDI_INTERFACE_VERSION,
@@ -210,7 +227,7 @@ impl UmdDevice {
             ctx_id,
             sub_ctx_id: 1,
             encoder,
-            next_obj_handle: 1,
+            next_obj_handle: 4,
             current_topology: PipePrimType::Triangles,
             current_index_size: 4,
             active_rtv_handles: Vec::new(),
@@ -239,7 +256,21 @@ impl UmdDevice {
             last_submitted_fence: 0,
             reported_diag_flags: 0,
             reported_diag_err: 0,
+            default_blend_handle,
+            default_rs_handle,
+            default_dsa_handle,
+            last_vp_wh: (0, 0),
+            diag_log_lines: 0,
         })
+    }
+
+    /// Appends a bounded high-signal trace line to KMD `DiagLog` (at most 24 lines per device).
+    pub fn log_trace(&mut self, msg: &str) {
+        if self.diag_log_lines >= 24 {
+            return;
+        }
+        self.diag_log_lines += 1;
+        let _ = escape_report_umd_log(self.transport.as_mut(), msg);
     }
 
     /// Sends lightweight UMD runtime diagnostics to KMD only when a new flag bit or error appears.
@@ -862,34 +893,14 @@ fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
     if res.host_res_id == 0 || res.shadow.is_empty() {
         return;
     }
-    if res.target == PipeTextureTarget::Buffer && res.shadow.len() <= 64 * 1024 {
-        dev.encoder.resource_inline_write(
-            res.host_res_id,
-            0,
-            0,
-            res.shadow.len() as u32,
-            0,
-            0,
-            0,
-            0,
-            res.shadow.len() as u32,
-            1,
-            1,
-            &res.shadow,
-        );
-        dev.maybe_auto_flush();
-        return;
-    }
-
     let total_len = res.byte_size.min(res.shadow.len());
     if total_len == 0 {
         return;
     }
-
-    // Encode small buffer updates (<= 8 KiB, e.g. constant/vertex/index dynamic uploads)
-    // directly into the VirGL command stream so they execute strictly in-order between Draws
-    // without synchronous Escape+WaitFence round-trips.
-    if res.target == PipeTextureTarget::Buffer && total_len <= 8192 {
+    // Encode small/medium buffer updates (<= 40 KiB, strictly using `total_len` rather than
+    // `shadow.len()`, because `ensure_shadow()` pads tiny buffers to 16 B which would otherwise
+    // violate `virglrenderer`'s `resource_contains_box` check and abort the `SUBMIT_3D` batch!).
+    if res.target == PipeTextureTarget::Buffer && total_len <= 40 * 1024 {
         dev.encoder.resource_inline_write(
             res.host_res_id,
             0,
@@ -904,6 +915,7 @@ fn upload_resource_to_host(dev: &mut UmdDevice, res: &UmdResource) {
             1,
             &res.shadow[..total_len],
         );
+        dev.maybe_auto_flush();
         return;
     }
 
@@ -1193,12 +1205,23 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
     if transfer_failed {
         df |= viogpu_abi::umd_diag_flags::TRANSFER_FROM_HOST_FAIL;
     }
-    if buffer_has_nonzero_pixel(&res.shadow[..total_len]) {
+    let nz = buffer_has_nonzero_pixel(&res.shadow[..total_len]);
+    if nz {
         df |= viogpu_abi::umd_diag_flags::MAP_READ_NONZERO;
     } else {
         df |= viogpu_abi::umd_diag_flags::MAP_READ_ALLZERO;
     }
     dev.report_diag(df, 0, 0);
+    let px0 = if total_len >= 4 {
+        u32::from_le_bytes([res.shadow[0], res.shadow[1], res.shadow[2], res.shadow[3]])
+    } else {
+        0
+    };
+    let line = format!(
+        "MAP c{} r{} {}x{} nz={} px={:08X} f={}",
+        dev.ctx_id, res.host_res_id, res.width, res.height, u8::from(nz), px0, u8::from(transfer_failed)
+    );
+    dev.log_trace(&line);
 }
 
 /// Synchronizes rendered host VirGL pixels back into a Windows WDDM Aperture (Segment 1)
@@ -1277,6 +1300,18 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
             },
             0,
         );
+        let line = format!(
+            "LCK_F c{} r{} km={:X} {}x{} p={} s={} hr={:08X}",
+            dev.ctx_id,
+            res.host_res_id,
+            res.km_alloc_handle,
+            res.width,
+            res.height,
+            u8::from(res.is_present),
+            u8::from(res.is_shared),
+            last_lock_hr as u32
+        );
+        dev.log_trace(&line);
         return;
     }
 
@@ -1358,6 +1393,11 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
         row += chunk_rows;
     }
 
+    let px0 = if total_len >= 4 {
+        core::ptr::read_unaligned(dst_ptr as *const u32)
+    } else {
+        0
+    };
     if used_lock1 {
         if let Some(unlock1_fn) = kt.pfnUnlockCb {
             let handles = [res.km_alloc_handle];
@@ -1387,6 +1427,18 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
         df |= viogpu_abi::umd_diag_flags::LOCK2_SYNC_ALLZERO;
     }
     dev.report_diag(df, 0, 0);
+    let line = format!(
+        "LCK c{} r{} km={:X} {}x{} nz={} px={:08X} f={}",
+        dev.ctx_id,
+        res.host_res_id,
+        res.km_alloc_handle,
+        res.width,
+        res.height,
+        u8::from(saw_nonzero),
+        px0,
+        u8::from(transfer_failed)
+    );
+    dev.log_trace(&line);
 }
 
 #[inline]
@@ -1754,6 +1806,11 @@ unsafe extern "system" fn umd_create_device(
                 last_submitted_fence: 0,
                 reported_diag_flags: 0,
                 reported_diag_err: 0,
+                default_blend_handle: 0,
+                default_rs_handle: 0,
+                default_dsa_handle: 0,
+                last_vp_wh: (0, 0),
+                diag_log_lines: 0,
             })
         }
     };
@@ -1771,6 +1828,12 @@ unsafe extern "system" fn umd_create_device(
             0,
             1,
         );
+        let pname = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "?".to_string());
+        let line = format!("DEV {pname} c{} if={:X}", dev.ctx_id, iface);
+        dev.log_trace(&line);
     } else {
         dev.report_diag(
             viogpu_abi::umd_diag_flags::OPEN_ADAPTER_OK
@@ -2721,6 +2784,17 @@ unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRE
                     } else {
                         dev.report_diag(viogpu_abi::umd_diag_flags::PRESENT_CB_FAIL, hr as u32, 0);
                     }
+                    let line = format!(
+                        "PRS1 c{} s={} d={} {}x{} dr={} hr={:X}",
+                        dev.ctx_id,
+                        src.host_res_id,
+                        dst_info.map_or(0, |x| x.1),
+                        src.width,
+                        src.height,
+                        p.DirtyRects,
+                        hr as u32
+                    );
+                    dev.log_trace(&line);
                 }
             }
             let (flush_id, flush_w, flush_h, should_flush) = match dst_info {
@@ -3422,6 +3496,23 @@ unsafe extern "system" fn umd_create_resource(
     });
 
     wddm2_bind_gpuva_and_residency(dev, &mut res);
+    if (res.is_present || res.is_shared || res.is_scanout_primary) && res.width >= 64 {
+        let line = format!(
+            "CRES c{} r{} {}x{} df={} pf={} b={:X} p={} m={} s={} km={:X}",
+            dev.ctx_id,
+            res.host_res_id,
+            res.width,
+            res.height,
+            res.raw_dxgi_format,
+            res.pipe_format as u32,
+            desc.BindFlags,
+            u8::from(res.is_present),
+            u8::from(res.is_scanout_primary),
+            u8::from(res.is_shared),
+            res.km_alloc_handle
+        );
+        dev.log_trace(&line);
+    }
 
     if !desc.pInitialDataUP.is_null() && res.host_res_id != 0 {
         upload_resource_to_host(dev, &res);
@@ -3677,6 +3768,17 @@ unsafe extern "system" fn umd_open_resource(
         } else {
             dev.report_diag(viogpu_abi::umd_diag_flags::OPEN_RES_FALLBACK, 0, 2);
         }
+        let line = format!(
+            "OPEN c{} r{} {}x{} pf={} km={:X} ok={}",
+            dev.ctx_id,
+            res.host_res_id,
+            res.width,
+            res.height,
+            res.pipe_format as u32,
+            res.km_alloc_handle,
+            u8::from(opened_from_priv_data)
+        );
+        dev.log_trace(&line);
     }
     *(h_res.pDrvPrivate as *mut *mut UmdResource) = Box::into_raw(res);
 }
@@ -4439,6 +4541,11 @@ unsafe extern "system" fn umd_resource_copy_region(
         }
         mark_resource_dirty_for_aperture(dev, dst as *mut UmdResource);
         dev.report_diag(viogpu_abi::umd_diag_flags::COPY_REGION_CALLED, 0, 0);
+        let line = format!(
+            "CPYR c{} d={} s={} {}x{}",
+            dev.ctx_id, dst.host_res_id, src.host_res_id, w, h
+        );
+        dev.log_trace(&line);
         dev.maybe_auto_flush();
     }
 }
@@ -6030,11 +6137,34 @@ unsafe extern "system" fn umd_cs_set_shader_with_ifaces(
     umd_cs_set_shader(h_dev, h_shader);
 }
 
+unsafe fn log_draw_trace(dev: &mut UmdDevice, kind: &str, count: u32) {
+    if dev.diag_log_lines >= 24 {
+        return;
+    }
+    let rtv0 = dev.active_rtv_handles.first().copied().unwrap_or(0);
+    let rtv0_res = dev.surfaces.get(&rtv0).copied().unwrap_or(0);
+    let vb0 = dev.bound_vbs[0].res_handle;
+    let line = format!(
+        "DRW{kind} c{} n={} vs={} ps={} rtv={}({}) vb={} vp={}x{}",
+        dev.ctx_id,
+        count,
+        dev.active_shaders[0],
+        dev.active_shaders[1],
+        rtv0,
+        rtv0_res,
+        vb0,
+        dev.last_vp_wh.0,
+        dev.last_vp_wh.1
+    );
+    dev.log_trace(&line);
+}
+
 unsafe extern "system" fn umd_draw(h_dev: D3D10DDI_HDEVICE, count: UINT, start: UINT) {
     if let Some(dev) = get_dev(h_dev) {
         dev.draw(count, start);
         mark_active_rtvs_dirty_for_aperture(dev);
         dev.report_diag(viogpu_abi::umd_diag_flags::DRAW_CALLED, 0, 3);
+        log_draw_trace(dev, "", count);
         dev.maybe_auto_flush();
     }
 }
@@ -6049,6 +6179,7 @@ unsafe extern "system" fn umd_draw_indexed(
         dev.draw_indexed(index_count, start_index, base_vertex);
         mark_active_rtvs_dirty_for_aperture(dev);
         dev.report_diag(viogpu_abi::umd_diag_flags::DRAW_CALLED, 0, 3);
+        log_draw_trace(dev, "I", index_count);
         dev.maybe_auto_flush();
     }
 }
@@ -6064,6 +6195,7 @@ unsafe extern "system" fn umd_draw_instanced(
         dev.draw_instanced(vtx_per_inst, inst_count, start_vtx, start_inst);
         mark_active_rtvs_dirty_for_aperture(dev);
         dev.report_diag(viogpu_abi::umd_diag_flags::DRAW_CALLED, 0, 3);
+        log_draw_trace(dev, "N", vtx_per_inst);
         dev.maybe_auto_flush();
     }
 }
@@ -6173,10 +6305,9 @@ unsafe extern "system" fn umd_set_blend_state(
     sample_mask: UINT,
 ) {
     if let Some(dev) = get_dev(h_dev) {
-        dev.encoder.bind_object(
-            VirglObjectType::Blend,
-            read_handle_u32(h_blend.pDrvPrivate),
-        );
+        let h = read_handle_u32(h_blend.pDrvPrivate);
+        let eff = if h != 0 { h } else { dev.default_blend_handle };
+        dev.encoder.bind_object(VirglObjectType::Blend, eff);
         if !blend_factor.is_null() {
             dev.encoder.set_blend_color(*blend_factor);
         }
@@ -6190,8 +6321,9 @@ unsafe extern "system" fn umd_set_depth_stencil_state(
     stencil_ref: UINT,
 ) {
     if let Some(dev) = get_dev(h_dev) {
-        dev.encoder
-            .bind_object(VirglObjectType::Dsa, read_handle_u32(h_dsa.pDrvPrivate));
+        let h = read_handle_u32(h_dsa.pDrvPrivate);
+        let eff = if h != 0 { h } else { dev.default_dsa_handle };
+        dev.encoder.bind_object(VirglObjectType::Dsa, eff);
         dev.encoder
             .set_stencil_ref((stencil_ref & 0xff) as u8, (stencil_ref & 0xff) as u8);
     }
@@ -6202,10 +6334,9 @@ unsafe extern "system" fn umd_set_rasterizer_state(
     h_rs: D3D10DDI_HRASTERIZERSTATE,
 ) {
     if let Some(dev) = get_dev(h_dev) {
-        dev.encoder.bind_object(
-            VirglObjectType::Rasterizer,
-            read_handle_u32(h_rs.pDrvPrivate),
-        );
+        let h = read_handle_u32(h_rs.pDrvPrivate);
+        let eff = if h != 0 { h } else { dev.default_rs_handle };
+        dev.encoder.bind_object(VirglObjectType::Rasterizer, eff);
     }
 }
 
@@ -6222,6 +6353,9 @@ unsafe extern "system" fn umd_set_viewports(
         let mut vps = Vec::with_capacity(num_viewports as usize);
         for i in 0..(num_viewports as usize) {
             let v = &*viewports.add(i);
+            if i == 0 {
+                dev.last_vp_wh = (v.Width as u32, v.Height as u32);
+            }
             vps.push(VirglViewport::from_d3d11(
                 v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth,
             ));
@@ -6291,6 +6425,12 @@ unsafe extern "system" fn umd_clear_rtv(
         let rtv_handle = read_handle_u32(h_rtv.pDrvPrivate);
         clear_specific_rtv(dev, rtv_handle, rgba);
         dev.report_diag(viogpu_abi::umd_diag_flags::CLEAR_CALLED, 0, 0);
+        let res_id = dev.surfaces.get(&rtv_handle).copied().unwrap_or(0);
+        let line = format!(
+            "CLR c{} rtv={}({}) {:.2},{:.2},{:.2},{:.2}",
+            dev.ctx_id, rtv_handle, res_id, rgba[0], rgba[1], rgba[2], rgba[3]
+        );
+        dev.log_trace(&line);
     }
 }
 

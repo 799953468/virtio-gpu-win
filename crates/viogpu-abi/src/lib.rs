@@ -39,6 +39,7 @@ pub enum ViogpuEscapeOpcode {
     FlushScanout = 18,
     GetResourceInfo = 19,
     ReportUmdDiag = 20,
+    ReportUmdLog = 21,
 }
 
 impl ViogpuEscapeOpcode {
@@ -64,6 +65,7 @@ impl ViogpuEscapeOpcode {
             18 => Some(Self::FlushScanout),
             19 => Some(Self::GetResourceInfo),
             20 => Some(Self::ReportUmdDiag),
+            21 => Some(Self::ReportUmdLog),
             _ => None,
         }
     }
@@ -350,6 +352,15 @@ pub struct ViogpuEscapeUmdDiag {
     pub last_err: u32,
     pub proc_tag: u32,
     pub event_kind: u32,
+}
+
+/// `ReportUmdLog` escape payload (252 bytes) appending one ASCII diagnostic line to KMD `DiagLog`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViogpuEscapeUmdLog {
+    pub header: ViogpuEscapeHeader,
+    pub len: u32,
+    pub msg: [u8; 224],
 }
 
 /// Flags passed in `ViogpuAllocationPrivateData.flags`.
