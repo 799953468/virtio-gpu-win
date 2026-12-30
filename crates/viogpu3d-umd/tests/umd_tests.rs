@@ -2098,4 +2098,316 @@ fn test_gen_mips_compute_uav_and_subresource_map_ddi() {
     }
 }
 
+#[test]
+fn test_rdp_indirect_flipmodel_and_flush_aperture_sync() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use viogpu3d_umd::d3d11_umd::open_adapter_10_2;
+    use wddm_sys::nt::{HANDLE, HRESULT, PVOID, RECT, S_OK, UINT};
+    use wddm_sys::umd::*;
+
+    static LOCK2_CALLS: AtomicU32 = AtomicU32::new(0);
+    static UNLOCK2_CALLS: AtomicU32 = AtomicU32::new(0);
+    static NEXT_ALLOC: AtomicU32 = AtomicU32::new(0xB000_0001);
+    static NEXT_RES_ID: AtomicU32 = AtomicU32::new(100);
+    static mut APERTURE_MEM: [u8; 64 * 64 * 4] = [0u8; 64 * 64 * 4];
+
+    unsafe extern "system" fn mock_escape(
+        _h_adapter: HANDLE,
+        args: *const D3DDDICB_ESCAPE,
+    ) -> HRESULT {
+        let esc = &*args;
+        let buf = core::slice::from_raw_parts_mut(
+            esc.pPrivateDriverData as *mut u8,
+            esc.PrivateDriverDataSize as usize,
+        );
+        if buf.len() >= core::mem::size_of::<viogpu_abi::ViogpuEscapeHeader>() {
+            let hdr = core::ptr::read_unaligned(buf.as_ptr() as *const viogpu_abi::ViogpuEscapeHeader);
+            match viogpu_abi::ViogpuEscapeOpcode::from_u32(hdr.opcode) {
+                Some(viogpu_abi::ViogpuEscapeOpcode::CreateContext) => {
+                    let req = &mut *(buf.as_mut_ptr() as *mut viogpu_abi::ViogpuEscapeCreateContext);
+                    req.out_ctx_id = 7;
+                }
+                Some(viogpu_abi::ViogpuEscapeOpcode::CreateResource3d) => {
+                    let req = &mut *(buf.as_mut_ptr() as *mut viogpu_abi::ViogpuEscapeCreateResource3d);
+                    req.out_res_id = NEXT_RES_ID.fetch_add(1, Ordering::SeqCst);
+                }
+                Some(viogpu_abi::ViogpuEscapeOpcode::Submit3d) => {
+                    let req = &mut *(buf.as_mut_ptr() as *mut viogpu_abi::ViogpuEscapeSubmit3d);
+                    req.out_fence_id = 1;
+                }
+                Some(viogpu_abi::ViogpuEscapeOpcode::WaitFence) => {
+                    let req = &mut *(buf.as_mut_ptr() as *mut viogpu_abi::ViogpuEscapeFence);
+                    req.signaled = 1;
+                    req.last_completed_fence = req.fence_id;
+                }
+                _ => {}
+            }
+        }
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_allocate(
+        _h_dev: HANDLE,
+        args: *mut D3DDDICB_ALLOCATE,
+    ) -> HRESULT {
+        let a = &mut *args;
+        let info = &mut *(a.pAllocationInfo as *mut D3DDDI_ALLOCATIONINFO2);
+        info.hAllocation = NEXT_ALLOC.fetch_add(1, Ordering::SeqCst);
+        a.hKMResource = info.hAllocation;
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_lock2(_h_dev: HANDLE, args: *mut D3DDDICB_LOCK2) -> HRESULT {
+        LOCK2_CALLS.fetch_add(1, Ordering::SeqCst);
+        (*args).pData = core::ptr::addr_of_mut!(APERTURE_MEM) as PVOID;
+        S_OK
+    }
+
+    unsafe extern "system" fn mock_unlock2(
+        _h_dev: HANDLE,
+        _args: *const D3DDDICB_UNLOCK2,
+    ) -> HRESULT {
+        UNLOCK2_CALLS.fetch_add(1, Ordering::SeqCst);
+        S_OK
+    }
+
+    LOCK2_CALLS.store(0, Ordering::SeqCst);
+    UNLOCK2_CALLS.store(0, Ordering::SeqCst);
+
+    let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
+    let mut open_args = D3D10DDIARG_OPENADAPTER {
+        hRTAdapter: D3D10DDI_HRTADAPTER {
+            handle: 0x1000usize as PVOID,
+        },
+        hAdapter: D3D10DDI_HADAPTER::default(),
+        Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
+        Version: D3DWDDM2_0_DDI_BUILD_VERSION << 16,
+        pAdapterCallbacks: core::ptr::null(),
+        pAdapterFuncs_2: &mut adapter_funcs,
+    };
+    assert_eq!(unsafe { open_adapter_10_2(&mut open_args) }, S_OK);
+
+    let mut kt_cbs: D3DDDI_DEVICECALLBACKS = unsafe { core::mem::zeroed() };
+    kt_cbs.pfnEscapeCb = Some(mock_escape);
+    kt_cbs.pfnAllocateCb = Some(mock_allocate);
+    kt_cbs.pfnLock2Cb = Some(mock_lock2);
+    kt_cbs.pfnUnlock2Cb = Some(mock_unlock2);
+
+    let mut dxgi14: DXGI1_4_DDI_BASE_FUNCTIONS = unsafe { core::mem::zeroed() };
+    let mut dev_funcs: D3DWDDM2_0DDI_DEVICEFUNCS = unsafe { core::mem::zeroed() };
+    let dev_sz = unsafe {
+        (adapter_funcs.pfnCalcPrivateDeviceSize.unwrap())(
+            open_args.hAdapter,
+            &D3D10DDIARG_CALCPRIVATEDEVICESIZE {
+                Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
+                Version: D3DWDDM2_0_DDI_BUILD_VERSION << 16,
+                Flags: 0,
+            },
+        )
+    };
+    let mut dev_mem = vec![0u8; dev_sz];
+    let h_dev = D3D10DDI_HDEVICE {
+        pDrvPrivate: dev_mem.as_mut_ptr() as PVOID,
+    };
+    let mut create_dev = D3D10DDIARG_CREATEDEVICE {
+        hRTDevice: D3D10DDI_HRTDEVICE {
+            handle: 0x2000usize as PVOID,
+        },
+        Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
+        Version: D3DWDDM2_0_DDI_BUILD_VERSION << 16,
+        pKTCallbacks: &kt_cbs,
+        p11DeviceFuncs: &mut dev_funcs.base.base.base,
+        hDrvDevice: h_dev,
+        DXGIBaseDDI: DXGI_DDI_BASE_ARGS {
+            pDXGIBaseCallbacks: core::ptr::null(),
+            pDXGIDDIBaseFunctions: (&mut dxgi14 as *mut DXGI1_4_DDI_BASE_FUNCTIONS)
+                as *mut DXGI1_1_DDI_BASE_FUNCTIONS,
+        },
+        hRTCoreLayer: D3D10DDI_HRTCORELAYER::default(),
+        p11UMCallbacks: core::ptr::null(),
+        Flags: 0,
+        ppfnRetrieveSubObject: core::ptr::null_mut(),
+    };
+    assert_eq!(
+        unsafe { (adapter_funcs.pfnCreateDevice.unwrap())(open_args.hAdapter, &mut create_dev) },
+        S_OK
+    );
+
+    let f = &dev_funcs.base.base.base;
+    let calc_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, PVOID) -> usize =
+        unsafe { core::mem::transmute(f.pfnCalcPrivateResourceSize) };
+    let create_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D11DDIARG_CREATERESOURCE,
+        D3D10DDI_HRESOURCE,
+        D3D10DDI_HRTRESOURCE,
+    ) = unsafe { core::mem::transmute(f.pfnCreateResource) };
+    let destroy_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE) =
+        unsafe { core::mem::transmute(f.pfnDestroyResource) };
+    let create_rtv: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW,
+        D3D10DDI_HRENDERTARGETVIEW,
+        D3D10DDI_HRTRENDERTARGETVIEW,
+    ) = unsafe { core::mem::transmute(f.pfnCreateRenderTargetView) };
+    let destroy_rtv: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRENDERTARGETVIEW) =
+        unsafe { core::mem::transmute(f.pfnDestroyRenderTargetView) };
+    let flush_wddm2: unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT) -> wddm_sys::nt::BOOL =
+        unsafe { core::mem::transmute(f.pfnFlush.unwrap()) };
+
+    let res_sz = unsafe { calc_res(h_dev, core::ptr::null_mut()) };
+    let mip0 = D3D10DDI_MIPINFO {
+        TexelWidth: 64,
+        TexelHeight: 64,
+        TexelDepth: 1,
+        PhysicalWidth: 64,
+        PhysicalHeight: 64,
+        PhysicalDepth: 1,
+    };
+
+    // 1. RDP Indirect Display swapchain (`DXGI_DDI_PRIMARY_INDIRECT`) MUST sync to Aperture on Present1.
+    let mut rdp_primary = DXGI_DDI_PRIMARY_DESC {
+        Flags: DXGI_DDI_PRIMARY_INDIRECT,
+        VidPnSourceId: 0,
+        ModeDesc: DXGI_DDI_MODE_DESC::default(),
+        DriverFlags: 0,
+    };
+    let mut rdp_slot = vec![0u8; res_sz];
+    let h_rdp = D3D10DDI_HRESOURCE {
+        pDrvPrivate: rdp_slot.as_mut_ptr() as PVOID,
+    };
+    let rdp_desc = D3D11DDIARG_CREATERESOURCE {
+        pMipInfoList: &mip0,
+        pInitialDataUP: core::ptr::null(),
+        ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+        Usage: 0,
+        BindFlags: D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_PRESENT,
+        MapFlags: 0,
+        MiscFlags: 0,
+        Format: 87,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        MipLevels: 1,
+        ArraySize: 1,
+        pPrimaryDesc: &mut rdp_primary,
+        ByteStride: 0,
+        DecoderBufferType: 0,
+        TextureLayout: 0,
+    };
+    unsafe { create_res(h_dev, &rdp_desc, h_rdp, D3D10DDI_HRTRESOURCE::default()) };
+    let surf_rdp = DXGI_DDI_ARG_PRESENTSURFACE {
+        hSurface: h_rdp.pDrvPrivate as usize,
+        SubResourceIndex: 0,
+    };
+    let dirty = RECT {
+        left: 0,
+        top: 0,
+        right: 16,
+        bottom: 16,
+    };
+    let mut p1_rdp = DXGI_DDI_ARG_PRESENT1 {
+        hDevice: h_dev.pDrvPrivate as usize,
+        phSurfacesToPresent: &surf_rdp,
+        SurfacesToPresent: 1,
+        hDstResource: 0,
+        DstSubResourceIndex: 0,
+        pDXGIContext: core::ptr::null_mut(),
+        Flags: 0,
+        FlipInterval: 1,
+        Reserved: 0,
+        pDirtyRects: &dirty,
+        DirtyRects: 1,
+        BackBufferMultiplicity: 0,
+    };
+    assert_eq!(unsafe { (dxgi14.base1_3.pfnPresent1.unwrap())(&mut p1_rdp) }, S_OK);
+    assert_eq!(
+        LOCK2_CALLS.load(Ordering::SeqCst),
+        1,
+        "RDP indirect swapchain Present1 must sync VirGL pixels to Aperture via Lock2Cb"
+    );
+    assert_eq!(UNLOCK2_CALLS.load(Ordering::SeqCst), 1);
+
+    // 2. Mandatory hardware Console scanout primary (`Flags = 0`) must NOT lock Aperture on Present1.
+    let mut scanout_primary = DXGI_DDI_PRIMARY_DESC {
+        Flags: 0,
+        VidPnSourceId: 0,
+        ModeDesc: DXGI_DDI_MODE_DESC::default(),
+        DriverFlags: 0,
+    };
+    let mut scanout_slot = vec![0u8; res_sz];
+    let h_scanout = D3D10DDI_HRESOURCE {
+        pDrvPrivate: scanout_slot.as_mut_ptr() as PVOID,
+    };
+    let scanout_desc = D3D11DDIARG_CREATERESOURCE {
+        pPrimaryDesc: &mut scanout_primary,
+        ..rdp_desc
+    };
+    unsafe { create_res(h_dev, &scanout_desc, h_scanout, D3D10DDI_HRTRESOURCE::default()) };
+    let surf_scanout = DXGI_DDI_ARG_PRESENTSURFACE {
+        hSurface: h_scanout.pDrvPrivate as usize,
+        SubResourceIndex: 0,
+    };
+    let mut p1_scanout = DXGI_DDI_ARG_PRESENT1 {
+        phSurfacesToPresent: &surf_scanout,
+        ..p1_rdp
+    };
+    assert_eq!(
+        unsafe { (dxgi14.base1_3.pfnPresent1.unwrap())(&mut p1_scanout) },
+        S_OK
+    );
+    assert_eq!(
+        LOCK2_CALLS.load(Ordering::SeqCst),
+        1,
+        "Mandatory hardware scanout primary must bypass Lock2Cb"
+    );
+
+    // 3. Shared surface cleared + Flush (IDXGIKeyedMutex::ReleaseSync pattern) MUST sync to Aperture.
+    let mut shared_slot = vec![0u8; res_sz];
+    let h_shared = D3D10DDI_HRESOURCE {
+        pDrvPrivate: shared_slot.as_mut_ptr() as PVOID,
+    };
+    let shared_desc = D3D11DDIARG_CREATERESOURCE {
+        BindFlags: D3D10_DDI_BIND_RENDER_TARGET | D3D10_DDI_BIND_SHADER_RESOURCE,
+        MiscFlags: D3D10_DDI_RESOURCE_MISC_SHARED | D3D11_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX,
+        pPrimaryDesc: core::ptr::null_mut(),
+        ..rdp_desc
+    };
+    unsafe { create_res(h_dev, &shared_desc, h_shared, D3D10DDI_HRTRESOURCE::default()) };
+    let mut rtv_mem = 0u64;
+    let h_rtv = D3D10DDI_HRENDERTARGETVIEW {
+        pDrvPrivate: (&mut rtv_mem as *mut u64) as PVOID,
+    };
+    let rtv_desc = D3DWDDM2_0DDIARG_CREATERENDERTARGETVIEW {
+        hDrvResource: h_shared,
+        Format: 87,
+        ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+        Tex2D: D3DWDDM2_0DDIARG_TEX2D_RENDERTARGETVIEW {
+            MipSlice: 0,
+            FirstArraySlice: 0,
+            ArraySize: 1,
+            PlaneSlice: 0,
+        },
+    };
+    unsafe {
+        create_rtv(h_dev, &rtv_desc, h_rtv, D3D10DDI_HRTRENDERTARGETVIEW::default());
+        let color = [0.2f32, 0.4, 0.8, 1.0];
+        (f.pfnClearRenderTargetView.unwrap())(h_dev, h_rtv, &color);
+        assert_eq!(flush_wddm2(h_dev, 0, 0), 1);
+    }
+    assert_eq!(
+        LOCK2_CALLS.load(Ordering::SeqCst),
+        2,
+        "Flush after rendering into a shared surface must sync VirGL pixels to Aperture via Lock2Cb"
+    );
+    assert_eq!(UNLOCK2_CALLS.load(Ordering::SeqCst), 2);
+
+    unsafe {
+        destroy_rtv(h_dev, h_rtv);
+        destroy_res(h_dev, h_shared);
+        destroy_res(h_dev, h_scanout);
+        destroy_res(h_dev, h_rdp);
+        (f.pfnDestroyDevice.unwrap())(h_dev);
+        assert_eq!((adapter_funcs.pfnCloseAdapter.unwrap())(open_args.hAdapter), S_OK);
+    }
+}
+
 

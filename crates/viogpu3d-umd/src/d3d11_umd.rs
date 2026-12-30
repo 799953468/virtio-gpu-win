@@ -50,9 +50,14 @@ pub struct UmdResource {
     pub gpu_va_size: u64,
     pub is_resident: bool,
     pub hw_protected: bool,
-    pub is_primary: bool,
+    /// `true` ONLY for mandatory hardware scanout primaries (Console VirtIO-GPU scanout);
+    /// `false` for Flip-Model (`DXGI_DDI_PRIMARY_OPTIONAL`) and RDP (`DXGI_DDI_PRIMARY_INDIRECT`)
+    /// swapchains so they always sync rendered pixels back into Windows Aperture Segment 1.
+    pub is_scanout_primary: bool,
+    pub is_present: bool,
     pub is_shared: bool,
     pub is_dedicated_vram: bool,
+    pub aperture_synced_once: bool,
     pub dimension: u32,
     pub target: PipeTextureTarget,
     pub raw_dxgi_format: u32,
@@ -150,6 +155,10 @@ pub struct UmdDevice {
     pub hw_protection_enabled: bool,
     pub shaders: BTreeMap<u32, PipeShaderType>,
     pub surfaces: BTreeMap<u32, u32>, // surface_handle -> host_res_id
+    pub rtv_resources: BTreeMap<u32, *mut UmdResource>, // rtv_handle -> UmdResource
+    /// Shared/present Aperture resources rendered or copied to since the last Aperture sync
+    /// so `Flush` (`IDXGIKeyedMutex::ReleaseSync` / DComp / WARP / RDP) sees live VirGL pixels.
+    pub dirty_aperture_resources: Vec<*mut UmdResource>,
     pub srv_metas: BTreeMap<u32, SrvMeta>,
     pub uav_metas: BTreeMap<u32, UavMeta>,
     pub resources: Vec<u32>,
@@ -199,6 +208,8 @@ impl UmdDevice {
             hw_protection_enabled: false,
             shaders: BTreeMap::new(),
             surfaces: BTreeMap::new(),
+            rtv_resources: BTreeMap::new(),
+            dirty_aperture_resources: Vec::new(),
             srv_metas: BTreeMap::new(),
             uav_metas: BTreeMap::new(),
             resources: Vec::new(),
@@ -1015,21 +1026,23 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
 }
 
 /// Synchronizes rendered host VirGL pixels back into a Windows WDDM Aperture (Segment 1)
-/// allocation via `pfnLock2Cb` / `pfnUnlock2Cb` for shared cross-process/cross-adapter
-/// (non-primary) surfaces so WARP / RDP (`RdpIdd.dll`) / GDI consumers observe live frames.
+/// allocation via `pfnLock2Cb` / `pfnUnlock2Cb` for shared cross-process, Flip-Model
+/// (`DXGI_DDI_PRIMARY_OPTIONAL`), and RDP indirect (`DXGI_DDI_PRIMARY_INDIRECT`) surfaces so
+/// WARP / DWM / RDP (`RdpIdd.dll`) / GDI consumers always observe live rendered frames.
 ///
-/// Primary scanout surfaces (`is_primary == true`) are skipped because VirtIO-GPU displays
-/// `host_res_id` directly via `SET_SCANOUT` + `RESOURCE_FLUSH` without CPU readback, and
-/// locking primaries inside `Present` would contend with DWM / `dxgmms2`.
+/// Only mandatory hardware scanout primaries (`is_scanout_primary == true`) are skipped,
+/// because VirtIO-GPU displays their `host_res_id` directly via `SET_SCANOUT` + `RESOURCE_FLUSH`.
 unsafe fn sync_virgl_to_aperture_via_lock2(
     dev: &mut UmdDevice,
-    res: &UmdResource,
+    res: &mut UmdResource,
     dirty_y_range: Option<(u32, u32)>,
 ) {
+    let res_ptr = res as *mut UmdResource;
+    dev.dirty_aperture_resources.retain(|&p| p != res_ptr);
     if res.host_res_id == 0
         || res.km_alloc_handle == 0
-        || res.is_primary
-        || !res.is_shared
+        || res.is_scanout_primary
+        || (!res.is_shared && !res.is_present)
         || res.is_dedicated_vram
         || res.byte_size == 0
         || res.target == PipeTextureTarget::Buffer
@@ -1061,7 +1074,15 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
     let num_rows = res.num_rows.max(1) as usize;
     let rows_per_chunk = (MAX_ESCAPE_TRANSFER_BYTES / rp).max(1);
 
-    let (start_row, end_row) = if let Some((y0, y1)) = dirty_y_range {
+    // On the very first Aperture sync of any swapchain/shared surface, always sync the full
+    // surface height so partial `pDirtyRects` never leave uninitialized black bands behind.
+    let effective_dirty_y = if res.aperture_synced_once {
+        dirty_y_range
+    } else {
+        None
+    };
+
+    let (start_row, end_row) = if let Some((y0, y1)) = effective_dirty_y {
         let r0 = ((y0 / bh) as usize).min(num_rows);
         let r1 = (y1.div_ceil(bh) as usize).min(num_rows);
         if r1 > r0 {
@@ -1119,6 +1140,56 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
         hAllocation: res.km_alloc_handle,
     };
     let _ = unlock2_fn(dev.h_rt_device, &unlock_req);
+    res.aperture_synced_once = true;
+}
+
+#[inline]
+unsafe fn mark_resource_dirty_for_aperture(dev: &mut UmdDevice, res_ptr: *mut UmdResource) {
+    if res_ptr.is_null() {
+        return;
+    }
+    let res = &*res_ptr;
+    if res.host_res_id != 0
+        && res.km_alloc_handle != 0
+        && !res.is_scanout_primary
+        && (res.is_shared || res.is_present)
+        && !res.is_dedicated_vram
+        && res.target != PipeTextureTarget::Buffer
+        && !dev.dirty_aperture_resources.contains(&res_ptr)
+    {
+        dev.dirty_aperture_resources.push(res_ptr);
+    }
+}
+
+#[inline]
+unsafe fn mark_active_rtvs_dirty_for_aperture(dev: &mut UmdDevice) {
+    if dev.active_rtv_handles.is_empty() {
+        return;
+    }
+    let mut ptrs = Vec::with_capacity(dev.active_rtv_handles.len());
+    for &h in &dev.active_rtv_handles {
+        if let Some(&p) = dev.rtv_resources.get(&h) {
+            ptrs.push(p);
+        }
+    }
+    for p in ptrs {
+        mark_resource_dirty_for_aperture(dev, p);
+    }
+}
+
+/// Flushes VirGL commands and synchronizes any dirty shared/present Aperture surfaces so
+/// `IDXGIKeyedMutex::ReleaseSync()`, DComp, WARP DWM, and `RdpIdd.dll` observe fresh pixels.
+unsafe fn flush_and_sync_dirty_aperture(dev: &mut UmdDevice) {
+    let _ = dev.flush();
+    if dev.dirty_aperture_resources.is_empty() {
+        return;
+    }
+    let pending: Vec<*mut UmdResource> = core::mem::take(&mut dev.dirty_aperture_resources);
+    for res_ptr in pending {
+        if !res_ptr.is_null() {
+            sync_virgl_to_aperture_via_lock2(dev, &mut *res_ptr, None);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1428,6 +1499,8 @@ unsafe extern "system" fn umd_create_device(
                 hw_protection_enabled: false,
                 shaders: BTreeMap::new(),
                 surfaces: BTreeMap::new(),
+                rtv_resources: BTreeMap::new(),
+                dirty_aperture_resources: Vec::new(),
                 srv_metas: BTreeMap::new(),
                 uav_metas: BTreeMap::new(),
                 resources: Vec::new(),
@@ -1875,7 +1948,15 @@ unsafe extern "system" fn dxgi_present(args: *mut DXGI_DDI_ARG_PRESENT) -> HRESU
 
         // Snapshot destination metadata first so we never hold two `&mut UmdResource` aliases.
         let dst_info = if p.hDstResource != 0 {
-            get_res(h_dst).map(|d| (d.km_alloc_handle, d.host_res_id, d.width, d.height, d.is_primary))
+            get_res(h_dst).map(|d| {
+                (
+                    d.km_alloc_handle,
+                    d.host_res_id,
+                    d.width,
+                    d.height,
+                    d.is_scanout_primary,
+                )
+            })
         } else {
             None
         };
@@ -1920,7 +2001,6 @@ unsafe extern "system" fn dxgi_present(args: *mut DXGI_DDI_ARG_PRESENT) -> HRESU
         }
 
         if let Some(src) = get_res(h_src) {
-            let mut presented_via_cb = false;
             if !dev.dxgi_callbacks.is_null()
                 && !dev.h_rt_device.is_null()
                 && !p.pDXGIContext.is_null()
@@ -1933,9 +2013,7 @@ unsafe extern "system" fn dxgi_present(args: *mut DXGI_DDI_ARG_PRESENT) -> HRESU
                     present_cb.pDXGIContext = p.pDXGIContext;
                     present_cb.hContext = dev.h_kmt_context;
                     let hr = present_cb_fn(dev.h_rt_device, &mut present_cb);
-                    if hr == S_OK {
-                        presented_via_cb = true;
-                    } else if umd_trace_enabled() {
+                    if hr != S_OK && umd_trace_enabled() {
                         eprintln!(
                             "[viogpu3d_umd] pfnPresentCb returned 0x{:08X} (src_km={} dst_km={} hCtx={:p})",
                             hr as u32, src.km_alloc_handle, dst_km_alloc, dev.h_kmt_context
@@ -1951,7 +2029,7 @@ unsafe extern "system" fn dxgi_present(args: *mut DXGI_DDI_ARG_PRESENT) -> HRESU
                     src.host_res_id,
                     src.width.max(1),
                     src.height.max(1),
-                    !presented_via_cb || src.is_primary,
+                    src.is_scanout_primary,
                 ),
             };
             if should_flush && flush_id != 0 {
@@ -2112,7 +2190,15 @@ unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRE
             pDrvPrivate: p.hDstResource as PVOID,
         };
         let dst_info = if p.hDstResource != 0 {
-            get_res(h_dst).map(|d| (d.km_alloc_handle, d.host_res_id, d.width, d.height, d.is_primary))
+            get_res(h_dst).map(|d| {
+                (
+                    d.km_alloc_handle,
+                    d.host_res_id,
+                    d.width,
+                    d.height,
+                    d.is_scanout_primary,
+                )
+            })
         } else {
             None
         };
@@ -2203,7 +2289,6 @@ unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRE
         }
 
         if let Some(src) = get_res(h_src) {
-            let mut presented_via_cb = false;
             if !dev.dxgi_callbacks.is_null()
                 && !dev.h_rt_device.is_null()
                 && !p.pDXGIContext.is_null()
@@ -2215,9 +2300,7 @@ unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRE
                     present_cb.hDstAllocation = dst_km_alloc;
                     present_cb.pDXGIContext = p.pDXGIContext;
                     present_cb.hContext = dev.h_kmt_context;
-                    if present_cb_fn(dev.h_rt_device, &mut present_cb) == S_OK {
-                        presented_via_cb = true;
-                    }
+                    let _ = present_cb_fn(dev.h_rt_device, &mut present_cb);
                 }
             }
             let (flush_id, flush_w, flush_h, should_flush) = match dst_info {
@@ -2228,7 +2311,7 @@ unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRE
                     src.host_res_id,
                     src.width.max(1),
                     src.height.max(1),
-                    !presented_via_cb || src.is_primary,
+                    src.is_scanout_primary,
                 ),
             };
             if should_flush && flush_id != 0 {
@@ -2674,7 +2757,7 @@ unsafe extern "system" fn umd_create_resource(
     // Register shareable, presentable, remote (RDP), cross-adapter, restricted, or primary surfaces
     // with `dxgkrnl.sys` via `pfnAllocateCb` so `IDXGIResource::GetSharedHandle`, NT shared handles,
     // cross-process `OpenResource`, and `DXGI_DDI_BASE_CALLBACKS::pfnPresentCb` work seamlessly.
-    let is_present = (desc.BindFlags & D3D10_DDI_BIND_PRESENT) != 0;
+    let is_present = (desc.BindFlags & D3D10_DDI_BIND_PRESENT) != 0 || is_primary;
     let is_shared = (desc.MiscFlags
         & (D3D10_DDI_RESOURCE_MISC_SHARED
             | D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT
@@ -2719,7 +2802,7 @@ unsafe extern "system" fn umd_create_resource(
                 mip_levels: desc.MipLevels.max(1),
                 sample_count: desc.SampleDesc.Count,
                 pitch: row_pitch,
-                is_primary: u32::from(is_primary),
+                is_primary: u32::from(mandatory_scanout),
                 is_3d: 1,
                 is_blob: 0,
                 blob_mem: 0,
@@ -2853,8 +2936,10 @@ unsafe extern "system" fn umd_create_resource(
         gpu_va_size: 0,
         is_resident: false,
         hw_protected: false,
-        is_primary,
+        is_scanout_primary: mandatory_scanout,
+        is_present,
         is_shared,
+        aperture_synced_once: false,
         dimension: desc.ResourceDimension,
         target,
         raw_dxgi_format: desc.Format,
@@ -3101,8 +3186,10 @@ unsafe extern "system" fn umd_open_resource(
         gpu_va_size: 0,
         is_resident: false,
         hw_protected: false,
-        is_primary,
+        is_scanout_primary: is_primary,
+        is_present: true,
         is_shared: true,
+        aperture_synced_once: false,
         dimension,
         target,
         raw_dxgi_format: dxgi_format as u32,
@@ -3145,6 +3232,8 @@ unsafe extern "system" fn umd_destroy_resource(
         let res = Box::from_raw(ptr);
         *slot = core::ptr::null_mut();
         if let Some(dev) = get_dev(h_dev) {
+            dev.dirty_aperture_resources.retain(|&p| p != ptr);
+            dev.rtv_resources.retain(|_, &mut p| p != ptr);
             if res.host_res_id != 0 {
                 let _ = dev.flush();
                 if res.kmd_owns_host_res {
@@ -3715,6 +3804,7 @@ unsafe extern "system" fn umd_resource_copy(
     if copy_len > 0 {
         dst.shadow[..copy_len].copy_from_slice(&src.shadow[..copy_len]);
     }
+    mark_resource_dirty_for_aperture(dev, dst as *mut UmdResource);
 }
 
 unsafe extern "system" fn umd_resource_resolve_subresource(
@@ -3771,6 +3861,7 @@ unsafe extern "system" fn umd_resource_resolve_subresource(
         src_h: h,
         src_d: 1,
     });
+    mark_resource_dirty_for_aperture(dev, dst as *mut UmdResource);
 }
 
 unsafe extern "system" fn umd_resource_copy_region(
@@ -3879,6 +3970,7 @@ unsafe extern "system" fn umd_resource_copy_region(
                 d,
             );
         }
+        mark_resource_dirty_for_aperture(dev, dst as *mut UmdResource);
     }
 }
 
@@ -4000,6 +4092,7 @@ unsafe extern "system" fn umd_create_render_target_view(
                 last_layer as u16,
             );
             dev.surfaces.insert(handle, res.host_res_id);
+            dev.rtv_resources.insert(handle, res as *mut UmdResource);
             write_handle_u32(h_rtv.pDrvPrivate, handle);
             return;
         }
@@ -4016,6 +4109,7 @@ unsafe extern "system" fn umd_destroy_render_target_view(
         if let Some(dev) = get_dev(h_dev) {
             dev.encoder.destroy_object(VirglObjectType::Surface, handle);
             dev.surfaces.remove(&handle);
+            dev.rtv_resources.remove(&handle);
         }
         write_handle_u32(h_rtv.pDrvPrivate, 0);
     }
@@ -5424,6 +5518,7 @@ unsafe extern "system" fn umd_cs_set_shader_with_ifaces(
 unsafe extern "system" fn umd_draw(h_dev: D3D10DDI_HDEVICE, count: UINT, start: UINT) {
     if let Some(dev) = get_dev(h_dev) {
         dev.draw(count, start);
+        mark_active_rtvs_dirty_for_aperture(dev);
     }
 }
 
@@ -5435,6 +5530,7 @@ unsafe extern "system" fn umd_draw_indexed(
 ) {
     if let Some(dev) = get_dev(h_dev) {
         dev.draw_indexed(index_count, start_index, base_vertex);
+        mark_active_rtvs_dirty_for_aperture(dev);
     }
 }
 
@@ -5447,6 +5543,7 @@ unsafe extern "system" fn umd_draw_instanced(
 ) {
     if let Some(dev) = get_dev(h_dev) {
         dev.draw_instanced(vtx_per_inst, inst_count, start_vtx, start_inst);
+        mark_active_rtvs_dirty_for_aperture(dev);
     }
 }
 
@@ -5470,6 +5567,7 @@ unsafe extern "system" fn umd_draw_indexed_instanced(
             start_instance: start_inst,
             ..VirglDrawVbo::default()
         });
+        mark_active_rtvs_dirty_for_aperture(dev);
     }
 }
 
@@ -5637,6 +5735,9 @@ unsafe extern "system" fn umd_set_scissor_rects(
 
 unsafe fn clear_specific_rtv(dev: &mut UmdDevice, rtv_handle: u32, rgba: [f32; 4]) {
     if rtv_handle != 0 {
+        if let Some(&res_ptr) = dev.rtv_resources.get(&rtv_handle) {
+            mark_resource_dirty_for_aperture(dev, res_ptr);
+        }
         if let Some(slot) = dev.active_rtv_handles.iter().position(|&h| h == rtv_handle) {
             let mask = PipeClearFlags::COLOR0 << (slot as u32);
             dev.encoder.clear(mask, rgba, 1.0, 0);
@@ -5692,13 +5793,13 @@ unsafe extern "system" fn umd_clear_dsv(
 
 unsafe extern "system" fn umd_flush(h_dev: D3D10DDI_HDEVICE) {
     if let Some(dev) = get_dev(h_dev) {
-        let _ = dev.flush();
+        flush_and_sync_dirty_aperture(dev);
     }
 }
 
 unsafe extern "system" fn umd_flush_11_1(h_dev: D3D10DDI_HDEVICE, _flush_flags: UINT) -> BOOL {
     if let Some(dev) = get_dev(h_dev) {
-        let _ = dev.flush();
+        flush_and_sync_dirty_aperture(dev);
     }
     1
 }
@@ -5709,7 +5810,7 @@ unsafe extern "system" fn umd_flush_wddm2_0(
     _flush_flags: UINT,
 ) -> BOOL {
     if let Some(dev) = get_dev(h_dev) {
-        let _ = dev.flush();
+        flush_and_sync_dirty_aperture(dev);
     }
     1
 }
