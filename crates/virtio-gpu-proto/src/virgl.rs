@@ -458,6 +458,24 @@ impl Default for VirglDrawVbo {
     }
 }
 
+/// Shader storage buffer binding entry (`VIRGL_CCMD_SET_SHADER_BUFFERS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VirglShaderBuffer {
+    pub offset: u32,
+    pub length: u32,
+    pub res_handle: u32,
+}
+
+/// Shader image / UAV binding entry (`VIRGL_CCMD_SET_SHADER_IMAGES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirglShaderImage {
+    pub format: PipeFormat,
+    pub access: u32,
+    pub layer_offset: u32,
+    pub level_size: u32,
+    pub res_handle: u32,
+}
+
 /// 3D Blit parameters (`VIRGL_CCMD_BLIT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VirglBlitInfo {
@@ -1233,6 +1251,85 @@ impl VirglEncoder {
             }
             self.dwords.push(u32::from_le_bytes(word));
         }
+    }
+
+    /// `VIRGL_CCMD_SET_SHADER_BUFFERS` (SSBO / Buffer UAV binding).
+    pub fn set_shader_buffers(
+        &mut self,
+        shader_type: PipeShaderType,
+        start_slot: u32,
+        buffers: &[VirglShaderBuffer],
+    ) {
+        let payload_len = (2 + buffers.len() * 3) as u16;
+        self.dwords.push(virgl_cmd0(
+            VirglCmd::SetShaderBuffers,
+            VirglObjectType::Null,
+            payload_len,
+        ));
+        self.dwords.push(shader_type as u32);
+        self.dwords.push(start_slot);
+        for b in buffers {
+            self.dwords.push(b.offset);
+            self.dwords.push(b.length);
+            self.dwords.push(b.res_handle);
+        }
+    }
+
+    /// `VIRGL_CCMD_SET_SHADER_IMAGES` (RWTexture / Image UAV binding).
+    pub fn set_shader_images(
+        &mut self,
+        shader_type: PipeShaderType,
+        start_slot: u32,
+        images: &[VirglShaderImage],
+    ) {
+        let payload_len = (2 + images.len() * 5) as u16;
+        self.dwords.push(virgl_cmd0(
+            VirglCmd::SetShaderImages,
+            VirglObjectType::Null,
+            payload_len,
+        ));
+        self.dwords.push(shader_type as u32);
+        self.dwords.push(start_slot);
+        for img in images {
+            self.dwords.push(img.format as u32);
+            self.dwords.push(img.access);
+            self.dwords.push(img.layer_offset);
+            self.dwords.push(img.level_size);
+            self.dwords.push(img.res_handle);
+        }
+    }
+
+    /// `VIRGL_CCMD_CLEAR_TEXTURE` (Clear texture/UAV region to raw 4x32-bit pattern).
+    #[allow(clippy::too_many_arguments)]
+    pub fn clear_texture(
+        &mut self,
+        res_handle: u32,
+        level: u32,
+        x: u32,
+        y: u32,
+        z: u32,
+        w: u32,
+        h: u32,
+        d: u32,
+        clear_words: [u32; 4],
+    ) {
+        self.dwords.push(virgl_cmd0(
+            VirglCmd::ClearTexture,
+            VirglObjectType::Null,
+            12,
+        ));
+        self.dwords.push(res_handle);
+        self.dwords.push(level);
+        self.dwords.push(x);
+        self.dwords.push(y);
+        self.dwords.push(z);
+        self.dwords.push(w);
+        self.dwords.push(h);
+        self.dwords.push(d);
+        self.dwords.push(clear_words[0]);
+        self.dwords.push(clear_words[1]);
+        self.dwords.push(clear_words[2]);
+        self.dwords.push(clear_words[3]);
     }
 
     /// `VIRGL_CCMD_LAUNCH_GRID` (Compute Shader Dispatch)

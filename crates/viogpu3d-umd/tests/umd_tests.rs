@@ -1957,4 +1957,139 @@ fn test_virgl_chunked_large_shader_encoding() {
     assert!(saw_cont_bit, "Continuation chunks must set VIRGL_OBJ_SHADER_OFFSET_CONT");
 }
 
+#[test]
+fn test_gen_mips_compute_uav_and_subresource_map_ddi() {
+    use wddm_sys::nt::{PVOID, UINT};
+    use wddm_sys::umd::*;
+
+    let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
+    let mut open_args = D3D10DDIARG_OPENADAPTER {
+        hRTAdapter: D3D10DDI_HRTADAPTER::default(),
+        hAdapter: D3D10DDI_HADAPTER::default(),
+        Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
+        Version: (9 << 16) | 4,
+        pAdapterCallbacks: core::ptr::null(),
+        pAdapterFuncs_2: &mut adapter_funcs,
+    };
+    assert_eq!(unsafe { OpenAdapter10_2(&mut open_args) }, S_OK);
+
+    let dev_sz = unsafe {
+        (adapter_funcs.pfnCalcPrivateDeviceSize.unwrap())(
+            open_args.hAdapter,
+            &D3D10DDIARG_CALCPRIVATEDEVICESIZE {
+                Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
+                Version: (9 << 16) | 4,
+                Flags: 0,
+            },
+        )
+    };
+    let mut dev_slot = vec![0u8; dev_sz];
+    let mut dev_funcs = D3DWDDM2_0DDI_DEVICEFUNCS::default();
+    let mut dxgi_funcs: DXGI1_4_DDI_BASE_FUNCTIONS = unsafe { core::mem::zeroed() };
+    let mut create_dev = D3D10DDIARG_CREATEDEVICE {
+        hRTDevice: D3D10DDI_HRTDEVICE::default(),
+        Interface: D3DWDDM2_0_DDI_INTERFACE_VERSION,
+        Version: (9 << 16) | 4,
+        pKTCallbacks: core::ptr::null(),
+        p11DeviceFuncs: &mut dev_funcs.base.base.base,
+        hDrvDevice: D3D10DDI_HDEVICE {
+            pDrvPrivate: dev_slot.as_mut_ptr() as PVOID,
+        },
+        DXGIBaseDDI: DXGI_DDI_BASE_ARGS {
+            pDXGIBaseCallbacks: core::ptr::null(),
+            pDXGIDDIBaseFunctions: &mut dxgi_funcs.base1_3.base,
+        },
+        hRTCoreLayer: D3D10DDI_HRTCORELAYER::default(),
+        p11UMCallbacks: core::ptr::null(),
+        Flags: 0,
+        ppfnRetrieveSubObject: core::ptr::null_mut(),
+    };
+    assert_eq!(
+        unsafe { (adapter_funcs.pfnCreateDevice.unwrap())(open_args.hAdapter, &mut create_dev) },
+        S_OK
+    );
+
+    let h_dev = create_dev.hDrvDevice;
+    let f = &dev_funcs.base.base.base;
+    // Verify GenMips, UAV clear/bind, and GS/HS/DS stage bindings are all wired to real functions
+    assert_ne!(f.pfnGenMips, core::ptr::null_mut());
+    assert_ne!(f.pfnCsSetUnorderedAccessViews, core::ptr::null_mut());
+    assert_ne!(f.pfnClearUnorderedAccessViewUint, core::ptr::null_mut());
+    assert_ne!(f.pfnClearUnorderedAccessViewFloat, core::ptr::null_mut());
+    assert_ne!(f.pfnGsSetShaderResources, core::ptr::null_mut());
+    assert_ne!(f.pfnHsSetShaderResources, core::ptr::null_mut());
+    assert_ne!(f.pfnDsSetShaderResources, core::ptr::null_mut());
+
+    // Create a 32x32 4-mip Texture2D and verify Map(subresource=1) returns 16x16 mip row pitch (64 B)
+    let calc_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, PVOID) -> usize =
+        unsafe { core::mem::transmute(f.pfnCalcPrivateResourceSize) };
+    let create_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D11DDIARG_CREATERESOURCE,
+        D3D10DDI_HRESOURCE,
+        D3D10DDI_HRTRESOURCE,
+    ) = unsafe { core::mem::transmute(f.pfnCreateResource) };
+    let map_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        D3D10DDI_HRESOURCE,
+        UINT,
+        UINT,
+        UINT,
+        *mut D3D10DDI_MAPPED_SUBRESOURCE,
+    ) = unsafe { core::mem::transmute(f.pfnResourceMap) };
+    let unmap_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT) =
+        unsafe { core::mem::transmute(f.pfnResourceUnmap) };
+    let destroy_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE) =
+        unsafe { core::mem::transmute(f.pfnDestroyResource) };
+
+    let res_sz = unsafe { calc_res(h_dev, core::ptr::null_mut()) };
+    let mut tex_slot = vec![0u8; res_sz];
+    let h_tex = D3D10DDI_HRESOURCE {
+        pDrvPrivate: tex_slot.as_mut_ptr() as PVOID,
+    };
+    let mip0 = D3D10DDI_MIPINFO {
+        TexelWidth: 32,
+        TexelHeight: 32,
+        TexelDepth: 1,
+        PhysicalWidth: 32,
+        PhysicalHeight: 32,
+        PhysicalDepth: 1,
+    };
+    let cr = D3D11DDIARG_CREATERESOURCE {
+        pMipInfoList: &mip0,
+        pInitialDataUP: core::ptr::null(),
+        ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+        Usage: 3, // STAGING
+        BindFlags: D3D10_DDI_BIND_SHADER_RESOURCE | D3D10_DDI_BIND_RENDER_TARGET,
+        MapFlags: 0,
+        MiscFlags: 0,
+        Format: 87, // B8G8R8A8_UNORM
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        MipLevels: 4,
+        ArraySize: 1,
+        pPrimaryDesc: core::ptr::null_mut(),
+        ByteStride: 0,
+        DecoderBufferType: 0,
+        TextureLayout: 0,
+    };
+    unsafe { create_res(h_dev, &cr, h_tex, D3D10DDI_HRTRESOURCE::default()) };
+
+    let mut mapped = D3D10DDI_MAPPED_SUBRESOURCE {
+        pData: core::ptr::null_mut(),
+        RowPitch: 0,
+        DepthPitch: 0,
+    };
+    unsafe { map_res(h_dev, h_tex, 1, D3D10_DDI_MAP_WRITE, 0, &mut mapped) };
+    assert!(!mapped.pData.is_null());
+    assert_eq!(mapped.RowPitch, 16 * 4, "Mip 1 of 32x32 BGRA8 must have RowPitch=64");
+    assert_eq!(mapped.DepthPitch, 16 * 16 * 4);
+    unsafe { unmap_res(h_dev, h_tex, 1) };
+
+    unsafe {
+        destroy_res(h_dev, h_tex);
+        (f.pfnDestroyDevice.unwrap())(h_dev);
+        assert_eq!((adapter_funcs.pfnCloseAdapter.unwrap())(open_args.hAdapter), S_OK);
+    }
+}
+
 
