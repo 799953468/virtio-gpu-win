@@ -536,3 +536,34 @@ fn test_4k_scatter_gather_backing_and_chunked_strip_transfer() {
     escape_destroy_resource(&mut transport, e_ctx, e_res).expect("destroy 4K escape tex");
     escape_destroy_context(&mut transport, e_ctx).expect("destroy e_ctx");
 }
+
+#[test]
+fn test_virtqueue_auto_drain_prevents_ring_full_under_burst_load() {
+    let bus = QemuVirtioGpuBus::new();
+    let mut gpu = VirtioGpuDevice::init(bus).expect("init device");
+    let res_id = gpu.create_resource_2d(1, 1280, 720).expect("create 2d");
+    let rect = virtio_gpu_proto::gpu::VirtioGpuRect {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 720,
+    };
+
+    // Submit 200 consecutive async flushes (> 128 max pairs in a 256-entry ring) without
+    // manually calling `process_completed_queues()`: auto-drain before push must prevent RingFull.
+    let mut last_fence = 0u64;
+    for _ in 0..200 {
+        last_fence = gpu
+            .resource_flush(res_id, rect)
+            .expect("burst resource_flush must auto-drain controlq");
+    }
+    assert!(gpu.wait_fence(last_fence, 100));
+
+    // Also burst cursor moves (> 128) to confirm cursorq auto-drains cleanly.
+    for i in 0..160u32 {
+        gpu.move_or_update_cursor(false, 0, 0, i, i, 0, 0)
+            .expect("burst cursor move must auto-drain cursorq");
+    }
+
+    gpu.destroy_resource(res_id).expect("destroy 2d");
+}

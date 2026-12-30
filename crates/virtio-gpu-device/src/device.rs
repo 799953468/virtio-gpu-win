@@ -628,6 +628,10 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         extra_bytes: Option<&[u8]>,
         resp_len: usize,
     ) -> Result<Vec<u8>, DeviceError> {
+        // Reclaim any already-completed async descriptors first so `controlq` never fills up
+        // when interrupts are delayed or coalesced under heavy 3D / RDP workload.
+        let _ = self.process_completed_queues();
+
         let total_cmd = cmd_bytes.len() + extra_bytes.map_or(0, |b| b.len());
         let cmd_alloc_needed = total_cmd > self.sync_cmd_dma.size;
         let cmd_dma = if cmd_alloc_needed {
@@ -755,8 +759,14 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         extra_bytes: Option<&[u8]>,
         wddm_submission_fence: Option<u32>,
     ) -> Result<u64, DeviceError> {
+        let _ = self.process_completed_queues();
+
         let fence_id = self.next_fence_id;
         self.next_fence_id += 1;
+
+        // Reclaim any already-completed async descriptors first so `controlq` never fills up
+        // when interrupts are delayed or coalesced under heavy 3D / RDP workload.
+        let _ = self.process_completed_queues();
 
         let total_cmd = cmd_bytes.len() + extra_bytes.map_or(0, |b| b.len());
         let cmd_dma = self.bus.alloc_dma(total_cmd.max(64))?;
@@ -1540,6 +1550,8 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             hot_y,
             padding: 0,
         };
+
+        while self.cursorq.pop_used().is_some() {}
 
         let dma = self.cursor_cmd_dma;
         unsafe {

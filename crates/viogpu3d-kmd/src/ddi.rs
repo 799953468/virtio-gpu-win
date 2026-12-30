@@ -1,7 +1,6 @@
 //! Complete WDDM 2.0 (`0x5023`) Display Miniport DDI implementation for VirtIO-GPU 3D.
 
 use alloc::boxed::Box;
-use alloc::vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
@@ -35,9 +34,16 @@ pub struct ViogpuAdapter {
     pub pending_vsync_dirty: AtomicBool,
     pub pending_fence_dirty: AtomicBool,
     pub pending_fence_id: AtomicU32,
+    pub pending_node_ordinal: AtomicU32,
+    pub pending_engine_ordinal: AtomicU32,
     pub last_completed_fence: AtomicU32,
     pub last_primary_address: AtomicU64,
     pub last_submitted_fence: AtomicU32,
+    /// Last PCI/MSI-X message number observed in `DxgkDdiInterruptRoutine` (for `DxgkCbSynchronizeExecution`).
+    pub irq_message_number: AtomicU32,
+    /// Last non-zero NTSTATUS returned by `DxgkCbSynchronizeExecution` (0 = all succeeded).
+    pub sync_exec_err: AtomicU32,
+    pub flushed_sync_err: AtomicU32,
     /// Lock-free pending scanout update queued from DIRQL (`DxgkDdiSetVidPnSourceAddress` /
     /// `DxgkDdiSetVidPnSourceVisibility`) and drained safely at `DISPATCH_LEVEL` in `DxgkDdiDpcRoutine`.
     pub pending_scanout_dirty: AtomicBool,
@@ -51,6 +57,7 @@ pub struct ViogpuAdapter {
     pub qai_mask: AtomicU32,
     /// Bitmask of post-StartDevice DDIs invoked by `dxgkrnl.sys` (telemetry).
     pub ddi_mask: AtomicU32,
+    pub flushed_ddi_mask: AtomicU32,
     /// Packed diagnostic sizes: `(phys_caps_size << 16) | driver_caps_size`.
     pub qai_sizes: AtomicU32,
 }
@@ -190,13 +197,36 @@ const DIAG_QAI_SZ: [u16; 10] = [
     b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'Q' as u16, b'a' as u16, b'i' as u16,
     b'S' as u16, b'z' as u16, 0,
 ];
+const DIAG_SYNC: [u16; 9] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'S' as u16, b'y' as u16, b'n' as u16,
+    b'c' as u16, 0,
+];
+const DIAG_LAST_DDI: [u16; 12] = [
+    b'D' as u16, b'i' as u16, b'a' as u16, b'g' as u16, b'L' as u16, b'a' as u16, b's' as u16,
+    b't' as u16, b'D' as u16, b'd' as u16, b'i' as u16, 0,
+];
 
+/// Records a bit in `adapter.ddi_mask` and flushes any newly accumulated bits (including bits
+/// set atomically at DISPATCH_LEVEL / DIRQL) to the registry. MUST only be called at PASSIVE_LEVEL.
 #[inline]
 unsafe fn record_ddi_bit(adapter: &ViogpuAdapter, bit: u32) {
-    let prev = adapter.ddi_mask.fetch_or(bit, Ordering::AcqRel);
-    if (prev & bit) == 0 {
-        kdiag_u32(&DIAG_DDI, prev | bit);
+    let cur = adapter.ddi_mask.fetch_or(bit, Ordering::AcqRel) | bit;
+    let flushed = adapter.flushed_ddi_mask.load(Ordering::Acquire);
+    if cur != flushed {
+        adapter.flushed_ddi_mask.store(cur, Ordering::Release);
+        kdiag_u32(&DIAG_DDI, cur);
     }
+    let sync_err = adapter.sync_exec_err.load(Ordering::Acquire);
+    if sync_err != 0 && adapter.flushed_sync_err.load(Ordering::Acquire) != sync_err {
+        adapter.flushed_sync_err.store(sync_err, Ordering::Release);
+        kdiag_u32(&DIAG_SYNC, sync_err);
+    }
+}
+
+/// Records an atomic telemetry bit safely from any IRQL (DISPATCH_LEVEL / DIRQL) without registry I/O.
+#[inline]
+fn mark_ddi_bit_atomic(adapter: &ViogpuAdapter, bit: u32) {
+    adapter.ddi_mask.fetch_or(bit, Ordering::AcqRel);
 }
 
 /// Registers all WDDM 2.0 DDI callbacks with `dxgkrnl.sys` via `DxgkInitialize`.
@@ -214,6 +244,8 @@ pub unsafe fn driver_entry(
     kdiag_u32(&DIAG_QAI, 0);
     kdiag_u32(&DIAG_DDI, 0);
     kdiag_u32(&DIAG_QAI_SZ, 0);
+    kdiag_u32(&DIAG_SYNC, 0);
+    kdiag_u32(&DIAG_LAST_DDI, 0);
 
     let mut init = Box::new(DRIVER_INITIALIZATION_DATA::default());
     init.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
@@ -326,9 +358,14 @@ unsafe extern "system" fn ddi_add_device(
         pending_vsync_dirty: AtomicBool::new(false),
         pending_fence_dirty: AtomicBool::new(false),
         pending_fence_id: AtomicU32::new(0),
+        pending_node_ordinal: AtomicU32::new(0),
+        pending_engine_ordinal: AtomicU32::new(0),
         last_completed_fence: AtomicU32::new(0),
         last_primary_address: AtomicU64::new(0),
         last_submitted_fence: AtomicU32::new(0),
+        irq_message_number: AtomicU32::new(0),
+        sync_exec_err: AtomicU32::new(0),
+        flushed_sync_err: AtomicU32::new(0),
         pending_scanout_dirty: AtomicBool::new(false),
         pending_scanout_id: AtomicU32::new(0),
         pending_scanout_res_id: AtomicU32::new(0),
@@ -338,6 +375,7 @@ unsafe extern "system" fn ddi_add_device(
         cursor_visible: false,
         qai_mask: AtomicU32::new(0),
         ddi_mask: AtomicU32::new(0),
+        flushed_ddi_mask: AtomicU32::new(0),
         qai_sizes: AtomicU32::new(0),
     });
     KeInitializeSpinLock(&mut adapter.lock);
@@ -502,12 +540,13 @@ unsafe extern "system" fn ddi_dispatch_io_request(
 
 unsafe extern "system" fn ddi_interrupt_routine(
     miniport_device_context: PVOID,
-    _message_number: ULONG,
+    message_number: ULONG,
 ) -> BOOLEAN {
     if miniport_device_context.is_null() {
         return 0;
     }
     let adapter = &*(miniport_device_context as *const ViogpuAdapter);
+    adapter.irq_message_number.store(message_number, Ordering::Relaxed);
     let isr_ptr = adapter.isr_mmio_va.load(Ordering::Acquire);
     if isr_ptr.is_null() {
         return 0;
@@ -538,6 +577,65 @@ unsafe extern "system" fn sync_notify_interrupt_cb(context: PVOID) -> BOOLEAN {
     1
 }
 
+/// Dispatches `DxgkCbNotifyInterrupt` at DIRQL via `DxgkCbSynchronizeExecution`, with automatic
+/// fallback to direct `DxgkCbNotifyInterrupt` if `DxgkCbSynchronizeExecution` returns an error
+/// (e.g., when QEMU PCIe exposes no legacy INTx / different MSI-X vector) so WDDM fences and
+/// VSync ticks are NEVER silently lost.
+unsafe fn dispatch_notify_interrupt(
+    adapter: &ViogpuAdapter,
+    data: DXGKARGCB_NOTIFY_INTERRUPT_DATA,
+) {
+    let mut delivered = false;
+    if let Some(sync_exec) = adapter.dxgk_interface.DxgkCbSynchronizeExecution {
+        let mut ctx = NotifyInterruptCtx {
+            dxgk_interface: &adapter.dxgk_interface,
+            data,
+        };
+        let mut ret: BOOLEAN = 0;
+        let msg_num = adapter.irq_message_number.load(Ordering::Relaxed);
+        let st = sync_exec(
+            adapter.dxgk_interface.DeviceHandle,
+            sync_notify_interrupt_cb,
+            (&mut ctx as *mut NotifyInterruptCtx) as PVOID,
+            msg_num,
+            &mut ret,
+        );
+        if st == STATUS_SUCCESS && ret != 0 {
+            delivered = true;
+            mark_ddi_bit_atomic(adapter, 1 << 20);
+        } else {
+            adapter.sync_exec_err.store(st as u32, Ordering::Release);
+            mark_ddi_bit_atomic(adapter, 1 << 21);
+        }
+    }
+    if !delivered {
+        if let Some(notify_int) = adapter.dxgk_interface.DxgkCbNotifyInterrupt {
+            notify_int(adapter.dxgk_interface.DeviceHandle, &data);
+        }
+    }
+}
+
+/// Advances `adapter.last_completed_fence` monotonically (32-bit wrap-safe) and returns `true`
+/// only when `fence_id` is strictly newer than the last notified fence.
+fn try_advance_completed_fence(adapter: &ViogpuAdapter, fence_id: u32) -> bool {
+    if fence_id == 0 {
+        return false;
+    }
+    loop {
+        let cur = adapter.last_completed_fence.load(Ordering::Acquire);
+        if cur != 0 && (fence_id.wrapping_sub(cur) as i32) <= 0 {
+            return false;
+        }
+        if adapter
+            .last_completed_fence
+            .compare_exchange_weak(cur, fence_id, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
 /// Safely invokes `DxgkCbNotifyInterrupt` at DIRQL via `DxgkCbSynchronizeExecution` as required
 /// by the WDK SAL contract (`_IRQL_requires_(HIGH_LEVEL)`).
 unsafe fn notify_dma_completed_at_dirql(
@@ -553,23 +651,7 @@ unsafe fn notify_dma_completed_at_dirql(
         NodeOrdinal: node_ordinal,
         EngineOrdinal: engine_ordinal,
     };
-
-    if let Some(sync_exec) = adapter.dxgk_interface.DxgkCbSynchronizeExecution {
-        let mut ctx = NotifyInterruptCtx {
-            dxgk_interface: &adapter.dxgk_interface,
-            data,
-        };
-        let mut ret: BOOLEAN = 0;
-        let _ = sync_exec(
-            adapter.dxgk_interface.DeviceHandle,
-            sync_notify_interrupt_cb,
-            (&mut ctx as *mut NotifyInterruptCtx) as PVOID,
-            0,
-            &mut ret,
-        );
-    } else if let Some(notify_int) = adapter.dxgk_interface.DxgkCbNotifyInterrupt {
-        notify_int(adapter.dxgk_interface.DeviceHandle, &data);
-    }
+    dispatch_notify_interrupt(adapter, data);
 }
 
 /// Safely signals a 60 Hz `DXGK_INTERRUPT_CRTC_VSYNC` interrupt at DIRQL so `dxgkrnl` retires
@@ -583,23 +665,7 @@ unsafe fn notify_vsync_at_dirql(adapter: &ViogpuAdapter, target_id: u32) {
         PhysicalAdapterMask: 1,
     };
     data.Flags = 1; // ValidPhysicalAdapterMask
-
-    if let Some(sync_exec) = adapter.dxgk_interface.DxgkCbSynchronizeExecution {
-        let mut ctx = NotifyInterruptCtx {
-            dxgk_interface: &adapter.dxgk_interface,
-            data,
-        };
-        let mut ret: BOOLEAN = 0;
-        let _ = sync_exec(
-            adapter.dxgk_interface.DeviceHandle,
-            sync_notify_interrupt_cb,
-            (&mut ctx as *mut NotifyInterruptCtx) as PVOID,
-            0,
-            &mut ret,
-        );
-    } else if let Some(notify_int) = adapter.dxgk_interface.DxgkCbNotifyInterrupt {
-        notify_int(adapter.dxgk_interface.DeviceHandle, &data);
-    }
+    dispatch_notify_interrupt(adapter, data);
 }
 
 unsafe extern "system" fn vsync_dpc_routine(
@@ -628,6 +694,7 @@ unsafe extern "system" fn ddi_dpc_routine(miniport_device_context: PVOID) {
         return;
     }
     let adapter = &mut *(miniport_device_context as *mut ViogpuAdapter);
+    mark_ddi_bit_atomic(adapter, 1 << 19);
     let completed = {
         let _guard = SpinLockGuard::acquire(&mut adapter.lock);
         match adapter.gpu.as_mut() {
@@ -662,21 +729,21 @@ unsafe extern "system" fn ddi_dpc_routine(miniport_device_context: PVOID) {
     let mut notified_any = false;
     for item in &completed {
         if let Some(wddm_fence) = item.wddm_submission_fence {
-            adapter
-                .last_completed_fence
-                .store(wddm_fence, Ordering::Release);
-            notify_dma_completed_at_dirql(adapter, wddm_fence, 0, 0);
-            notified_any = true;
+            if try_advance_completed_fence(adapter, wddm_fence) {
+                notify_dma_completed_at_dirql(adapter, wddm_fence, 0, 0);
+                notified_any = true;
+            }
         }
     }
 
     if adapter.pending_fence_dirty.swap(false, Ordering::AcqRel) {
         let fence_id = adapter.pending_fence_id.load(Ordering::Acquire);
-        adapter
-            .last_completed_fence
-            .store(fence_id, Ordering::Release);
-        notify_dma_completed_at_dirql(adapter, fence_id, 0, 0);
-        notified_any = true;
+        let node = adapter.pending_node_ordinal.load(Ordering::Acquire);
+        let engine = adapter.pending_engine_ordinal.load(Ordering::Acquire);
+        if try_advance_completed_fence(adapter, fence_id) {
+            notify_dma_completed_at_dirql(adapter, fence_id, node, engine);
+            notified_any = true;
+        }
     }
 
     if adapter.pending_vsync_dirty.swap(false, Ordering::AcqRel) {
@@ -887,8 +954,10 @@ unsafe extern "system" fn ddi_query_adapter_info(
             caps.FlipCaps = 0x17;
             // MultiEngineAware (0x1) | PreemptionAware (0x4) | NoDmaPatching (0x8) | CancelCommandAware (0x10)
             caps.SchedulingCaps = 0x1D;
-            // WDDM 2.0 requires GPU Virtual Addressing (VirtualAddressingSupported | GpuMmuSupported).
-            caps.MemoryManagementCaps = [0x0000_0060, 0];
+            // WDDM 2.0: CrossAdapterResource (0x10) | VirtualAddressingSupported (0x20) | GpuMmuSupported (0x40).
+            // CrossAdapterResource allows Microsoft Remote Display Adapter (RdpIdd.dll) to share
+            // surfaces directly with VirtIO-GPU 3D over the cache-coherent Aperture segment.
+            caps.MemoryManagementCaps = [0x0000_0070, 0];
             caps.GpuEngineTopology.NbAsymetricProcessingNodes = 1;
             caps.WDDMVersion = DXGKDDI_WDDMv2;
             caps.PreemptionCaps = [
@@ -1265,6 +1334,7 @@ unsafe extern "system" fn ddi_create_allocation(
     }
     let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
     record_ddi_bit(adapter, 1 << 7);
+    kdiag_u32(&DIAG_LAST_DDI, 0x0001_0003);
     let ca = &mut *args;
 
     for i in 0..(ca.NumAllocations as usize) {
@@ -1401,6 +1471,7 @@ unsafe extern "system" fn ddi_create_allocation(
         info.hAllocation = Box::into_raw(alloc) as HANDLE;
     }
 
+    kdiag_u32(&DIAG_LAST_DDI, 0x0002_0003);
     STATUS_SUCCESS
 }
 
@@ -1412,6 +1483,8 @@ unsafe extern "system" fn ddi_destroy_allocation(
         return STATUS_INVALID_PARAMETER;
     }
     let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
+    record_ddi_bit(adapter, 1 << 14);
+    kdiag_u32(&DIAG_LAST_DDI, 0x0001_0004);
     let da = &*args;
     for i in 0..(da.NumAllocations as usize) {
         let h_alloc = *da.pAllocationList.add(i);
@@ -1423,6 +1496,7 @@ unsafe extern "system" fn ddi_destroy_allocation(
             }
         }
     }
+    kdiag_u32(&DIAG_LAST_DDI, 0x0002_0004);
     STATUS_SUCCESS
 }
 
@@ -1579,9 +1653,12 @@ unsafe extern "system" fn ddi_release_swizzling_range(
 }
 
 unsafe extern "system" fn ddi_build_paging_buffer(
-    _h_adapter: HANDLE,
+    h_adapter: HANDLE,
     args: *mut DXGKARG_BUILDPAGINGBUFFER,
 ) -> NTSTATUS {
+    if !h_adapter.is_null() {
+        mark_ddi_bit_atomic(&*(h_adapter as *const ViogpuAdapter), 1 << 22);
+    }
     if args.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1647,6 +1724,7 @@ unsafe extern "system" fn ddi_submit_command(
         return STATUS_INVALID_PARAMETER;
     }
     let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
+    mark_ddi_bit_atomic(adapter, 1 << 17);
     let sub = &*args;
     adapter
         .last_submitted_fence
@@ -1679,6 +1757,12 @@ unsafe extern "system" fn ddi_submit_command(
     // defer completion to `DxgkDdiDpcRoutine` via `DxgkCbQueueDpc` — NEVER call
     // `DxgkCbNotifyDpc` synchronously inside `DxgkDdiSubmitCommand` (deadlocks `VidSch` lock).
     if !dispatched_to_hw {
+        adapter
+            .pending_node_ordinal
+            .store(sub.NodeOrdinal, Ordering::Release);
+        adapter
+            .pending_engine_ordinal
+            .store(sub.EngineOrdinal, Ordering::Release);
         adapter
             .pending_fence_id
             .store(sub.SubmissionFenceId, Ordering::Release);
@@ -1717,6 +1801,7 @@ unsafe extern "system" fn ddi_submit_command_virtual(
         return STATUS_INVALID_PARAMETER;
     }
     let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
+    mark_ddi_bit_atomic(adapter, 1 << 18);
     let sub = &*args;
     adapter
         .last_submitted_fence
@@ -1724,6 +1809,12 @@ unsafe extern "system" fn ddi_submit_command_virtual(
 
     // Defer virtual paging / no-op DMA completion to `DxgkDdiDpcRoutine` via `DxgkCbQueueDpc`
     // so `DxgkCbNotifyDpc` is NEVER invoked re-entrantly while `dxgmms2`/`VidSch` holds its lock.
+    adapter
+        .pending_node_ordinal
+        .store(sub.NodeOrdinal, Ordering::Release);
+    adapter
+        .pending_engine_ordinal
+        .store(sub.EngineOrdinal, Ordering::Release);
     adapter
         .pending_fence_id
         .store(sub.SubmissionFenceId, Ordering::Release);
@@ -1772,8 +1863,13 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
 
     // `dxgkrnl` may back `esc.pPrivateDriverData` in PagedPool! Copy to NonPagedPoolNx at
     // PASSIVE_LEVEL before ever acquiring `adapter.lock` (DISPATCH_LEVEL) so we NEVER fault
-    // on paged memory at DISPATCH_LEVEL (`IRQL_NOT_LESS_OR_EQUAL`).
-    let mut kernel_buf = vec![0u8; esc_len];
+    // on paged memory at DISPATCH_LEVEL (`IRQL_NOT_LESS_OR_EQUAL`), and use fallible allocation
+    // so pool exhaustion never triggers `kernel_panic`.
+    let mut kernel_buf = alloc::vec::Vec::new();
+    if kernel_buf.try_reserve_exact(esc_len).is_err() {
+        return STATUS_NO_MEMORY;
+    }
+    kernel_buf.resize(esc_len, 0);
     core::ptr::copy_nonoverlapping(
         esc.pPrivateDriverData as *const u8,
         kernel_buf.as_mut_ptr(),
@@ -1893,11 +1989,20 @@ unsafe extern "system" fn ddi_set_vidpn_source_address(
         return STATUS_INVALID_PARAMETER;
     }
     let adapter = &*(h_adapter as *const ViogpuAdapter);
+    mark_ddi_bit_atomic(adapter, 1 << 16);
     let sa = &*args;
     adapter
         .last_primary_address
         .store(sa.PrimaryAddress as u64, Ordering::Release);
+    if adapter.vsync_enabled.load(Ordering::Acquire) {
+        adapter.pending_vsync_dirty.store(true, Ordering::Release);
+    }
     if sa.hAllocation.is_null() {
+        if adapter.vsync_enabled.load(Ordering::Acquire) {
+            if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
+                queue_dpc(adapter.dxgk_interface.DeviceHandle);
+            }
+        }
         return STATUS_SUCCESS;
     }
     // DxgkDdiSetVidPnSourceAddress may be called at DIRQL (_IRQL_requires_max_(PROFILE_LEVEL - 1)).
@@ -1973,10 +2078,15 @@ unsafe extern "system" fn ddi_enum_vidpn_cofunc_modality(
         return STATUS_INVALID_PARAMETER;
     }
     let adapter = &*(h_adapter as *const ViogpuAdapter);
+    record_ddi_bit(adapter, 1 << 13);
+    kdiag_u32(&DIAG_LAST_DDI, 0x0001_0001);
     let enum_args = &*(args as *const DXGKARG_ENUMVIDPNCOFUNCMODALITY);
     let query_vidpn = match adapter.dxgk_interface.DxgkCbQueryVidPnInterface {
         Some(f) => f,
-        None => return STATUS_SUCCESS,
+        None => {
+            kdiag_u32(&DIAG_LAST_DDI, 0x0002_0001);
+            return STATUS_SUCCESS;
+        }
     };
 
     let mut vidpn_iface_ptr: *const DXGK_VIDPN_INTERFACE = core::ptr::null();
@@ -1986,13 +2096,17 @@ unsafe extern "system" fn ddi_enum_vidpn_cofunc_modality(
         &mut vidpn_iface_ptr,
     );
     if status != STATUS_SUCCESS || vidpn_iface_ptr.is_null() {
+        kdiag_u32(&DIAG_LAST_DDI, 0x0002_0001);
         return status;
     }
     let vidpn_iface = &*vidpn_iface_ptr;
 
     let get_topo = match vidpn_iface.pfnGetTopology {
         Some(f) => f,
-        None => return STATUS_SUCCESS,
+        None => {
+            kdiag_u32(&DIAG_LAST_DDI, 0x0002_0001);
+            return STATUS_SUCCESS;
+        }
     };
     let mut h_topo: HANDLE = core::ptr::null_mut();
     let mut topo_iface_ptr: *const DXGK_VIDPNTOPOLOGY_INTERFACE = core::ptr::null();
@@ -2002,6 +2116,7 @@ unsafe extern "system" fn ddi_enum_vidpn_cofunc_modality(
         &mut topo_iface_ptr,
     );
     if status != STATUS_SUCCESS || topo_iface_ptr.is_null() {
+        kdiag_u32(&DIAG_LAST_DDI, 0x0002_0001);
         return status;
     }
     let topo_iface = &*topo_iface_ptr;
@@ -2010,23 +2125,55 @@ unsafe extern "system" fn ddi_enum_vidpn_cofunc_modality(
         .gpu
         .as_ref()
         .map_or((1280u32, 720u32), |g| g.active_scanout_resolution());
-    let candidate_modes: [(u32, u32); 3] = [(pref_w.max(640), pref_h.max(480)), (1280, 720), (1024, 768)];
+    let candidate_modes: [(u32, u32); 5] = [
+        (pref_w.max(640), pref_h.max(480)),
+        (1920, 1080),
+        (1280, 800),
+        (1280, 720),
+        (1024, 768),
+    ];
 
     let first_fn = match topo_iface.pfnAcquireFirstPathInfo {
         Some(f) => f,
-        None => return STATUS_SUCCESS,
+        None => {
+            kdiag_u32(&DIAG_LAST_DDI, 0x0002_0001);
+            return STATUS_SUCCESS;
+        }
     };
     let next_fn = topo_iface.pfnAcquireNextPathInfo;
     let release_path_fn = topo_iface.pfnReleasePathInfo;
 
+    // Respect WDK `D3DKMDT_ENUMCOFUNCMODALITY_PIVOT_TYPE` rules:
+    //   1 = D3DKMDT_EPT_VIDPNSOURCE (do not modify EnumPivot.VidPnSourceId's source mode set)
+    //   2 = D3DKMDT_EPT_VIDPNTARGET (do not modify EnumPivot.VidPnTargetId's target mode set)
+    let pivot_type = enum_args.EnumPivotType;
+    let pivot_src = enum_args.EnumPivot[0];
+    let pivot_tgt = enum_args.EnumPivot[1];
+
     let mut path_ptr: *const D3DKMDT_VIDPN_PRESENT_PATH = core::ptr::null();
     let mut st = first_fn(h_topo, &mut path_ptr);
-    while st == STATUS_SUCCESS && !path_ptr.is_null() {
+    let mut guard = 0u32;
+    while st == STATUS_SUCCESS && !path_ptr.is_null() && guard < 64 {
+        guard += 1;
         let src_id = (*path_ptr).VidPnSourceId;
         let tgt_id = (*path_ptr).VidPnTargetId;
 
-        populate_source_mode_set(vidpn_iface, enum_args.hConstrainingVidPn, src_id, &candidate_modes);
-        populate_target_mode_set(vidpn_iface, enum_args.hConstrainingVidPn, tgt_id, &candidate_modes);
+        if !(pivot_type == 1 && pivot_src == src_id) {
+            populate_source_mode_set(
+                vidpn_iface,
+                enum_args.hConstrainingVidPn,
+                src_id,
+                &candidate_modes,
+            );
+        }
+        if !(pivot_type == 2 && pivot_tgt == tgt_id) {
+            populate_target_mode_set(
+                vidpn_iface,
+                enum_args.hConstrainingVidPn,
+                tgt_id,
+                &candidate_modes,
+            );
+        }
 
         let mut next_path: *const D3DKMDT_VIDPN_PRESENT_PATH = core::ptr::null();
         let next_st = match next_fn {
@@ -2043,6 +2190,7 @@ unsafe extern "system" fn ddi_enum_vidpn_cofunc_modality(
         st = next_st;
     }
 
+    kdiag_u32(&DIAG_LAST_DDI, 0x0002_0001);
     STATUS_SUCCESS
 }
 
@@ -2214,6 +2362,7 @@ unsafe fn populate_target_mode_set(
 unsafe extern "system" fn ddi_commit_vidpn(h_adapter: HANDLE, _args: PCVOID) -> NTSTATUS {
     if !h_adapter.is_null() {
         record_ddi_bit(&*(h_adapter as *const ViogpuAdapter), 1 << 10);
+        kdiag_u32(&DIAG_LAST_DDI, 0x0002_0002);
     }
     STATUS_SUCCESS
 }
@@ -2274,9 +2423,16 @@ unsafe extern "system" fn ddi_control_interrupt(
 ) -> NTSTATUS {
     if !h_adapter.is_null() {
         let adapter = &*(h_adapter as *const ViogpuAdapter);
+        record_ddi_bit(adapter, 1 << 15);
         if interrupt_type == interrupt_type::CRTC_VSYNC || interrupt_type == 5 || interrupt_type == 7
         {
             adapter.vsync_enabled.store(enable != 0, Ordering::Release);
+            if enable != 0 {
+                adapter.pending_vsync_dirty.store(true, Ordering::Release);
+                if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
+                    queue_dpc(adapter.dxgk_interface.DeviceHandle);
+                }
+            }
         }
     }
     STATUS_SUCCESS
@@ -2321,6 +2477,7 @@ unsafe extern "system" fn ddi_set_pointer_shape(
         return STATUS_INVALID_PARAMETER;
     }
     let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
+    kdiag_u32(&DIAG_LAST_DDI, 0x0001_0005);
     let shape = &*args;
     let _guard = SpinLockGuard::acquire(&mut adapter.lock);
     if let Some(gpu) = adapter.gpu.as_mut() {
@@ -2339,6 +2496,8 @@ unsafe extern "system" fn ddi_set_pointer_shape(
             shape.YHot,
         );
     }
+    drop(_guard);
+    kdiag_u32(&DIAG_LAST_DDI, 0x0002_0005);
     STATUS_SUCCESS
 }
 
