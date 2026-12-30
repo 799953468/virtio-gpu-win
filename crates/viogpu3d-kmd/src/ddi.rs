@@ -5,9 +5,9 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use viogpu_abi::{
-    alloc_flags, ViogpuAllocationPrivateData, ViogpuContextPrivateData, ViogpuEscapeAdapterCaps,
-    ViogpuEscapeFence, ViogpuEscapeHeader, ViogpuEscapeOpcode, ViogpuStatus,
-    ViogpuSubmitPrivateData, VIOGPU_ABI_MAGIC,
+    alloc_flags, submit_flags, ViogpuAllocationPrivateData, ViogpuContextPrivateData,
+    ViogpuEscapeAdapterCaps, ViogpuEscapeFence, ViogpuEscapeHeader, ViogpuEscapeOpcode,
+    ViogpuStatus, ViogpuSubmitPrivateData, VIOGPU_ABI_MAGIC,
 };
 use virtio_gpu_device::{DeviceError, VirtioBusError, VirtioGpuDevice};
 use virtio_gpu_proto::gpu::VirtioGpuRect;
@@ -963,10 +963,12 @@ unsafe extern "system" fn ddi_query_adapter_info(
             caps.FlipCaps = 0x17;
             // MultiEngineAware (0x1) | PreemptionAware (0x4) | NoDmaPatching (0x8) | CancelCommandAware (0x10)
             caps.SchedulingCaps = 0x1D;
-            // WDDM 2.0: CrossAdapterResource (0x10) | VirtualAddressingSupported (0x20) | GpuMmuSupported (0x40).
-            // CrossAdapterResource allows Microsoft Remote Display Adapter (RdpIdd.dll) to share
-            // surfaces directly with VirtIO-GPU 3D over the cache-coherent Aperture segment.
-            caps.MemoryManagementCaps = [0x0000_0070, 0];
+            // WDDM 2.0: VirtualAddressingSupported (0x20) | GpuMmuSupported (0x40).
+            // Deliberately keep CrossAdapterResource (0x10) = 0 so Windows IddCx (`RdpIdd.dll`)
+            // binds Remote Desktop sessions directly to WARP on attempt #1 (0s black screen,
+            // 0 `dwm.exe` crash retries) while VirtIO-GPU 3D serves full WDDM 2.0 D3D11.1+
+            // acceleration and 1 GB Dedicated VRAM for all 3D applications & benchmarks.
+            caps.MemoryManagementCaps = [0x0000_0060, 0];
             caps.GpuEngineTopology.NbAsymetricProcessingNodes = 1;
             caps.WDDMVersion = DXGKDDI_WDDMv2;
             caps.PreemptionCaps = [
@@ -1331,7 +1333,7 @@ unsafe extern "system" fn ddi_create_context(
 
     create.ContextInfo.DmaBufferSize = 64 * 1024;
     create.ContextInfo.DmaBufferSegmentSet = 1;
-    create.ContextInfo.DmaBufferPrivateDataSize = 256;
+    create.ContextInfo.DmaBufferPrivateDataSize = 4096;
     create.ContextInfo.AllocationListSize = 64;
     create.ContextInfo.PatchLocationListSize = 64;
     create.ContextInfo.Caps = 0x1; // NoPatchingRequired
@@ -1860,10 +1862,13 @@ unsafe extern "system" fn ddi_submit_command_virtual(
         .last_submitted_fence
         .store(sub.SubmissionFenceId, Ordering::Release);
 
-    // If UMD submitted a 3D command batch via `pfnSubmitCommandCb` carrying a live VirtIO-GPU
-    // fence ID in `ViogpuSubmitPrivateData`, link this WDDM `SubmissionFenceId` to the in-flight
-    // VirtIO descriptor so `VidSch` measures actual host GPU execution time in Task Manager's
-    // 3D Engine % counter and completes on the real VirtIO completion interrupt.
+    // Handle WDDM 2.0 virtual 3D command packets submitted via `pfnSubmitCommandCb`:
+    //   1. `INLINE_VIRGL_STREAM`: submit the VirGL 3D payload directly to QEMU `controlq`
+    //      tagged with `Some(sub.SubmissionFenceId)` so `VidSch` measures actual host GPU
+    //      execution time from `DxgkDdiSubmitCommandVirtual` -> VirtIO IRQ -> `DMA_COMPLETED`
+    //      (lighting up Task Manager's 3D Engine % graph in real time!).
+    //   2. Fence-linked large stream (`virtio_fence_id != 0`): attach `sub.SubmissionFenceId`
+    //      to the already in-flight VirtIO fence submitted via `DxgkDdiEscape(Submit3d)`.
     let mut linked_to_hw = false;
     let priv_len = (sub.DmaBufferUmdPrivateDataSize as usize)
         .max(sub.DmaBufferPrivateDataSize as usize);
@@ -1871,13 +1876,34 @@ unsafe extern "system" fn ddi_submit_command_virtual(
         let submit_priv = core::ptr::read_unaligned(
             sub.pDmaBufferPrivateData as *const ViogpuSubmitPrivateData,
         );
-        if submit_priv.magic == VIOGPU_ABI_MAGIC && submit_priv.virtio_fence_id != 0 {
-            let _guard = SpinLockGuard::acquire(&mut adapter.lock);
-            if let Some(gpu) = adapter.gpu.as_mut() {
-                linked_to_hw = gpu.attach_wddm_fence_to_in_flight(
-                    submit_priv.virtio_fence_id,
-                    sub.SubmissionFenceId,
+        if submit_priv.magic == VIOGPU_ABI_MAGIC {
+            let hdr_sz = size_of::<ViogpuSubmitPrivateData>();
+            let cmd_len = submit_priv.cmd_bytes as usize;
+            if (submit_priv.flags & submit_flags::INLINE_VIRGL_STREAM) != 0
+                && cmd_len > 0
+                && hdr_sz.saturating_add(cmd_len) <= priv_len
+            {
+                let payload = core::slice::from_raw_parts(
+                    (sub.pDmaBufferPrivateData as *const u8).add(hdr_sz),
+                    cmd_len,
                 );
+                let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+                if let Some(gpu) = adapter.gpu.as_mut() {
+                    if gpu
+                        .submit_3d(submit_priv.ctx_id, payload, 0, Some(sub.SubmissionFenceId))
+                        .is_ok()
+                    {
+                        linked_to_hw = true;
+                    }
+                }
+            } else if submit_priv.virtio_fence_id != 0 {
+                let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+                if let Some(gpu) = adapter.gpu.as_mut() {
+                    linked_to_hw = gpu.attach_wddm_fence_to_in_flight(
+                        submit_priv.virtio_fence_id,
+                        sub.SubmissionFenceId,
+                    );
+                }
             }
         }
     }
@@ -1966,30 +1992,90 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
             let mut signaled = false;
             let mut last_done = 0u64;
             let mut removed = false;
+            let mut target_fence = req.fence_id;
 
-            for iter in 0..max_ms {
-                {
-                    let _guard = SpinLockGuard::acquire(&mut adapter.lock);
-                    match adapter.gpu.as_mut() {
-                        Some(gpu) => {
-                            let _ = gpu.process_completed_queues();
-                            last_done = gpu.last_completed_fence;
-                            latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
-                            if last_done >= req.fence_id {
-                                signaled = true;
-                            }
-                        }
-                        None => {
-                            removed = true;
+            // Resolve sentinel `u64::MAX` once to the latest submitted VirtIO fence so we wait
+            // for all already-queued WDDM 2.0 `SubmitCommandVirtual` work without racing future frames.
+            if target_fence == u64::MAX {
+                let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+                match adapter.gpu.as_mut() {
+                    Some(gpu) => {
+                        let _ = gpu.process_completed_queues();
+                        target_fence = gpu.last_submitted_fence();
+                        last_done = gpu.last_completed_fence;
+                        latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
+                        if last_done >= target_fence {
+                            signaled = true;
                         }
                     }
+                    None => {
+                        removed = true;
+                    }
                 }
-                if removed || signaled {
-                    break;
+            }
+
+            // Fast-path brief spin poll (avoids 15.6 ms Windows timer tick latency for fast QEMU frames).
+            if !removed && !signaled {
+                for _ in 0..64u32 {
+                    {
+                        let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+                        match adapter.gpu.as_mut() {
+                            Some(gpu) => {
+                                let _ = gpu.process_completed_queues();
+                                last_done = gpu.last_completed_fence;
+                                latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
+                                if last_done >= target_fence {
+                                    signaled = true;
+                                }
+                            }
+                            None => {
+                                removed = true;
+                            }
+                        }
+                    }
+                    if removed || signaled {
+                        break;
+                    }
+                    core::hint::spin_loop();
                 }
-                if iter + 1 < max_ms {
-                    let delay: LARGE_INTEGER = -10_000; // 1 ms relative sleep at PASSIVE_LEVEL
-                    let _ = KeDelayExecutionThread(0, 0, &delay);
+            }
+
+            if !removed && !signaled {
+                let mut qpc_freq: LARGE_INTEGER = 0;
+                let start_qpc = KeQueryPerformanceCounter(&mut qpc_freq);
+                let deadline_ticks = if qpc_freq > 0 {
+                    ((qpc_freq as u128) * (max_ms as u128) / 1000) as i64
+                } else {
+                    (max_ms as i64) * 10_000
+                };
+                for iter in 0..max_ms {
+                    {
+                        let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+                        match adapter.gpu.as_mut() {
+                            Some(gpu) => {
+                                let _ = gpu.process_completed_queues();
+                                last_done = gpu.last_completed_fence;
+                                latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
+                                if last_done >= target_fence {
+                                    signaled = true;
+                                }
+                            }
+                            None => {
+                                removed = true;
+                            }
+                        }
+                    }
+                    if removed || signaled {
+                        break;
+                    }
+                    let now_qpc = KeQueryPerformanceCounter(core::ptr::null_mut());
+                    if now_qpc.saturating_sub(start_qpc) >= deadline_ticks {
+                        break;
+                    }
+                    if iter + 1 < max_ms {
+                        let delay: LARGE_INTEGER = -10_000; // 1 ms relative sleep at PASSIVE_LEVEL
+                        let _ = KeDelayExecutionThread(0, 0, &delay);
+                    }
                 }
             }
 

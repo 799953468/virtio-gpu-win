@@ -616,6 +616,11 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         completed
     }
 
+    /// Returns the most recently allocated VirtIO-GPU fence ID (0 if none submitted yet).
+    pub fn last_submitted_fence(&self) -> u64 {
+        self.next_fence_id.saturating_sub(1)
+    }
+
     /// Attaches a WDDM `SubmissionFenceId` to an already in-flight VirtIO-GPU fence (submitted
     /// via `DxgkDdiEscape(Submit3d)`) so `DxgkDdiDpcRoutine` signals `DXGK_INTERRUPT_DMA_COMPLETED`
     /// only when the host VirGL GPU actually finishes executing that command stream.

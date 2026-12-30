@@ -91,6 +91,7 @@ pub struct UmdDevice {
     /// `pfnSubmitCommandCb` submits real non-zero GPU virtual command packets to `VidSch`.
     pub cmd_buf_alloc: D3DKMT_HANDLE,
     pub cmd_buf_gpu_va: u64,
+    pub has_pending_virtual_submit: bool,
     pub ctx_id: u32,
     pub sub_ctx_id: u32,
     pub encoder: VirglEncoder,
@@ -128,6 +129,7 @@ impl UmdDevice {
             paging_fence_va: core::ptr::null(),
             cmd_buf_alloc: 0,
             cmd_buf_gpu_va: 0,
+            has_pending_virtual_submit: false,
             ctx_id,
             sub_ctx_id: 1,
             encoder,
@@ -377,15 +379,62 @@ impl UmdDevice {
 
     /// Flushes the encoded VirGL 3D command stream to `viogpu3d.sys` and returns the VirtIO fence ID.
     ///
-    /// On WDDM 2.0 devices, also submits a matching virtual command packet via `pfnSubmitCommandCb`
-    /// carrying `ViogpuSubmitPrivateData { virtio_fence_id }` so Windows `VidSch` tracks real 3D
-    /// engine execution time and displays live GPU utilization in Task Manager.
+    /// On WDDM 2.0 devices, streams `<= VIOGPU_MAX_INLINE_SUBMIT_PRIV_BYTES` are submitted directly
+    /// through `pfnSubmitCommandCb` -> `DxgkDdiSubmitCommandVirtual` -> VirtIO `controlq` so Windows
+    /// `VidSch` starts engine accounting BEFORE QEMU executes and stops on the real VirtIO IRQ,
+    /// reporting genuine live 3D Engine % utilization in Task Manager. Larger streams fall back to
+    /// `DxgkDdiEscape(Submit3d)` + fence-linked `pfnSubmitCommandCb`.
     pub fn flush(&mut self) -> Result<u64, viogpu_abi::ViogpuStatus> {
         if self.encoder.is_empty() {
             return Ok(self.last_submitted_fence);
         }
         let cmd_bytes = self.encoder.to_bytes();
         self.encoder.clear_buffer();
+
+        if self.interface_version >= D3DWDDM2_0_DDI_INTERFACE_VERSION
+            && self.ctx_id != 0
+            && !self.h_kmt_context.is_null()
+            && !self.kt_callbacks.is_null()
+            && !self.h_rt_device.is_null()
+            && cmd_bytes.len() <= viogpu_abi::VIOGPU_MAX_INLINE_SUBMIT_PRIV_BYTES
+        {
+            unsafe {
+                if let Some(submit_cb) = (*self.kt_callbacks).pfnSubmitCommandCb {
+                    let hdr = viogpu_abi::ViogpuSubmitPrivateData::new_inline(
+                        self.ctx_id,
+                        cmd_bytes.len() as u32,
+                    );
+                    let hdr_sz = size_of::<viogpu_abi::ViogpuSubmitPrivateData>();
+                    let mut priv_buf = Vec::with_capacity(hdr_sz + cmd_bytes.len());
+                    priv_buf.extend_from_slice(core::slice::from_raw_parts(
+                        (&hdr as *const viogpu_abi::ViogpuSubmitPrivateData) as *const u8,
+                        hdr_sz,
+                    ));
+                    priv_buf.extend_from_slice(&cmd_bytes);
+
+                    let mut req: D3DDDICB_SUBMITCOMMAND = core::mem::zeroed();
+                    req.Commands = self.cmd_buf_gpu_va;
+                    req.CommandLength = if self.cmd_buf_gpu_va != 0 { 64 } else { 0 };
+                    req.BroadcastContextCount = 1;
+                    req.BroadcastContext[0] = self.h_kmt_context;
+                    req.pPrivateDriverData = priv_buf.as_mut_ptr() as PVOID;
+                    req.PrivateDriverDataSize = priv_buf.len() as UINT;
+                    let hr = submit_cb(self.h_rt_device, &req);
+                    if hr == S_OK {
+                        self.has_pending_virtual_submit = true;
+                        return Ok(self.last_submitted_fence);
+                    }
+                    if umd_trace_enabled() {
+                        eprintln!(
+                            "[viogpu3d_umd] inline pfnSubmitCommandCb returned 0x{:08X} (bytes={}), falling back to Escape",
+                            hr as u32,
+                            priv_buf.len()
+                        );
+                    }
+                }
+            }
+        }
+
         let fence = escape_submit_3d(self.transport.as_mut(), self.ctx_id, &cmd_bytes)?;
         self.last_submitted_fence = fence;
 
@@ -424,9 +473,13 @@ impl UmdDevice {
         Ok(fence)
     }
 
-    /// Flushes and waits for GPU completion of the submitted fence.
+    /// Flushes and waits for GPU completion of the submitted fence (including inline virtual submits).
     pub fn finish(&mut self, timeout_ms: u32) -> Result<bool, viogpu_abi::ViogpuStatus> {
         let fence = self.flush()?;
+        if self.has_pending_virtual_submit {
+            self.has_pending_virtual_submit = false;
+            return escape_wait_fence(self.transport.as_mut(), u64::MAX, timeout_ms);
+        }
         if fence == 0 {
             return Ok(true);
         }
@@ -436,7 +489,7 @@ impl UmdDevice {
 
 impl Drop for UmdDevice {
     fn drop(&mut self) {
-        let _ = self.flush();
+        let _ = self.finish(500);
         if !self.kt_callbacks.is_null() && !self.h_rt_device.is_null() {
             unsafe {
                 let kt = &*self.kt_callbacks;
@@ -1226,6 +1279,7 @@ unsafe extern "system" fn umd_create_device(
                 paging_fence_va: core::ptr::null(),
                 cmd_buf_alloc: 0,
                 cmd_buf_gpu_va: 0,
+                has_pending_virtual_submit: false,
                 ctx_id: 0,
                 sub_ctx_id: 1,
                 encoder: VirglEncoder::new(),
@@ -4377,13 +4431,13 @@ unsafe extern "system" fn umd_clear_dsv(
 
 unsafe extern "system" fn umd_flush(h_dev: D3D10DDI_HDEVICE) {
     if let Some(dev) = get_dev(h_dev) {
-        let _ = dev.finish(2000);
+        let _ = dev.flush();
     }
 }
 
 unsafe extern "system" fn umd_flush_11_1(h_dev: D3D10DDI_HDEVICE, _flush_flags: UINT) -> BOOL {
     if let Some(dev) = get_dev(h_dev) {
-        let _ = dev.finish(2000);
+        let _ = dev.flush();
     }
     1
 }
@@ -4394,7 +4448,7 @@ unsafe extern "system" fn umd_flush_wddm2_0(
     _flush_flags: UINT,
 ) -> BOOL {
     if let Some(dev) = get_dev(h_dev) {
-        let _ = dev.finish(2000);
+        let _ = dev.flush();
     }
     1
 }

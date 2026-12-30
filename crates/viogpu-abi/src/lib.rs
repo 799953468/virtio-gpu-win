@@ -312,6 +312,18 @@ pub mod alloc_flags {
     pub const DEDICATED_VRAM: u32 = 1 << 16;
 }
 
+/// Flags passed in `ViogpuSubmitPrivateData.flags`.
+pub mod submit_flags {
+    /// Indicates that `cmd_bytes` of raw VirGL 3D command stream immediately follow
+    /// `ViogpuSubmitPrivateData` inside `D3DDDICB_SUBMITCOMMAND::pPrivateDriverData`,
+    /// letting `DxgkDdiSubmitCommandVirtual` submit directly to QEMU under `VidSch` accounting.
+    pub const INLINE_VIRGL_STREAM: u32 = 1 << 0;
+}
+
+/// Maximum inline VirGL 3D byte payload carried inside `D3DDDICB_SUBMITCOMMAND::pPrivateDriverData`
+/// (fits inside `DXGK_CONTEXTINFO::DmaBufferPrivateDataSize = 4096`).
+pub const VIOGPU_MAX_INLINE_SUBMIT_PRIV_BYTES: usize = 3840;
+
 /// Private driver data passed from UMD (`pfnSubmitCommandCb`) to KMD (`DxgkDdiSubmitCommandVirtual`)
 /// so WDDM 2.0 `VidSch` tracks real VirtIO-GPU 3D execution duration and reports live GPU 3D
 /// engine utilization in Task Manager.
@@ -322,7 +334,7 @@ pub struct ViogpuSubmitPrivateData {
     pub cmd_bytes: u32,
     pub virtio_fence_id: u64,
     pub ctx_id: u32,
-    pub reserved: u32,
+    pub flags: u32,
 }
 
 impl ViogpuSubmitPrivateData {
@@ -332,7 +344,17 @@ impl ViogpuSubmitPrivateData {
             cmd_bytes,
             virtio_fence_id,
             ctx_id,
-            reserved: 0,
+            flags: 0,
+        }
+    }
+
+    pub const fn new_inline(ctx_id: u32, cmd_bytes: u32) -> Self {
+        Self {
+            magic: VIOGPU_ABI_MAGIC,
+            cmd_bytes,
+            virtio_fence_id: 0,
+            ctx_id,
+            flags: submit_flags::INLINE_VIRGL_STREAM,
         }
     }
 }

@@ -92,7 +92,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             last_completed_fence: self.last_completed_fence,
             driver_version_major: 0,
             driver_version_minor: 6,
-            driver_version_patch: 0,
+            driver_version_patch: 1,
             reserved: 0,
         };
         unsafe {
@@ -332,12 +332,17 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             return ViogpuStatus::BufferTooSmall;
         }
         let mut req = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const ViogpuEscapeFence) };
+        let target_fence = if req.fence_id == u64::MAX {
+            self.last_submitted_fence()
+        } else {
+            req.fence_id
+        };
         let signaled = if wait {
             let max_iters = (req.timeout_ms.max(1)).saturating_mul(50);
-            self.wait_fence(req.fence_id, max_iters)
+            self.wait_fence(target_fence, max_iters)
         } else {
             let _ = self.process_completed_queues();
-            self.last_completed_fence >= req.fence_id
+            self.last_completed_fence >= target_fence
         };
         req.signaled = u32::from(signaled);
         req.last_completed_fence = self.last_completed_fence;

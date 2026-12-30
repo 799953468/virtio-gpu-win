@@ -594,9 +594,9 @@ fn test_wddm2_0_d3d11_1_dxgi1_4_directflip_paging_and_gpuva_lifecycle() {
         assert_eq!((*args).BroadcastContext[0] as usize, 0x2020_8888usize);
         assert!((*args).Commands >= 0x0000_0001_0000_0000u64);
         assert_eq!((*args).CommandLength, 64);
-        assert_eq!(
-            (*args).PrivateDriverDataSize as usize,
-            core::mem::size_of::<viogpu_abi::ViogpuSubmitPrivateData>()
+        assert!(
+            (*args).PrivateDriverDataSize as usize
+                >= core::mem::size_of::<viogpu_abi::ViogpuSubmitPrivateData>()
         );
         let priv_data = core::ptr::read_unaligned(
             (*args).pPrivateDriverData as *const viogpu_abi::ViogpuSubmitPrivateData,
@@ -651,7 +651,41 @@ fn test_wddm2_0_d3d11_1_dxgi1_4_directflip_paging_and_gpuva_lifecycle() {
     assert_eq!(gpuva.MaxGPUVirtualAddressBitsPerResource, 39);
 
     // 2. Create WDDM 2.0 Device with D3DWDDM2_0DDI_DEVICEFUNCS & DXGI1_4_DDI_BASE_FUNCTIONS
+    unsafe extern "system" fn mock_escape(
+        _h_dev: HANDLE,
+        args: *const D3DDDICB_ESCAPE,
+    ) -> HRESULT {
+        if !args.is_null()
+            && !(*args).pPrivateDriverData.is_null()
+            && ((*args).PrivateDriverDataSize as usize)
+                >= core::mem::size_of::<viogpu_abi::ViogpuEscapeHeader>()
+        {
+            let hdr = core::ptr::read_unaligned(
+                (*args).pPrivateDriverData as *const viogpu_abi::ViogpuEscapeHeader,
+            );
+            if matches!(hdr.validate(), Ok(viogpu_abi::ViogpuEscapeOpcode::CreateContext))
+                && ((*args).PrivateDriverDataSize as usize)
+                    >= core::mem::size_of::<viogpu_abi::ViogpuEscapeCreateContext>()
+            {
+                let req = &mut *((*args).pPrivateDriverData
+                    as *mut viogpu_abi::ViogpuEscapeCreateContext);
+                req.out_ctx_id = 1;
+                req.header.status = viogpu_abi::ViogpuStatus::Ok as i32;
+            } else if matches!(hdr.validate(), Ok(viogpu_abi::ViogpuEscapeOpcode::WaitFence))
+                && ((*args).PrivateDriverDataSize as usize)
+                    >= core::mem::size_of::<viogpu_abi::ViogpuEscapeFence>()
+            {
+                let req =
+                    &mut *((*args).pPrivateDriverData as *mut viogpu_abi::ViogpuEscapeFence);
+                req.signaled = 1;
+                req.header.status = viogpu_abi::ViogpuStatus::Ok as i32;
+            }
+        }
+        S_OK
+    }
+
     let mut kt_cbs: D3DDDI_DEVICECALLBACKS = unsafe { core::mem::zeroed() };
+    kt_cbs.pfnEscapeCb = Some(mock_escape);
     kt_cbs.pfnAllocateCb = Some(mock_allocate);
     kt_cbs.pfnDestroyContextCb = Some(mock_destroy_ctx);
     kt_cbs.pfnOfferAllocationsCb = Some(mock_offer);
@@ -897,6 +931,7 @@ fn test_wddm2_0_d3d11_1_dxgi1_4_directflip_paging_and_gpuva_lifecycle() {
     let flush_wddm2: unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT) -> BOOL =
         unsafe { core::mem::transmute(f_base.pfnFlush.unwrap()) };
     assert_eq!(unsafe { flush_wddm2(h_dev, 0, 0) }, 1);
+    assert!(SUBMIT_CMD_CALLS.load(Ordering::SeqCst) >= 1);
 
     // 6. DXGI 1.4 Present1, Blt1, OfferResources, ReclaimResources, TrimResidencySet, CheckPresentDurationSupport
     let surf = DXGI_DDI_ARG_PRESENTSURFACE {

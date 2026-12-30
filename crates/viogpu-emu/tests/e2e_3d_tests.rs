@@ -595,15 +595,22 @@ fn test_wddm2_submit_private_data_and_in_flight_fence_linking() {
             caps.driver_version_minor,
             caps.driver_version_patch
         ),
-        (0, 6, 0)
+        (0, 6, 1)
     );
 
-    // Verify ViogpuSubmitPrivateData constructor & attach_wddm_fence_to_in_flight on completed fence
+    // Verify ViogpuSubmitPrivateData constructors & attach_wddm_fence_to_in_flight
     let priv_data = viogpu_abi::ViogpuSubmitPrivateData::new(1, 128, 999);
     assert_eq!(priv_data.magic, viogpu_abi::VIOGPU_ABI_MAGIC);
     assert_eq!(priv_data.ctx_id, 1);
     assert_eq!(priv_data.cmd_bytes, 128);
     assert_eq!(priv_data.virtio_fence_id, 999);
+    assert_eq!(priv_data.flags, 0);
+
+    let inline_priv = viogpu_abi::ViogpuSubmitPrivateData::new_inline(2, 256);
+    assert_eq!(inline_priv.magic, viogpu_abi::VIOGPU_ABI_MAGIC);
+    assert_eq!(inline_priv.ctx_id, 2);
+    assert_eq!(inline_priv.cmd_bytes, 256);
+    assert_eq!(inline_priv.flags, viogpu_abi::submit_flags::INLINE_VIRGL_STREAM);
     assert!(!gpu.attach_wddm_fence_to_in_flight(0, 1));
     assert!(!gpu.attach_wddm_fence_to_in_flight(999, 1));
 }
