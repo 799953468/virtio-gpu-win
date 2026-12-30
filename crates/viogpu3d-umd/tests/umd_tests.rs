@@ -2738,5 +2738,239 @@ fn test_large_300kb_encoder_chunked_flush_and_rotate_resource_identities() {
     }
 }
 
+#[test]
+fn test_umd_state_dedup_shader_cache_and_zero_shadow_retention() {
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use viogpu_abi::{
+        ViogpuEscapeCreateContext, ViogpuEscapeCreateResource3d, ViogpuEscapeHeader,
+        ViogpuEscapeOpcode, ViogpuEscapeSubmit3d,
+    };
+    use wddm_sys::nt::{HANDLE, HRESULT, PVOID, S_OK};
+    use wddm_sys::umd::*;
+
+    static NEXT_RES_ID: AtomicU32 = AtomicU32::new(500);
+    static TOTAL_SUBMIT_BYTES: AtomicUsize = AtomicUsize::new(0);
+    static TOTAL_SUBMIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn mock_escape(_h_adp: HANDLE, args: *const D3DDDICB_ESCAPE) -> HRESULT {
+        let slice = core::slice::from_raw_parts_mut(
+            (*args).pPrivateDriverData as *mut u8,
+            (*args).PrivateDriverDataSize as usize,
+        );
+        let hdr = core::ptr::read_unaligned(slice.as_ptr() as *const ViogpuEscapeHeader);
+        match hdr.validate() {
+            Ok(ViogpuEscapeOpcode::CreateContext) => {
+                let mut req =
+                    core::ptr::read_unaligned(slice.as_ptr() as *const ViogpuEscapeCreateContext);
+                req.out_ctx_id = 7;
+                core::ptr::write_unaligned(
+                    slice.as_mut_ptr() as *mut ViogpuEscapeCreateContext,
+                    req,
+                );
+            }
+            Ok(ViogpuEscapeOpcode::CreateResource3d) => {
+                let mut req = core::ptr::read_unaligned(
+                    slice.as_ptr() as *const ViogpuEscapeCreateResource3d,
+                );
+                req.out_res_id = NEXT_RES_ID.fetch_add(1, Ordering::SeqCst);
+                core::ptr::write_unaligned(
+                    slice.as_mut_ptr() as *mut ViogpuEscapeCreateResource3d,
+                    req,
+                );
+            }
+            Ok(ViogpuEscapeOpcode::Submit3d) => {
+                let mut req =
+                    core::ptr::read_unaligned(slice.as_ptr() as *const ViogpuEscapeSubmit3d);
+                TOTAL_SUBMIT_BYTES.fetch_add(req.cmd_size as usize, Ordering::SeqCst);
+                let c = TOTAL_SUBMIT_CALLS.fetch_add(1, Ordering::SeqCst) + 1;
+                req.out_fence_id = c as u64;
+                core::ptr::write_unaligned(slice.as_mut_ptr() as *mut ViogpuEscapeSubmit3d, req);
+            }
+            _ => {}
+        }
+        S_OK
+    }
+
+    let mut adapter_funcs: D3D10_2DDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
+    let mut open_args = D3D10DDIARG_OPENADAPTER {
+        hRTAdapter: D3D10DDI_HRTADAPTER {
+            handle: 0x2000 as HANDLE,
+        },
+        hAdapter: D3D10DDI_HADAPTER::default(),
+        Interface: D3D11_0_DDI_INTERFACE_VERSION,
+        Version: 4,
+        pAdapterCallbacks: core::ptr::null(),
+        pAdapterFuncs_2: &mut adapter_funcs,
+    };
+    assert_eq!(unsafe { OpenAdapter10_2(&mut open_args) }, S_OK);
+
+    let mut kt_cbs: D3DDDI_DEVICECALLBACKS = unsafe { core::mem::zeroed() };
+    kt_cbs.pfnEscapeCb = Some(mock_escape);
+
+    let mut dev_mem = vec![0u8; 64];
+    let mut dev_funcs = D3D11DDI_DEVICEFUNCS::default();
+    let mut dxgi_funcs: DXGI1_1_DDI_BASE_FUNCTIONS = unsafe { core::mem::zeroed() };
+    let mut create_dev = D3D10DDIARG_CREATEDEVICE {
+        hRTDevice: D3D10DDI_HRTDEVICE {
+            handle: 0x3000 as HANDLE,
+        },
+        Interface: D3D11_0_DDI_INTERFACE_VERSION,
+        Version: 4,
+        pKTCallbacks: &kt_cbs,
+        p11DeviceFuncs: &mut dev_funcs,
+        hDrvDevice: D3D10DDI_HDEVICE {
+            pDrvPrivate: dev_mem.as_mut_ptr() as PVOID,
+        },
+        DXGIBaseDDI: DXGI_DDI_BASE_ARGS {
+            pDXGIBaseCallbacks: core::ptr::null(),
+            pDXGIDDIBaseFunctions: &mut dxgi_funcs,
+        },
+        hRTCoreLayer: D3D10DDI_HRTCORELAYER {
+            handle: core::ptr::null_mut(),
+        },
+        p11UMCallbacks: core::ptr::null(),
+        Flags: 0,
+        ppfnRetrieveSubObject: core::ptr::null_mut(),
+    };
+    assert_eq!(
+        unsafe { (adapter_funcs.pfnCreateDevice.unwrap())(open_args.hAdapter, &mut create_dev) },
+        S_OK
+    );
+    let h_dev = create_dev.hDrvDevice;
+
+    // 1. Verify GPU-only (`Usage == 0`, `MapFlags == 0`) texture & buffer with `pInitialDataUP`
+    // do NOT retain dead CPU shadow RAM after upload.
+    let create_res: unsafe extern "system" fn(
+        D3D10DDI_HDEVICE,
+        *const D3D11DDIARG_CREATERESOURCE,
+        D3D10DDI_HRESOURCE,
+        D3D10DDI_HRTRESOURCE,
+    ) = unsafe { core::mem::transmute(dev_funcs.pfnCreateResource) };
+    let destroy_res: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE) =
+        unsafe { core::mem::transmute(dev_funcs.pfnDestroyResource) };
+
+    let init_pixels = vec![0xABu8; 64 * 64 * 4];
+    let mip0 = D3D10DDI_MIPINFO {
+        TexelWidth: 64,
+        TexelHeight: 64,
+        TexelDepth: 1,
+        PhysicalWidth: 64,
+        PhysicalHeight: 64,
+        PhysicalDepth: 1,
+    };
+    let init_up = D3D10_DDIARG_SUBRESOURCE_UP {
+        pSysMem: init_pixels.as_ptr() as PVOID,
+        SysMemPitch: 64 * 4,
+        SysMemSlicePitch: 64 * 64 * 4,
+    };
+    let tex_desc = D3D11DDIARG_CREATERESOURCE {
+        pMipInfoList: &mip0,
+        pInitialDataUP: &init_up,
+        ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+        Usage: 0, // D3D10_DDI_USAGE_DEFAULT (GPU-only)
+        BindFlags: D3D10_DDI_BIND_SHADER_RESOURCE,
+        MapFlags: 0,
+        MiscFlags: 0,
+        Format: 87, // B8G8R8A8_UNORM
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        MipLevels: 1,
+        ArraySize: 1,
+        pPrimaryDesc: core::ptr::null_mut(),
+        ByteStride: 0,
+        DecoderBufferType: 0,
+        TextureLayout: 0,
+    };
+    let mut tex_priv = 0usize;
+    let h_tex = D3D10DDI_HRESOURCE {
+        pDrvPrivate: (&mut tex_priv as *mut usize) as PVOID,
+    };
+    unsafe {
+        create_res(h_dev, &tex_desc, h_tex, D3D10DDI_HRTRESOURCE::default());
+        let umd_res = &*(tex_priv as *const viogpu3d_umd::d3d11_umd::UmdResource);
+        assert!(
+            umd_res.shadow.is_empty(),
+            "GPU-only DEFAULT texture must release CPU shadow after initial upload!"
+        );
+    }
+
+    // 2. Verify state-binding deduplication: calling SetViewports / SetScissorRects /
+    // SetBlendState / SetRasterizerState / SetDepthStencilState / IASetVertexBuffers 500 times
+    // with identical state must emit ONLY the first binding into the VirGL command stream!
+    let vp = D3D10_DDI_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 1920.0,
+        Height: 1080.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    let sc = wddm_sys::nt::RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1080,
+    };
+    let blend_factor = [1.0f32, 1.0, 1.0, 1.0];
+    let stride = 32u32;
+    let offset = 0u32;
+
+    unsafe {
+        (dev_funcs.pfnFlush.unwrap())(h_dev);
+        TOTAL_SUBMIT_BYTES.store(0, Ordering::SeqCst);
+
+        for _ in 0..500 {
+            (dev_funcs.pfnSetViewports.unwrap())(h_dev, 1, 0, &vp);
+            (dev_funcs.pfnSetScissorRects.unwrap())(h_dev, 1, 0, &sc);
+            (dev_funcs.pfnSetBlendState.unwrap())(
+                h_dev,
+                D3D10DDI_HBLENDSTATE {
+                    pDrvPrivate: core::ptr::null_mut(),
+                },
+                &blend_factor,
+                0xFFFF_FFFF,
+            );
+            (dev_funcs.pfnSetRasterizerState.unwrap())(
+                h_dev,
+                D3D10DDI_HRASTERIZERSTATE {
+                    pDrvPrivate: core::ptr::null_mut(),
+                },
+            );
+            (dev_funcs.pfnSetDepthStencilState.unwrap())(
+                h_dev,
+                D3D10DDI_HDEPTHSTENCILSTATE {
+                    pDrvPrivate: core::ptr::null_mut(),
+                },
+                0,
+            );
+            (dev_funcs.pfnIaSetVertexBuffers.unwrap())(h_dev, 0, 1, &h_tex, &stride, &offset);
+        }
+        (dev_funcs.pfnFlush.unwrap())(h_dev);
+    }
+
+    let bytes_emitted = TOTAL_SUBMIT_BYTES.load(Ordering::SeqCst);
+    assert!(
+        bytes_emitted > 0 && bytes_emitted < 256,
+        "500 redundant state-bind calls should deduplicate to < 256 bytes, got {bytes_emitted} bytes!"
+    );
+
+    // 3. Verify DXBC -> TGSI translation cache returns identical output across repeated calls.
+    let vs_dxbc = build_sample_passthrough_vs_dxbc();
+    let first = translate_dxbc_to_tgsi(&vs_dxbc).expect("first translate");
+    for _ in 0..200 {
+        let cached = translate_dxbc_to_tgsi(&vs_dxbc).expect("cached translate");
+        assert_eq!(cached.tgsi_text, first.tgsi_text);
+        assert_eq!(cached.num_tokens, first.num_tokens);
+    }
+
+    unsafe {
+        destroy_res(h_dev, h_tex);
+        (dev_funcs.pfnDestroyDevice.unwrap())(h_dev);
+        assert_eq!(
+            (adapter_funcs.pfnCloseAdapter.unwrap())(open_args.hAdapter),
+            S_OK
+        );
+    }
+}
+
 
 

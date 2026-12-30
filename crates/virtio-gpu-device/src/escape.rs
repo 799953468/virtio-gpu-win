@@ -93,7 +93,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             last_completed_fence: self.last_completed_fence,
             driver_version_major: 0,
             driver_version_minor: 7,
-            driver_version_patch: 12,
+            driver_version_patch: 13,
             reserved: 0,
         };
         unsafe {
@@ -342,7 +342,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             let max_iters = (req.timeout_ms.max(1)).saturating_mul(50);
             self.wait_fence(target_fence, max_iters)
         } else {
-            let _ = self.process_completed_queues();
+            let _ = self.drain_completed_queues();
             self.last_completed_fence >= target_fence
         };
         req.signaled = u32::from(signaled);

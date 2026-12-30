@@ -1,7 +1,48 @@
 //! Direct3D 11 WDDM User-Mode Display Driver (UMD) translating D3D11 DDI calls into VirGL 3D.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::mem::size_of;
+use std::sync::OnceLock;
+
+/// Fast non-cryptographic integer hasher for `u32` VirGL object handle maps (O(1) lookups).
+#[derive(Default)]
+pub struct FxU32Hasher(u64);
+
+impl Hasher for FxU32Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+pub type FastU32Map<V> = HashMap<u32, V, BuildHasherDefault<FxU32Hasher>>;
+
+const MAX_RETAINED_PACK_SCRATCH: usize = 1024 * 1024;
+
+#[inline]
+fn viewports_bit_eq(a: &VirglViewport, b: &VirglViewport) -> bool {
+    a.scale[0].to_bits() == b.scale[0].to_bits()
+        && a.scale[1].to_bits() == b.scale[1].to_bits()
+        && a.scale[2].to_bits() == b.scale[2].to_bits()
+        && a.translate[0].to_bits() == b.translate[0].to_bits()
+        && a.translate[1].to_bits() == b.translate[1].to_bits()
+        && a.translate[2].to_bits() == b.translate[2].to_bits()
+}
 
 use virtio_gpu_proto::format::{
     dxgi_format_surface_layout, fallback_pipe_format_for_dxgi, DxgiFormat, PipeBindFlags,
@@ -69,6 +110,25 @@ impl ShadowBuffer {
         self.raw.resize(TRANSFER_HDR_BYTES + payload_len, 0);
     }
 
+    /// Allocates payload storage without zero-filling when the caller is about to overwrite
+    /// the entire payload immediately (e.g., full-frame 4K `TransferFromHost3d` on first `Map(READ)`).
+    pub fn resize_payload_uninit(&mut self, payload_len: usize) {
+        let total = TRANSFER_HDR_BYTES + payload_len;
+        if self.raw.capacity() < total {
+            let extra = total.saturating_sub(self.raw.len());
+            self.raw.reserve(extra);
+        }
+        unsafe {
+            self.raw.set_len(total);
+        }
+    }
+
+    /// Releases CPU shadow backing memory completely (used after uploading GPU-only initial data).
+    #[inline]
+    pub fn release(&mut self) {
+        self.raw = Vec::new();
+    }
+
     #[inline]
     pub fn escape_slice_mut(&mut self, payload_len: usize) -> &mut [u8] {
         let end = (TRANSFER_HDR_BYTES + payload_len).min(self.raw.len());
@@ -124,6 +184,7 @@ pub struct UmdResource {
     /// directly on host VirGL via `host_res_id` without 30+ MiB/frame `glReadPixels` stalls.
     pub needs_aperture_sync: bool,
     pub is_dedicated_vram: bool,
+    pub is_cpu_mappable: bool,
     pub aperture_synced_once: bool,
     pub has_downloaded_once: bool,
     pub dirty_read_full: bool,
@@ -206,6 +267,20 @@ impl UmdResource {
         }
     }
 
+    /// Allocates CPU shadow storage without a redundant 33+ MiB zero-fill right before a full-surface
+    /// GPU readback (`Map(READ)`). Any trailing padding bytes beyond `byte_size` are zeroed.
+    fn ensure_shadow_for_full_read(&mut self) -> bool {
+        if self.shadow.is_empty() {
+            let cap = self.byte_size.clamp(16, 128 * 1024 * 1024);
+            self.shadow.resize_payload_uninit(cap);
+            if self.byte_size < cap {
+                self.shadow[self.byte_size..cap].fill(0);
+            }
+            return true;
+        }
+        false
+    }
+
     #[inline]
     fn mark_dirty_read_full(&mut self) {
         self.dirty_read_full = true;
@@ -250,6 +325,10 @@ pub struct UmdDevice {
     pub ctx_id: u32,
     pub sub_ctx_id: u32,
     pub encoder: VirglEncoder,
+    /// Reusable DWORD buffer swapped with `encoder` in `flush()` for zero-copy submission.
+    pub flush_scratch: Vec<u32>,
+    /// Reusable staging buffer for strided texture uploads/downloads (trimmed if > 1 MiB).
+    pub pack_scratch: Vec<u8>,
     pub next_obj_handle: u32,
     pub current_topology: PipePrimType,
     pub current_vertices_per_patch: u32,
@@ -257,26 +336,46 @@ pub struct UmdDevice {
     pub bound_ib_res: u32,
     pub bound_ib_base_offset: u32,
     pub bound_ib_effective_offset: u32,
+    pub ib_bound_once: bool,
     pub active_rtv_handles: Vec<u32>,
     pub active_dsv_handle: u32,
-    pub active_scissors: Vec<VirglScissor>,
+    pub fb_state_bound: bool,
+    pub active_rtv_ptrs: [*mut UmdResource; 8],
+    pub active_rtv_ptr_count: usize,
+    pub active_rtvs_dirty_marked: bool,
+    pub active_scissors: [VirglScissor; 16],
+    pub active_scissor_count: usize,
+    pub bound_viewports: [VirglViewport; 16],
+    pub bound_vp_count: usize,
+    pub bound_blend_handle: u32,
+    pub bound_blend_color_bits: [u32; 4],
+    pub bound_blend_color_valid: bool,
+    pub bound_sample_mask: u32,
+    pub bound_rs_handle: u32,
+    pub bound_dsa_handle: u32,
+    pub bound_stencil_ref: u8,
+    pub bound_stencil_ref_valid: bool,
+    pub bound_input_layout: u32,
     pub bound_vbs: [VirglVertexBuffer; 16],
     pub bound_vb_count: usize,
     pub active_shaders: [u32; 6],
+    pub bound_ubs: [[(u32, u32, u32); 16]; 6],
+    pub bound_srvs: [[u32; 32]; 6],
     pub bound_samplers: [[u32; 16]; 6],
+    pub emitted_samplers: [[u32; 16]; 6],
     pub samplers_dirty: [bool; 6],
-    pub shader_sampler_pairs: BTreeMap<u32, Vec<(u32, u32)>>,
+    pub shader_sampler_pairs: FastU32Map<Vec<(u32, u32)>>,
     pub marker_mode: u32,
     pub hw_protection_enabled: bool,
-    pub shaders: BTreeMap<u32, PipeShaderType>,
-    pub surfaces: BTreeMap<u32, u32>, // surface_handle -> host_res_id
-    pub rtv_resources: BTreeMap<u32, *mut UmdResource>, // rtv_handle -> UmdResource
-    pub rtv_metas: BTreeMap<u32, RtvMeta>, // rtv_handle -> RtvMeta (for RotateResourceIdentities)
+    pub shaders: FastU32Map<PipeShaderType>,
+    pub surfaces: FastU32Map<u32>, // surface_handle -> host_res_id
+    pub rtv_resources: FastU32Map<*mut UmdResource>, // rtv_handle -> UmdResource
+    pub rtv_metas: FastU32Map<RtvMeta>, // rtv_handle -> RtvMeta (for RotateResourceIdentities)
     /// Shared/present Aperture resources rendered or copied to since the last Aperture sync
     /// so `Flush` (`IDXGIKeyedMutex::ReleaseSync` / DComp / WARP / RDP) sees live VirGL pixels.
     pub dirty_aperture_resources: Vec<*mut UmdResource>,
-    pub srv_metas: BTreeMap<u32, SrvMeta>,
-    pub uav_metas: BTreeMap<u32, UavMeta>,
+    pub srv_metas: FastU32Map<SrvMeta>,
+    pub uav_metas: FastU32Map<UavMeta>,
     pub resources: Vec<u32>,
     pub last_submitted_fence: u64,
     /// Throttled telemetry bitmask already sent to KMD for this device (zero hot-path overhead).
@@ -325,6 +424,8 @@ impl UmdDevice {
             ctx_id,
             sub_ctx_id: 1,
             encoder,
+            flush_scratch: Vec::with_capacity(1024),
+            pack_scratch: Vec::new(),
             next_obj_handle: 4,
             current_topology: PipePrimType::Triangles,
             current_vertices_per_patch: 0,
@@ -332,9 +433,34 @@ impl UmdDevice {
             bound_ib_res: 0,
             bound_ib_base_offset: 0,
             bound_ib_effective_offset: 0,
-            active_rtv_handles: Vec::new(),
+            ib_bound_once: false,
+            active_rtv_handles: Vec::with_capacity(8),
             active_dsv_handle: 0,
-            active_scissors: Vec::new(),
+            fb_state_bound: false,
+            active_rtv_ptrs: [core::ptr::null_mut(); 8],
+            active_rtv_ptr_count: 0,
+            active_rtvs_dirty_marked: false,
+            active_scissors: [VirglScissor {
+                minx: 0,
+                miny: 0,
+                maxx: 0,
+                maxy: 0,
+            }; 16],
+            active_scissor_count: 0,
+            bound_viewports: [VirglViewport {
+                scale: [0.0; 3],
+                translate: [0.0; 3],
+            }; 16],
+            bound_vp_count: 0,
+            bound_blend_handle: default_blend_handle,
+            bound_blend_color_bits: [0; 4],
+            bound_blend_color_valid: false,
+            bound_sample_mask: 0xFFFF_FFFF,
+            bound_rs_handle: default_rs_handle,
+            bound_dsa_handle: default_dsa_handle,
+            bound_stencil_ref: 0,
+            bound_stencil_ref_valid: false,
+            bound_input_layout: 0,
             bound_vbs: [VirglVertexBuffer {
                 stride: 0,
                 offset: 0,
@@ -342,18 +468,21 @@ impl UmdDevice {
             }; 16],
             bound_vb_count: 0,
             active_shaders: [0; 6],
+            bound_ubs: [[(0, 0, 0); 16]; 6],
+            bound_srvs: [[0; 32]; 6],
             bound_samplers: [[0; 16]; 6],
+            emitted_samplers: [[0; 16]; 6],
             samplers_dirty: [false; 6],
-            shader_sampler_pairs: BTreeMap::new(),
+            shader_sampler_pairs: FastU32Map::default(),
             marker_mode: 0,
             hw_protection_enabled: false,
-            shaders: BTreeMap::new(),
-            surfaces: BTreeMap::new(),
-            rtv_resources: BTreeMap::new(),
-            rtv_metas: BTreeMap::new(),
+            shaders: FastU32Map::default(),
+            surfaces: FastU32Map::default(),
+            rtv_resources: FastU32Map::default(),
+            rtv_metas: FastU32Map::default(),
             dirty_aperture_resources: Vec::new(),
-            srv_metas: BTreeMap::new(),
-            uav_metas: BTreeMap::new(),
+            srv_metas: FastU32Map::default(),
+            uav_metas: FastU32Map::default(),
             resources: Vec::new(),
             last_submitted_fence: 0,
             reported_diag_flags: 0,
@@ -367,6 +496,7 @@ impl UmdDevice {
     }
 
     /// Appends a bounded high-signal trace line to KMD `DiagLog` (at most 24 lines per device).
+    #[inline]
     pub fn log_trace(&mut self, msg: &str) {
         if self.diag_log_lines >= 24 {
             return;
@@ -376,7 +506,20 @@ impl UmdDevice {
     }
 
     /// Sends lightweight UMD runtime diagnostics to KMD only when a new flag bit or error appears.
+    #[inline]
     pub fn report_diag(&mut self, flags: u32, err: u32, event_kind: u32) {
+        if (flags & !self.reported_diag_flags) == 0
+            && (err == 0 || err == self.reported_diag_err)
+            && self.reported_diag_flags != 0
+        {
+            return;
+        }
+        self.report_diag_slow(flags, err, event_kind);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_diag_slow(&mut self, flags: u32, err: u32, event_kind: u32) {
         let (proc_flag, proc_tag) = current_process_diag_info();
         let all_flags = flags | proc_flag;
         let is_new_flag = (all_flags & !self.reported_diag_flags) != 0;
@@ -395,6 +538,14 @@ impl UmdDevice {
             proc_tag,
             event_kind,
         );
+    }
+
+    #[inline]
+    fn trim_pack_scratch(&mut self) {
+        if self.pack_scratch.capacity() > MAX_RETAINED_PACK_SCRATCH {
+            self.pack_scratch.clear();
+            self.pack_scratch.shrink_to_fit();
+        }
     }
 
     pub fn alloc_handle(&mut self) -> u32 {
@@ -506,8 +657,9 @@ impl UmdDevice {
         Ok(handle)
     }
 
-    /// Automatically flushes `self.encoder` once it reaches 48 KiB so large shader / setup bursts
-    /// (e.g., `dwmcore.dll` / `d2d1.dll` startup) never exceed `VIOGPU_MAX_INLINE_SUBMIT_BYTES`.
+    /// Automatically flushes `self.encoder` once it reaches 48 KiB (fitting comfortably inside
+    /// KMD's 68 KiB pooled DMA command buffers and Mesa VirGL's 64 KiB submit discipline) so
+    /// large shader / setup bursts never exceed `VIOGPU_MAX_INLINE_SUBMIT_BYTES`.
     #[inline]
     pub fn maybe_auto_flush(&mut self) {
         const AUTO_FLUSH_BYTES: usize = 48 * 1024;
@@ -553,6 +705,14 @@ impl UmdDevice {
         vs: u32,
         ps: u32,
     ) {
+        self.bound_blend_handle = blend;
+        self.bound_rs_handle = rasterizer;
+        self.bound_dsa_handle = dsa;
+        self.bound_input_layout = input_layout;
+        self.active_shaders[0] = vs;
+        self.active_shaders[1] = ps;
+        self.samplers_dirty[0] = true;
+        self.samplers_dirty[1] = true;
         self.encoder.bind_object(VirglObjectType::Blend, blend);
         self.encoder
             .bind_object(VirglObjectType::Rasterizer, rasterizer);
@@ -573,9 +733,25 @@ impl UmdDevice {
             trimmed_len -= 1;
         }
         let effective = &rtv_handles[..trimmed_len];
+        if self.fb_state_bound
+            && self.active_dsv_handle == dsv_handle
+            && self.active_rtv_handles.as_slice() == effective
+        {
+            return;
+        }
+        self.fb_state_bound = true;
         self.active_rtv_handles.clear();
         self.active_rtv_handles.extend_from_slice(effective);
         self.active_dsv_handle = dsv_handle;
+        let mut ptr_count = 0usize;
+        for &h in effective {
+            if let Some(&p) = self.rtv_resources.get(&h) {
+                self.active_rtv_ptrs[ptr_count] = p;
+                ptr_count += 1;
+            }
+        }
+        self.active_rtv_ptr_count = ptr_count;
+        self.active_rtvs_dirty_marked = false;
         self.encoder.set_framebuffer_state(dsv_handle, effective);
     }
 
@@ -627,7 +803,21 @@ impl UmdDevice {
 
     /// Reconciles separate D3D11 SRV (`tN`) and Sampler (`sM`) bindings onto VirGL combined
     /// texture-sampler units (`SAMP[N]`) whenever the active shader or sampler table changed.
+    #[inline]
     fn sync_sampler_bindings(&mut self) {
+        if !(self.samplers_dirty[0]
+            || self.samplers_dirty[1]
+            || self.samplers_dirty[2]
+            || self.samplers_dirty[3]
+            || self.samplers_dirty[4]
+            || self.samplers_dirty[5])
+        {
+            return;
+        }
+        self.sync_sampler_bindings_slow();
+    }
+
+    fn sync_sampler_bindings_slow(&mut self) {
         const STAGES: [PipeShaderType; 6] = [
             PipeShaderType::Vertex,
             PipeShaderType::Fragment,
@@ -658,7 +848,8 @@ impl UmdDevice {
                         }
                     }
                 }
-                if max_slot > 0 {
+                if max_slot > 0 && self.emitted_samplers[idx][..max_slot] != combined[..max_slot] {
+                    self.emitted_samplers[idx][..max_slot].copy_from_slice(&combined[..max_slot]);
                     self.encoder
                         .bind_sampler_states(stage, 0, &combined[..max_slot]);
                 }
@@ -749,12 +940,15 @@ impl UmdDevice {
         if self.encoder.is_empty() {
             return Ok(self.last_submitted_fence);
         }
-        // Snapshot and clear before submitting so re-entrant callers never double-submit.
-        let dwords: Vec<u32> = self.encoder.as_dwords().to_vec();
-        self.encoder.clear_buffer();
+        // Zero-copy O(1) swap with reusable `flush_scratch` so re-entrant callers never
+        // double-submit and repeated flushes perform zero heap allocations / copies.
+        self.flush_scratch.clear();
+        self.encoder.swap_dwords(&mut self.flush_scratch);
+        let dwords = core::mem::take(&mut self.flush_scratch);
 
         // Split strictly on VirGL packet boundaries into <= 48 KiB chunks (matching Mesa VirGL's
-        // 64 KiB command buffer discipline and staying safely below `VIOGPU_MAX_INLINE_SUBMIT_BYTES`).
+        // 64 KiB command buffer discipline, fitting inside KMD's 68 KiB pooled DMA command buffer
+        // tier, and staying safely below `VIOGPU_MAX_INLINE_SUBMIT_BYTES`).
         // Never drop `CREATE_SUB_CTX` / `CREATE_SHADER` / `CREATE_SURFACE` streams when DWM/D2D
         // queues > 256 KiB of commands before the first Present/Flush!
         const MAX_CHUNK_DWORDS: usize = 12 * 1024; // 48 KiB
@@ -763,6 +957,7 @@ impl UmdDevice {
         let mut cursor = 0usize;
         let mut last_fence = self.last_submitted_fence;
         let mut total_submitted_bytes = 0u32;
+        let mut submit_err: Option<viogpu_abi::ViogpuStatus> = None;
 
         while cursor < dwords.len() {
             let chunk_start = cursor;
@@ -802,9 +997,21 @@ impl UmdDevice {
                         (st as i32) as u32,
                         0,
                     );
-                    return Err(st);
+                    submit_err = Some(st);
+                    break;
                 }
             }
+        }
+
+        // Return `dwords` backing storage to `self.flush_scratch` (trimming if huge) for reuse.
+        self.flush_scratch = dwords;
+        self.flush_scratch.clear();
+        if self.flush_scratch.capacity() > 128 * 1024 {
+            self.flush_scratch.shrink_to(16 * 1024);
+        }
+        self.active_rtvs_dirty_marked = false;
+        if let Some(st) = submit_err {
+            return Err(st);
         }
 
         if self.interface_version >= D3DWDDM2_0_DDI_INTERFACE_VERSION
@@ -1196,29 +1403,34 @@ fn buffer_has_nonzero_pixel(buf: &[u8]) -> bool {
     false
 }
 
+static PROC_DIAG_INFO: OnceLock<(u32, u32)> = OnceLock::new();
+
+#[inline]
 fn current_process_diag_info() -> (u32, u32) {
-    let Ok(path) = std::env::current_exe() else {
-        return (0, 0);
-    };
-    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-        return (0, 0);
-    };
-    let lower = name.to_ascii_lowercase();
-    let flag = if lower == "dwm.exe" {
-        viogpu_abi::umd_diag_flags::PROC_DWM
-    } else if lower == "wudfhost.exe" {
-        viogpu_abi::umd_diag_flags::PROC_WUDF
-    } else if lower == "logonui.exe" {
-        viogpu_abi::umd_diag_flags::PROC_LOGONUI
-    } else {
-        0
-    };
-    let b = name.as_bytes();
-    let tag = ((b.first().copied().unwrap_or(b' ') as u32) << 24)
-        | ((b.get(1).copied().unwrap_or(b' ') as u32) << 16)
-        | ((b.get(2).copied().unwrap_or(b' ') as u32) << 8)
-        | (b.get(3).copied().unwrap_or(b' ') as u32);
-    (flag, tag)
+    *PROC_DIAG_INFO.get_or_init(|| {
+        let Ok(path) = std::env::current_exe() else {
+            return (0, 0);
+        };
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            return (0, 0);
+        };
+        let lower = name.to_ascii_lowercase();
+        let flag = if lower == "dwm.exe" {
+            viogpu_abi::umd_diag_flags::PROC_DWM
+        } else if lower == "wudfhost.exe" {
+            viogpu_abi::umd_diag_flags::PROC_WUDF
+        } else if lower == "logonui.exe" {
+            viogpu_abi::umd_diag_flags::PROC_LOGONUI
+        } else {
+            0
+        };
+        let b = name.as_bytes();
+        let tag = ((b.first().copied().unwrap_or(b' ') as u32) << 24)
+            | ((b.get(1).copied().unwrap_or(b' ') as u32) << 16)
+            | ((b.get(2).copied().unwrap_or(b' ') as u32) << 8)
+            | (b.get(3).copied().unwrap_or(b' ') as u32);
+        (flag, tag)
+    })
 }
 
 fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
@@ -1299,11 +1511,18 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
                 }
             } else {
                 // Tight partial box (e.g., 64x64 cursor = 16 KiB): download packed rows with
-                // `offset=0, stride=w*bpp` and scatter into `res.shadow` at `(x0, y0)`.
+                // `offset=0, stride=w*bpp` into reusable `dev.pack_scratch` and scatter into `res.shadow`.
                 let box_stride = w.saturating_mul(bpp);
                 let packed_len = (box_stride as usize).saturating_mul(h as usize);
                 if packed_len > 0 && packed_len <= MAX_ESCAPE_TRANSFER_BYTES {
-                    let mut packed = vec![0u8; packed_len];
+                    let mut packed = core::mem::take(&mut dev.pack_scratch);
+                    if packed.capacity() < packed_len {
+                        let extra = packed_len.saturating_sub(packed.len());
+                        packed.reserve(extra);
+                    }
+                    unsafe {
+                        packed.set_len(packed_len);
+                    }
                     let box3d = VirtioGpuBox {
                         x: x0,
                         y: y0,
@@ -1312,7 +1531,7 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
                         h,
                         d: 1,
                     };
-                    if escape_transfer_from_host_3d(
+                    let ok = escape_transfer_from_host_3d(
                         dev.transport.as_mut(),
                         dev.ctx_id,
                         res.host_res_id,
@@ -1321,10 +1540,10 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
                         0,
                         box_stride,
                         packed_len as u32,
-                        &mut packed,
+                        &mut packed[..packed_len],
                     )
-                    .is_ok()
-                    {
+                    .is_ok();
+                    if ok {
                         let x_bytes = (x0 as usize).saturating_mul(bpp as usize);
                         let row_bytes = box_stride as usize;
                         for r in 0..(h as usize) {
@@ -1338,8 +1557,12 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
                             }
                         }
                         res.dirty_read_box = None;
+                        dev.pack_scratch = packed;
+                        dev.trim_pack_scratch();
                         return;
                     } else {
+                        dev.pack_scratch = packed;
+                        dev.trim_pack_scratch();
                         transfer_failed = true;
                     }
                 }
@@ -1580,18 +1803,20 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
             },
             0,
         );
-        let line = format!(
-            "LCK_F c{} r{} km={:X} {}x{} p={} s={} hr={:08X}",
-            dev.ctx_id,
-            res.host_res_id,
-            res.km_alloc_handle,
-            res.width,
-            res.height,
-            u8::from(res.is_present),
-            u8::from(res.is_shared),
-            last_lock_hr as u32
-        );
-        dev.log_trace(&line);
+        if dev.diag_log_lines < 24 {
+            let line = format!(
+                "LCK_F c{} r{} km={:X} {}x{} p={} s={} hr={:08X}",
+                dev.ctx_id,
+                res.host_res_id,
+                res.km_alloc_handle,
+                res.width,
+                res.height,
+                u8::from(res.is_present),
+                u8::from(res.is_shared),
+                last_lock_hr as u32
+            );
+            dev.log_trace(&line);
+        }
         return;
     }
 
@@ -1707,18 +1932,20 @@ unsafe fn sync_virgl_to_aperture_via_lock2(
         df |= viogpu_abi::umd_diag_flags::LOCK2_SYNC_ALLZERO;
     }
     dev.report_diag(df, 0, 0);
-    let line = format!(
-        "LCK c{} r{} km={:X} {}x{} nz={} px={:08X} f={}",
-        dev.ctx_id,
-        res.host_res_id,
-        res.km_alloc_handle,
-        res.width,
-        res.height,
-        u8::from(saw_nonzero),
-        px0,
-        u8::from(transfer_failed)
-    );
-    dev.log_trace(&line);
+    if dev.diag_log_lines < 24 {
+        let line = format!(
+            "LCK c{} r{} km={:X} {}x{} nz={} px={:08X} f={}",
+            dev.ctx_id,
+            res.host_res_id,
+            res.km_alloc_handle,
+            res.width,
+            res.height,
+            u8::from(saw_nonzero),
+            px0,
+            u8::from(transfer_failed)
+        );
+        dev.log_trace(&line);
+    }
 }
 
 #[inline]
@@ -1743,20 +1970,12 @@ unsafe fn mark_resource_dirty_for_aperture(dev: &mut UmdDevice, res_ptr: *mut Um
 
 #[inline]
 unsafe fn mark_active_rtvs_dirty_for_aperture(dev: &mut UmdDevice) {
-    if dev.active_rtv_handles.is_empty() {
+    if dev.active_rtvs_dirty_marked || dev.active_rtv_ptr_count == 0 {
         return;
     }
-    let mut ptrs = [core::ptr::null_mut::<UmdResource>(); 8];
-    let mut cnt = 0usize;
-    for &h in &dev.active_rtv_handles {
-        if cnt >= 8 {
-            break;
-        }
-        if let Some(&p) = dev.rtv_resources.get(&h) {
-            ptrs[cnt] = p;
-            cnt += 1;
-        }
-    }
+    dev.active_rtvs_dirty_marked = true;
+    let cnt = dev.active_rtv_ptr_count;
+    let ptrs = dev.active_rtv_ptrs;
     for &p in &ptrs[..cnt] {
         mark_resource_dirty_for_aperture(dev, p);
     }
@@ -1781,11 +2000,15 @@ unsafe fn flush_and_sync_dirty_aperture(dev: &mut UmdDevice) {
 // Official WDDM D3D10.2 / D3D11 UMD FFI Callback Entry Points
 // ---------------------------------------------------------------------------
 
+static UMD_TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+
 #[inline]
 fn umd_trace_enabled() -> bool {
-    std::env::var("VIOGPU_UMD_TRACE")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    *UMD_TRACE_ENABLED.get_or_init(|| {
+        std::env::var("VIOGPU_UMD_TRACE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
 }
 
 #[inline]
@@ -2066,6 +2289,8 @@ unsafe extern "system" fn umd_create_device(
                 ctx_id: 0,
                 sub_ctx_id: 1,
                 encoder: VirglEncoder::new(),
+                flush_scratch: Vec::new(),
+                pack_scratch: Vec::new(),
                 next_obj_handle: 1,
                 current_topology: PipePrimType::Triangles,
                 current_vertices_per_patch: 0,
@@ -2073,9 +2298,34 @@ unsafe extern "system" fn umd_create_device(
                 bound_ib_res: 0,
                 bound_ib_base_offset: 0,
                 bound_ib_effective_offset: 0,
-                active_rtv_handles: Vec::new(),
+                ib_bound_once: false,
+                active_rtv_handles: Vec::with_capacity(8),
                 active_dsv_handle: 0,
-                active_scissors: Vec::new(),
+                fb_state_bound: false,
+                active_rtv_ptrs: [core::ptr::null_mut(); 8],
+                active_rtv_ptr_count: 0,
+                active_rtvs_dirty_marked: false,
+                active_scissors: [VirglScissor {
+                    minx: 0,
+                    miny: 0,
+                    maxx: 0,
+                    maxy: 0,
+                }; 16],
+                active_scissor_count: 0,
+                bound_viewports: [VirglViewport {
+                    scale: [0.0; 3],
+                    translate: [0.0; 3],
+                }; 16],
+                bound_vp_count: 0,
+                bound_blend_handle: 0,
+                bound_blend_color_bits: [0; 4],
+                bound_blend_color_valid: false,
+                bound_sample_mask: 0xFFFF_FFFF,
+                bound_rs_handle: 0,
+                bound_dsa_handle: 0,
+                bound_stencil_ref: 0,
+                bound_stencil_ref_valid: false,
+                bound_input_layout: 0,
                 bound_vbs: [VirglVertexBuffer {
                     stride: 0,
                     offset: 0,
@@ -2083,18 +2333,21 @@ unsafe extern "system" fn umd_create_device(
                 }; 16],
                 bound_vb_count: 0,
                 active_shaders: [0u32; 6],
+                bound_ubs: [[(0, 0, 0); 16]; 6],
+                bound_srvs: [[0; 32]; 6],
                 bound_samplers: [[0u32; 16]; 6],
+                emitted_samplers: [[0u32; 16]; 6],
                 samplers_dirty: [false; 6],
-                shader_sampler_pairs: BTreeMap::new(),
+                shader_sampler_pairs: FastU32Map::default(),
                 marker_mode: 0,
                 hw_protection_enabled: false,
-                shaders: BTreeMap::new(),
-                surfaces: BTreeMap::new(),
-                rtv_resources: BTreeMap::new(),
-                rtv_metas: BTreeMap::new(),
+                shaders: FastU32Map::default(),
+                surfaces: FastU32Map::default(),
+                rtv_resources: FastU32Map::default(),
+                rtv_metas: FastU32Map::default(),
                 dirty_aperture_resources: Vec::new(),
-                srv_metas: BTreeMap::new(),
-                uav_metas: BTreeMap::new(),
+                srv_metas: FastU32Map::default(),
+                uav_metas: FastU32Map::default(),
                 resources: Vec::new(),
                 last_submitted_fence: 0,
                 reported_diag_flags: 0,
@@ -2882,6 +3135,7 @@ unsafe extern "system" fn dxgi_rotate_resource_identities(
         let active_dsv = dev.active_dsv_handle;
         dev.encoder.set_framebuffer_state(active_dsv, &active_rtvs);
     }
+    dev.active_rtvs_dirty_marked = false;
 
     // Rebind any existing VirGL SamplerViews pointing to rotated resources.
     let srv_updates: Vec<(u32, SrvMeta, u32)> = dev
@@ -3087,17 +3341,19 @@ unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRE
                     } else {
                         dev.report_diag(viogpu_abi::umd_diag_flags::PRESENT_CB_FAIL, hr as u32, 0);
                     }
-                    let line = format!(
-                        "PRS1 c{} s={} d={} {}x{} dr={} hr={:X}",
-                        dev.ctx_id,
-                        src.host_res_id,
-                        dst_info.map_or(0, |x| x.1),
-                        src.width,
-                        src.height,
-                        p.DirtyRects,
-                        hr as u32
-                    );
-                    dev.log_trace(&line);
+                    if dev.diag_log_lines < 24 {
+                        let line = format!(
+                            "PRS1 c{} s={} d={} {}x{} dr={} hr={:X}",
+                            dev.ctx_id,
+                            src.host_res_id,
+                            dst_info.map_or(0, |x| x.1),
+                            src.width,
+                            src.height,
+                            p.DirtyRects,
+                            hr as u32
+                        );
+                        dev.log_trace(&line);
+                    }
                 }
             }
             let (flush_id, flush_w, flush_h, should_flush) = match dst_info {
@@ -3718,43 +3974,71 @@ unsafe extern "system" fn umd_create_resource(
     }
 
     let mut shadow = ShadowBuffer::new();
+    let mut uploaded_inline_buffer = false;
     if !desc.pInitialDataUP.is_null() {
         let init = &*desc.pInitialDataUP;
         if !init.pSysMem.is_null() {
-            shadow.resize_payload(total_bytes.clamp(16, 128 * 1024 * 1024));
             let src_ptr = init.pSysMem as *const u8;
-            if target == PipeTextureTarget::Buffer {
-                // Never read past `width` bytes even when `shadow` is padded to 16 bytes.
-                let copy_len = (width as usize).min(shadow.len());
-                if copy_len > 0 {
-                    core::ptr::copy_nonoverlapping(src_ptr, shadow.as_mut_ptr(), copy_len);
-                }
+            if target == PipeTextureTarget::Buffer
+                && !is_cpu_staging_or_dynamic
+                && host_res_id != 0
+                && (width as usize) <= 40 * 1024
+            {
+                // Fast zero-shadow path for GPU-only static/default buffers (<= 40 KiB):
+                // encode inline write straight from `pInitialDataUP.pSysMem` without allocating
+                // or retaining a CPU shadow copy.
+                let init_bytes = core::slice::from_raw_parts(src_ptr, width as usize);
+                dev.encoder.resource_inline_write(
+                    host_res_id,
+                    0,
+                    0,
+                    width,
+                    0,
+                    0,
+                    0,
+                    0,
+                    width,
+                    1,
+                    1,
+                    init_bytes,
+                );
+                dev.maybe_auto_flush();
+                uploaded_inline_buffer = true;
             } else {
-                let rp = row_pitch as usize;
-                let src_pitch = if init.SysMemPitch > 0 {
-                    init.SysMemPitch as usize
+                shadow.resize_payload(total_bytes.clamp(16, 128 * 1024 * 1024));
+                if target == PipeTextureTarget::Buffer {
+                    // Never read past `width` bytes even when `shadow` is padded to 16 bytes.
+                    let copy_len = (width as usize).min(shadow.len());
+                    if copy_len > 0 {
+                        core::ptr::copy_nonoverlapping(src_ptr, shadow.as_mut_ptr(), copy_len);
+                    }
                 } else {
-                    rp
-                };
-                let copy_row = rp.min(src_pitch);
-                let src_slice_pitch = if init.SysMemSlicePitch > 0 {
-                    init.SysMemSlicePitch as usize
-                } else {
-                    src_pitch.saturating_mul(num_rows as usize)
-                };
-                let dst_slice_pitch = depth_pitch as usize;
-                for z in 0..(depth as usize) {
-                    let dst_z = z.saturating_mul(dst_slice_pitch);
-                    let src_z = z.saturating_mul(src_slice_pitch);
-                    for y in 0..(num_rows as usize) {
-                        let dst_off = dst_z.saturating_add(y.saturating_mul(rp));
-                        let src_off = src_z.saturating_add(y.saturating_mul(src_pitch));
-                        if copy_row > 0 && dst_off + copy_row <= shadow.len() {
-                            core::ptr::copy_nonoverlapping(
-                                src_ptr.add(src_off),
-                                shadow.as_mut_ptr().add(dst_off),
-                                copy_row,
-                            );
+                    let rp = row_pitch as usize;
+                    let src_pitch = if init.SysMemPitch > 0 {
+                        init.SysMemPitch as usize
+                    } else {
+                        rp
+                    };
+                    let copy_row = rp.min(src_pitch);
+                    let src_slice_pitch = if init.SysMemSlicePitch > 0 {
+                        init.SysMemSlicePitch as usize
+                    } else {
+                        src_pitch.saturating_mul(num_rows as usize)
+                    };
+                    let dst_slice_pitch = depth_pitch as usize;
+                    for z in 0..(depth as usize) {
+                        let dst_z = z.saturating_mul(dst_slice_pitch);
+                        let src_z = z.saturating_mul(src_slice_pitch);
+                        for y in 0..(num_rows as usize) {
+                            let dst_off = dst_z.saturating_add(y.saturating_mul(rp));
+                            let src_off = src_z.saturating_add(y.saturating_mul(src_pitch));
+                            if copy_row > 0 && dst_off + copy_row <= shadow.len() {
+                                core::ptr::copy_nonoverlapping(
+                                    src_ptr.add(src_off),
+                                    shadow.as_mut_ptr().add(dst_off),
+                                    copy_row,
+                                );
+                            }
                         }
                     }
                 }
@@ -3769,6 +4053,7 @@ unsafe extern "system" fn umd_create_resource(
         km_resource_handle,
         kmd_owns_host_res,
         is_dedicated_vram: want_dedicated_vram,
+        is_cpu_mappable: is_cpu_staging_or_dynamic,
         gpu_va: 0,
         gpu_va_size: 0,
         is_resident: false,
@@ -3807,7 +4092,10 @@ unsafe extern "system" fn umd_create_resource(
     });
 
     wddm2_bind_gpuva_and_residency(dev, &mut res);
-    if (res.is_present || res.is_shared || res.is_scanout_primary) && res.width >= 64 {
+    if dev.diag_log_lines < 24
+        && (res.is_present || res.is_shared || res.is_scanout_primary)
+        && res.width >= 64
+    {
         let line = format!(
             "CRES c{} r{} {}x{} df={} pf={} b={:X} p={} m={} s={} km={:X}",
             dev.ctx_id,
@@ -3826,7 +4114,14 @@ unsafe extern "system" fn umd_create_resource(
     }
 
     if !desc.pInitialDataUP.is_null() && res.host_res_id != 0 {
-        upload_resource_to_host(dev, &mut res);
+        if !uploaded_inline_buffer {
+            upload_resource_to_host(dev, &mut res);
+            // Release CPU shadow backing immediately for GPU-only (`DEFAULT`/`IMMUTABLE`) resources
+            // so static textures and vertex buffers never double resident RAM footprint.
+            if !res.is_cpu_mappable {
+                res.shadow.release();
+            }
+        }
 
         // Upload any additional mip levels / array slices provided in `pInitialDataUP[1..]`.
         let total_subresources = mip_levels.saturating_mul(array_size);
@@ -4042,6 +4337,7 @@ unsafe extern "system" fn umd_open_resource(
         km_resource_handle,
         kmd_owns_host_res,
         is_dedicated_vram,
+        is_cpu_mappable: false,
         gpu_va: 0,
         gpu_va_size: 0,
         is_resident: false,
@@ -4085,17 +4381,19 @@ unsafe extern "system" fn umd_open_resource(
         } else {
             dev.report_diag(viogpu_abi::umd_diag_flags::OPEN_RES_FALLBACK, 0, 2);
         }
-        let line = format!(
-            "OPEN c{} r{} {}x{} pf={} km={:X} ok={}",
-            dev.ctx_id,
-            res.host_res_id,
-            res.width,
-            res.height,
-            res.pipe_format as u32,
-            res.km_alloc_handle,
-            u8::from(opened_from_priv_data)
-        );
-        dev.log_trace(&line);
+        if dev.diag_log_lines < 24 {
+            let line = format!(
+                "OPEN c{} r{} {}x{} pf={} km={:X} ok={}",
+                dev.ctx_id,
+                res.host_res_id,
+                res.width,
+                res.height,
+                res.pipe_format as u32,
+                res.km_alloc_handle,
+                u8::from(opened_from_priv_data)
+            );
+            dev.log_trace(&line);
+        }
     }
     *(h_res.pDrvPrivate as *mut *mut UmdResource) = Box::into_raw(res);
 }
@@ -4117,10 +4415,16 @@ unsafe extern "system" fn umd_destroy_resource(
             dev.rtv_resources.retain(|_, &mut p| p != ptr);
             dev.rtv_metas.retain(|_, m| m.res_ptr != ptr);
             dev.srv_metas.retain(|_, m| m.res_ptr != ptr);
+            for slot in &mut dev.active_rtv_ptrs[..dev.active_rtv_ptr_count] {
+                if *slot == ptr {
+                    *slot = core::ptr::null_mut();
+                }
+            }
             if res.host_res_id != 0 {
-                // Scrub destroyed buffer handle from cached IA bindings so a subsequent
-                // `IASetVertexBuffers` / `DrawIndexed` never re-submits a dead `res_id`
-                // (which triggers `VIRGL_ERROR_CTX_ILLEGAL_RESOURCE` -> `ctx->in_error = true`).
+                dev.uav_metas.retain(|_, m| m.host_res_id != res.host_res_id);
+                // Scrub destroyed buffer handle from cached IA and UBO bindings so a subsequent
+                // `IASetVertexBuffers` / `DrawIndexed` / `SetConstantBuffers` never skips rebinding
+                // or re-submits a dead `res_id`.
                 for vb in &mut dev.bound_vbs {
                     if vb.res_handle == res.host_res_id {
                         vb.res_handle = 0;
@@ -4135,6 +4439,14 @@ unsafe extern "system" fn umd_destroy_resource(
                     dev.bound_ib_res = 0;
                     dev.bound_ib_base_offset = 0;
                     dev.bound_ib_effective_offset = 0;
+                    dev.ib_bound_once = false;
+                }
+                for stage_ubs in &mut dev.bound_ubs {
+                    for slot in stage_ubs.iter_mut() {
+                        if slot.0 == res.host_res_id {
+                            *slot = (0, 0, 0);
+                        }
+                    }
                 }
                 let _ = dev.flush();
                 if res.kmd_owns_host_res {
@@ -4258,11 +4570,21 @@ unsafe extern "system" fn umd_resource_map(
     res.mapped_subresource = subresource;
 
     if subresource == 0 || res.target == PipeTextureTarget::Buffer {
-        res.ensure_shadow();
-        if wants_read && res.host_res_id != 0 && !res.shadow.is_empty() {
-            if let Some(dev) = get_dev(h_dev) {
-                download_resource_from_host(dev, res);
+        if wants_read && res.host_res_id != 0 {
+            let freshly_uninit = res.ensure_shadow_for_full_read();
+            if !res.shadow.is_empty() {
+                if let Some(dev) = get_dev(h_dev) {
+                    download_resource_from_host(dev, res);
+                    // Safety net: if the initial download failed, zero freshly allocated uninit memory.
+                    if freshly_uninit && !res.has_downloaded_once {
+                        res.shadow.fill(0);
+                    }
+                } else if freshly_uninit {
+                    res.shadow.fill(0);
+                }
             }
+        } else {
+            res.ensure_shadow();
         }
         (*mapped).pData = res.shadow.as_mut_ptr() as PVOID;
         (*mapped).RowPitch = res.row_pitch;
@@ -4297,7 +4619,9 @@ unsafe extern "system" fn umd_resource_map(
 
     if wants_read && res.host_res_id != 0 {
         if let Some(dev) = get_dev(h_dev) {
-            let _ = dev.finish(2000);
+            // `controlq` is strictly FIFO: flushing pending `SUBMIT_3D` commands before
+            // `TransferFromHost3d` guarantees ordering without a redundant `WaitFence` round-trip.
+            let _ = dev.flush();
             let copy_len = (dp as usize).min(res.subres_shadow.len());
             if copy_len <= MAX_ESCAPE_TRANSFER_BYTES {
                 let box3d = VirtioGpuBox {
@@ -4336,13 +4660,13 @@ unsafe extern "system" fn umd_resource_unmap(
     let Some(res) = get_res(h_res) else {
         return;
     };
+    let sub = if subresource != 0 {
+        subresource
+    } else {
+        res.mapped_subresource
+    };
     if res.mapped_for_write {
         res.mapped_for_write = false;
-        let sub = if subresource != 0 {
-            subresource
-        } else {
-            res.mapped_subresource
-        };
         if let Some(dev) = get_dev(h_dev) {
             if sub == 0 || res.target == PipeTextureTarget::Buffer {
                 upload_resource_to_host(dev, res);
@@ -4403,6 +4727,11 @@ unsafe extern "system" fn umd_resource_unmap(
             }
         }
     }
+    // Release temporary mip/slice shadow buffer on Unmap so large textures never retain
+    // dead up-to-64-MiB `subres_shadow` buffers for their entire lifetime.
+    if sub != 0 && res.target != PipeTextureTarget::Buffer && !res.subres_shadow.is_empty() {
+        res.subres_shadow = Vec::new();
+    }
 }
 
 unsafe extern "system" fn umd_resource_is_staging_busy(
@@ -4433,8 +4762,8 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
     let src_ptr = src_data as *const u8;
 
     if res.target == PipeTextureTarget::Buffer {
-        res.ensure_shadow();
-        let buf_limit = (res.width as usize).min(res.shadow.len());
+        let keep_shadow = res.is_cpu_mappable || !res.shadow.is_empty() || res.host_res_id == 0;
+        let buf_limit = res.width as usize;
         let (start, len) = if !dst_box.is_null() {
             let b = &*dst_box;
             let s = (b.left.max(0) as usize).min(buf_limit);
@@ -4443,10 +4772,23 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
         } else {
             (0, buf_limit)
         };
-        if len > 0 && start + len <= res.shadow.len() {
-            core::ptr::copy_nonoverlapping(src_ptr, res.shadow.as_mut_ptr().add(start), len);
+        if len > 0 {
+            if keep_shadow {
+                res.ensure_shadow();
+                let copy_len = len.min(res.shadow.len().saturating_sub(start));
+                if copy_len > 0 {
+                    core::ptr::copy_nonoverlapping(
+                        src_ptr,
+                        res.shadow.as_mut_ptr().add(start),
+                        copy_len,
+                    );
+                }
+            } else {
+                res.mark_dirty_read_full();
+            }
             if let Some(dev) = get_dev(h_dev) {
                 if res.host_res_id != 0 {
+                    let src_slice = core::slice::from_raw_parts(src_ptr, len);
                     if len <= 8192 {
                         // In-stream inline write guarantees strict ordering with any buffered
                         // Draws in `dev.encoder` (crucial for D2D/DWrite/DWM per-draw CB updates).
@@ -4462,7 +4804,7 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
                             len as u32,
                             1,
                             1,
-                            &res.shadow[start..start + len],
+                            src_slice,
                         );
                         dev.maybe_auto_flush();
                     } else {
@@ -4488,7 +4830,7 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
                                 0,
                                 0,
                                 0,
-                                &res.shadow[cur_start..cur_start + chunk],
+                                &src_slice[off..off + chunk],
                             );
                             off += chunk;
                         }
@@ -4548,58 +4890,101 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
     let safe_row_bytes = copy_bytes.min(src_p);
 
     if dst_subresource == 0 {
-        res.ensure_shadow();
-        let row_p = res.row_pitch as usize;
-        let bx_bytes = bx0.saturating_mul(block_bytes);
-        let total_rows = res.num_rows.max(1) as usize;
-        let shadow_row_bytes = safe_row_bytes.min(row_p.saturating_sub(bx_bytes));
-        let shadow_rows = copy_rows.min(total_rows.saturating_sub(by0));
-        for y in 0..shadow_rows {
-            let dst_off = (by0 + y).saturating_mul(row_p).saturating_add(bx_bytes);
-            let src_off = y.saturating_mul(src_p);
-            if shadow_row_bytes > 0 && dst_off + shadow_row_bytes <= res.shadow.len() {
-                core::ptr::copy_nonoverlapping(
-                    src_ptr.add(src_off),
-                    res.shadow.as_mut_ptr().add(dst_off),
-                    shadow_row_bytes,
-                );
+        let keep_shadow = res.is_cpu_mappable || !res.shadow.is_empty() || res.host_res_id == 0;
+        if keep_shadow {
+            res.ensure_shadow();
+            let row_p = res.row_pitch as usize;
+            let bx_bytes = bx0.saturating_mul(block_bytes);
+            let total_rows = res.num_rows.max(1) as usize;
+            let shadow_row_bytes = safe_row_bytes.min(row_p.saturating_sub(bx_bytes));
+            let shadow_rows = copy_rows.min(total_rows.saturating_sub(by0));
+            for y in 0..shadow_rows {
+                let dst_off = (by0 + y).saturating_mul(row_p).saturating_add(bx_bytes);
+                let src_off = y.saturating_mul(src_p);
+                if shadow_row_bytes > 0 && dst_off + shadow_row_bytes <= res.shadow.len() {
+                    core::ptr::copy_nonoverlapping(
+                        src_ptr.add(src_off),
+                        res.shadow.as_mut_ptr().add(dst_off),
+                        shadow_row_bytes,
+                    );
+                }
             }
+        } else {
+            res.mark_dirty_read_rect(
+                x0 as u32,
+                y0 as u32,
+                (x1 - x0) as u32,
+                (y1 - y0) as u32,
+            );
         }
     }
 
     if let Some(dev) = get_dev(h_dev) {
         if res.host_res_id != 0 {
             let total_packed_bytes = copy_rows.saturating_mul(copy_bytes);
+            let tightly_packed = src_p == copy_bytes && safe_row_bytes == copy_bytes;
             if total_packed_bytes <= 40 * 1024 && !res.pipe_format.is_block_compressed() {
                 // Fast in-stream inline texture upload (e.g. DirectWrite glyph atlas & DWM dirty
                 // tiles <= 40 KiB): preserves strict FIFO order with buffered Draws with ZERO
                 // `flush()`, ZERO `DxgkDdiEscape(TransferToHost3d)`, and ZERO fence wait!
-                let mut packed = vec![0u8; total_packed_bytes];
-                for r in 0..copy_rows {
-                    let s_off = r.saturating_mul(src_p);
-                    let d_off = r.saturating_mul(copy_bytes);
-                    core::ptr::copy_nonoverlapping(
-                        src_ptr.add(s_off),
-                        packed.as_mut_ptr().add(d_off),
-                        safe_row_bytes,
-                    );
-                }
                 let tex_y = (by0 * bh) as u32;
                 let tex_h = (y1 - y0).max(1) as u32;
-                dev.encoder.resource_inline_write(
-                    res.host_res_id,
-                    level,
-                    0,
-                    copy_bytes as u32,
-                    packed.len() as u32,
-                    x0 as u32,
-                    tex_y.min(mip_h.saturating_sub(1)),
-                    layer,
-                    (x1 - x0) as u32,
-                    tex_h,
-                    1,
-                    &packed,
-                );
+                if tightly_packed {
+                    let direct_slice = core::slice::from_raw_parts(src_ptr, total_packed_bytes);
+                    dev.encoder.resource_inline_write(
+                        res.host_res_id,
+                        level,
+                        0,
+                        copy_bytes as u32,
+                        total_packed_bytes as u32,
+                        x0 as u32,
+                        tex_y.min(mip_h.saturating_sub(1)),
+                        layer,
+                        (x1 - x0) as u32,
+                        tex_h,
+                        1,
+                        direct_slice,
+                    );
+                } else {
+                    let mut packed = core::mem::take(&mut dev.pack_scratch);
+                    if packed.capacity() < total_packed_bytes {
+                        let extra = total_packed_bytes.saturating_sub(packed.len());
+                        packed.reserve(extra);
+                    }
+                    packed.set_len(total_packed_bytes);
+                    for r in 0..copy_rows {
+                        let s_off = r.saturating_mul(src_p);
+                        let d_off = r.saturating_mul(copy_bytes);
+                        core::ptr::copy_nonoverlapping(
+                            src_ptr.add(s_off),
+                            packed.as_mut_ptr().add(d_off),
+                            safe_row_bytes,
+                        );
+                        if safe_row_bytes < copy_bytes {
+                            core::ptr::write_bytes(
+                                packed.as_mut_ptr().add(d_off + safe_row_bytes),
+                                0,
+                                copy_bytes - safe_row_bytes,
+                            );
+                        }
+                    }
+                    dev.encoder.resource_inline_write(
+                        res.host_res_id,
+                        level,
+                        0,
+                        copy_bytes as u32,
+                        total_packed_bytes as u32,
+                        x0 as u32,
+                        tex_y.min(mip_h.saturating_sub(1)),
+                        layer,
+                        (x1 - x0) as u32,
+                        tex_h,
+                        1,
+                        &packed[..total_packed_bytes],
+                    );
+                    dev.pack_scratch = packed;
+                    dev.trim_pack_scratch();
+                }
                 dev.maybe_auto_flush();
                 return;
             }
@@ -4608,16 +4993,7 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
             let mut row = 0usize;
             while row < copy_rows {
                 let chunk_rows = rows_per_chunk.min(copy_rows - row);
-                let mut packed = vec![0u8; chunk_rows.saturating_mul(copy_bytes)];
-                for r in 0..chunk_rows {
-                    let s_off = (row + r).saturating_mul(src_p);
-                    let d_off = r.saturating_mul(copy_bytes);
-                    core::ptr::copy_nonoverlapping(
-                        src_ptr.add(s_off),
-                        packed.as_mut_ptr().add(d_off),
-                        safe_row_bytes,
-                    );
-                }
+                let chunk_bytes = chunk_rows.saturating_mul(copy_bytes);
                 let tex_y = ((by0 + row) * bh) as u32;
                 let max_h = (y1 as u32).saturating_sub(tex_y).max(1);
                 let tex_h = ((chunk_rows * bh) as u32).min(max_h).max(1);
@@ -4629,17 +5005,61 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
                     h: tex_h,
                     d: 1,
                 };
-                if let Ok(fence) = escape_transfer_to_host_3d(
-                    dev.transport.as_mut(),
-                    dev.ctx_id,
-                    res.host_res_id,
-                    box3d,
-                    0,
-                    level,
-                    copy_bytes as u32,
-                    packed.len() as u32,
-                    &packed,
-                ) {
+                let transfer_res = if tightly_packed {
+                    let src_slice = core::slice::from_raw_parts(
+                        src_ptr.add(row.saturating_mul(src_p)),
+                        chunk_bytes,
+                    );
+                    escape_transfer_to_host_3d(
+                        dev.transport.as_mut(),
+                        dev.ctx_id,
+                        res.host_res_id,
+                        box3d,
+                        0,
+                        level,
+                        copy_bytes as u32,
+                        chunk_bytes as u32,
+                        src_slice,
+                    )
+                } else {
+                    let mut packed = core::mem::take(&mut dev.pack_scratch);
+                    if packed.capacity() < chunk_bytes {
+                        let extra = chunk_bytes.saturating_sub(packed.len());
+                        packed.reserve(extra);
+                    }
+                    packed.set_len(chunk_bytes);
+                    for r in 0..chunk_rows {
+                        let s_off = (row + r).saturating_mul(src_p);
+                        let d_off = r.saturating_mul(copy_bytes);
+                        core::ptr::copy_nonoverlapping(
+                            src_ptr.add(s_off),
+                            packed.as_mut_ptr().add(d_off),
+                            safe_row_bytes,
+                        );
+                        if safe_row_bytes < copy_bytes {
+                            core::ptr::write_bytes(
+                                packed.as_mut_ptr().add(d_off + safe_row_bytes),
+                                0,
+                                copy_bytes - safe_row_bytes,
+                            );
+                        }
+                    }
+                    let res_tr = escape_transfer_to_host_3d(
+                        dev.transport.as_mut(),
+                        dev.ctx_id,
+                        res.host_res_id,
+                        box3d,
+                        0,
+                        level,
+                        copy_bytes as u32,
+                        chunk_bytes as u32,
+                        &packed[..chunk_bytes],
+                    );
+                    dev.pack_scratch = packed;
+                    dev.trim_pack_scratch();
+                    res_tr
+                };
+                if let Ok(fence) = transfer_res {
                     if fence != 0 && row + chunk_rows < copy_rows {
                         let _ = escape_wait_fence(dev.transport.as_mut(), fence, 2000);
                     }
@@ -4728,9 +5148,14 @@ unsafe extern "system" fn umd_resource_copy(
             }
         }
     }
-    let copy_len = dst.shadow.len().min(src.shadow.len());
-    if copy_len > 0 {
-        dst.shadow[..copy_len].copy_from_slice(&src.shadow[..copy_len]);
+    // In offline mode (`host_res_id == 0`), mirror shadow bytes on CPU; for live GPU resources,
+    // `resource_copy_region` / `blit` executes on host GPU and `mark_resource_dirty_for_aperture`
+    // marks `dst` dirty for readback, avoiding a wasted multi-megabyte CPU memcpy.
+    if dst.host_res_id == 0 || src.host_res_id == 0 {
+        let copy_len = dst.shadow.len().min(src.shadow.len());
+        if copy_len > 0 {
+            dst.shadow[..copy_len].copy_from_slice(&src.shadow[..copy_len]);
+        }
     }
     mark_resource_dirty_for_aperture(dev, dst as *mut UmdResource);
     dev.report_diag(viogpu_abi::umd_diag_flags::COPY_CALLED, 0, 0);
@@ -5086,6 +5511,16 @@ unsafe extern "system" fn umd_destroy_render_target_view(
             dev.surfaces.remove(&handle);
             dev.rtv_resources.remove(&handle);
             dev.rtv_metas.remove(&handle);
+            let mut ptr_count = 0usize;
+            for &h in &dev.active_rtv_handles {
+                if let Some(&p) = dev.rtv_resources.get(&h) {
+                    dev.active_rtv_ptrs[ptr_count] = p;
+                    ptr_count += 1;
+                }
+            }
+            dev.active_rtv_ptr_count = ptr_count;
+            dev.active_rtvs_dirty_marked = false;
+            dev.fb_state_bound = false;
         }
         write_handle_u32(h_rtv.pDrvPrivate, 0);
     }
@@ -5147,6 +5582,7 @@ unsafe extern "system" fn umd_destroy_depth_stencil_view(
         if let Some(dev) = get_dev(h_dev) {
             if dev.active_dsv_handle == handle {
                 dev.active_dsv_handle = 0;
+                dev.fb_state_bound = false;
             }
             dev.encoder.destroy_object(VirglObjectType::Surface, handle);
         }
@@ -5264,6 +5700,13 @@ unsafe extern "system" fn umd_destroy_shader_resource_view(
     let handle = read_handle_u32(h_srv.pDrvPrivate);
     if handle != 0 {
         if let Some(dev) = get_dev(h_dev) {
+            for stage_srvs in &mut dev.bound_srvs {
+                for slot in stage_srvs.iter_mut() {
+                    if *slot == handle {
+                        *slot = 0;
+                    }
+                }
+            }
             dev.encoder
                 .destroy_object(VirglObjectType::SamplerView, handle);
             dev.srv_metas.remove(&handle);
@@ -5282,54 +5725,46 @@ unsafe fn bind_uavs_for_stage(
     if uavs.is_null() || num_uavs == 0 {
         return;
     }
-    let mut buffers = Vec::new();
-    let mut images = Vec::new();
+    let count = (num_uavs as usize).min(16);
+    let mut buffers = [VirglShaderBuffer::default(); 16];
+    let mut images = [VirglShaderImage {
+        format: PipeFormat::None,
+        access: 0,
+        layer_offset: 0,
+        level_size: 0,
+        res_handle: 0,
+    }; 16];
     let mut has_buf = false;
     let mut has_img = false;
-    for i in 0..(num_uavs as usize) {
+    for i in 0..count {
         let h = read_handle_u32((*uavs.add(i)).pDrvPrivate);
         if let Some(&meta) = dev.uav_metas.get(&h) {
             if meta.is_buffer {
                 has_buf = true;
-                buffers.push(VirglShaderBuffer {
+                buffers[i] = VirglShaderBuffer {
                     offset: meta.first_byte,
                     length: meta.byte_len,
                     res_handle: meta.host_res_id,
-                });
-                images.push(VirglShaderImage {
-                    format: PipeFormat::None,
-                    access: 0,
-                    layer_offset: 0,
-                    level_size: 0,
-                    res_handle: 0,
-                });
+                };
             } else {
                 has_img = true;
-                images.push(VirglShaderImage {
+                images[i] = VirglShaderImage {
                     format: meta.pipe_format,
                     access: 0x03, // PIPE_IMAGE_ACCESS_READ_WRITE
                     layer_offset: (meta.first_layer & 0xFFFF) | ((meta.last_layer & 0xFFFF) << 16),
                     level_size: meta.mip_slice,
                     res_handle: meta.host_res_id,
-                });
-                buffers.push(VirglShaderBuffer::default());
+                };
             }
-        } else {
-            buffers.push(VirglShaderBuffer::default());
-            images.push(VirglShaderImage {
-                format: PipeFormat::None,
-                access: 0,
-                layer_offset: 0,
-                level_size: 0,
-                res_handle: 0,
-            });
         }
     }
     if has_buf {
-        dev.encoder.set_shader_buffers(stage, start_slot, &buffers);
+        dev.encoder
+            .set_shader_buffers(stage, start_slot, &buffers[..count]);
     }
     if has_img {
-        dev.encoder.set_shader_images(stage, start_slot, &images);
+        dev.encoder
+            .set_shader_images(stage, start_slot, &images[..count]);
     }
 }
 
@@ -5349,15 +5784,17 @@ unsafe extern "system" fn umd_set_render_targets(
     let Some(dev) = get_dev(h_dev) else {
         return;
     };
-    let mut handles = Vec::with_capacity(num_rtvs as usize);
-    if !rtvs.is_null() {
-        for i in 0..(num_rtvs as usize) {
-            let h = read_handle_u32((*rtvs.add(i)).pDrvPrivate);
-            handles.push(h);
-        }
+    let mut handles = [0u32; 8];
+    let count = if !rtvs.is_null() {
+        (num_rtvs as usize).min(8)
+    } else {
+        0
+    };
+    for i in 0..count {
+        handles[i] = read_handle_u32((*rtvs.add(i)).pDrvPrivate);
     }
     let dsv = read_handle_u32(h_dsv.pDrvPrivate);
-    dev.set_render_targets(&handles, dsv);
+    dev.set_render_targets(&handles[..count], dsv);
     if !uavs.is_null() && num_uavs > 0 {
         bind_uavs_for_stage(
             dev,
@@ -5382,23 +5819,20 @@ unsafe extern "system" fn umd_create_element_layout(
         return;
     };
     let desc = &*args;
-    let mut elements = Vec::new();
+    let mut elements = [VirglVertexElement {
+        src_offset: 0,
+        instance_divisor: 0,
+        vertex_buffer_index: 0,
+        src_format: PipeFormat::R32G32B32A32Float,
+    }; 32];
+    let mut slot_count = 0usize;
     if !desc.pVertexElements.is_null() && desc.NumElements > 0 {
         let mut max_reg = 0usize;
         for i in 0..(desc.NumElements as usize) {
             let el = &*desc.pVertexElements.add(i);
             max_reg = max_reg.max((el.InputRegister as usize).min(31));
         }
-        let slot_count = (max_reg + 1).max(desc.NumElements as usize).min(32);
-        elements.resize(
-            slot_count,
-            VirglVertexElement {
-                src_offset: 0,
-                instance_divisor: 0,
-                vertex_buffer_index: 0,
-                src_format: PipeFormat::R32G32B32A32Float,
-            },
-        );
+        slot_count = (max_reg + 1).max(desc.NumElements as usize).min(32);
         let mut running_offsets = [0u32; 32];
         for i in 0..(desc.NumElements as usize) {
             let el = &*desc.pVertexElements.add(i);
@@ -5427,7 +5861,7 @@ unsafe extern "system" fn umd_create_element_layout(
             };
         }
     }
-    let handle = dev.create_input_layout(&elements);
+    let handle = dev.create_input_layout(&elements[..slot_count]);
     write_handle_u32(h_layout.pDrvPrivate, handle);
 }
 
@@ -5438,6 +5872,9 @@ unsafe extern "system" fn umd_destroy_element_layout(
     let handle = read_handle_u32(h_layout.pDrvPrivate);
     if handle != 0 {
         if let Some(dev) = get_dev(h_dev) {
+            if dev.bound_input_layout == handle {
+                dev.bound_input_layout = 0;
+            }
             dev.encoder
                 .destroy_object(VirglObjectType::VertexElements, handle);
         }
@@ -5663,6 +6100,9 @@ unsafe extern "system" fn umd_destroy_blend_state(
     let handle = read_handle_u32(h_blend.pDrvPrivate);
     if handle != 0 {
         if let Some(dev) = get_dev(h_dev) {
+            if dev.bound_blend_handle == handle {
+                dev.bound_blend_handle = 0;
+            }
             dev.encoder.destroy_object(VirglObjectType::Blend, handle);
         }
         write_handle_u32(h_blend.pDrvPrivate, 0);
@@ -5715,6 +6155,9 @@ unsafe extern "system" fn umd_destroy_depth_stencil_state(
     let handle = read_handle_u32(h_dsa.pDrvPrivate);
     if handle != 0 {
         if let Some(dev) = get_dev(h_dev) {
+            if dev.bound_dsa_handle == handle {
+                dev.bound_dsa_handle = 0;
+            }
             dev.encoder.destroy_object(VirglObjectType::Dsa, handle);
         }
         write_handle_u32(h_dsa.pDrvPrivate, 0);
@@ -5777,6 +6220,9 @@ unsafe extern "system" fn umd_destroy_rasterizer_state(
     let handle = read_handle_u32(h_rs.pDrvPrivate);
     if handle != 0 {
         if let Some(dev) = get_dev(h_dev) {
+            if dev.bound_rs_handle == handle {
+                dev.bound_rs_handle = 0;
+            }
             dev.encoder
                 .destroy_object(VirglObjectType::Rasterizer, handle);
         }
@@ -5850,6 +6296,13 @@ unsafe extern "system" fn umd_destroy_sampler(
                     }
                 }
             }
+            for stage_emitted in &mut dev.emitted_samplers {
+                for slot in stage_emitted.iter_mut() {
+                    if *slot == handle {
+                        *slot = 0;
+                    }
+                }
+            }
             dev.encoder
                 .destroy_object(VirglObjectType::SamplerState, handle);
         }
@@ -5882,22 +6335,27 @@ struct StageIoSignaturesHeader {
     num_input_entries: u32,
 }
 
-unsafe fn extract_input_sys_values(interface_version: u32, sigs: PVOID) -> Vec<(u32, u32)> {
-    let mut out = Vec::new();
+unsafe fn extract_input_sys_values(
+    interface_version: u32,
+    sigs: PVOID,
+    out_buf: &mut [(u32, u32); 64],
+) -> usize {
     if sigs.is_null() {
-        return out;
+        return 0;
     }
     let hdr = &*(sigs as *const StageIoSignaturesHeader);
     if hdr.p_input_signature.is_null() || hdr.num_input_entries == 0 {
-        return out;
+        return 0;
     }
     let count = (hdr.num_input_entries as usize).min(64);
+    let mut len = 0usize;
     if interface_version >= D3D11_1_DDI_INTERFACE_VERSION {
         let ptr = hdr.p_input_signature as *const D3d11_1SignatureEntry;
         for i in 0..count {
             let e = &*ptr.add(i);
             if e.system_value != 0 {
-                out.push((e.register, e.system_value));
+                out_buf[len] = (e.register, e.system_value);
+                len += 1;
             }
         }
     } else {
@@ -5905,11 +6363,12 @@ unsafe fn extract_input_sys_values(interface_version: u32, sigs: PVOID) -> Vec<(
         for i in 0..count {
             let e = &*ptr.add(i);
             if e.system_value != 0 {
-                out.push((e.register, e.system_value));
+                out_buf[len] = (e.register, e.system_value);
+                len += 1;
             }
         }
     }
-    out
+    len
 }
 
 unsafe fn create_shader_common(
@@ -5928,8 +6387,9 @@ unsafe fn create_shader_common(
     };
     let num_dwords = (*shader_code.add(1) as usize).clamp(2, 65536);
     let raw_bytes = core::slice::from_raw_parts(shader_code as *const u8, num_dwords * 4);
-    let input_sys_values = extract_input_sys_values(dev.interface_version, sigs);
-    let handle = match dev.create_shader_from_dxbc_with_sigs(raw_bytes, &input_sys_values) {
+    let mut sig_buf = [(0u32, 0u32); 64];
+    let sig_len = extract_input_sys_values(dev.interface_version, sigs, &mut sig_buf);
+    let handle = match dev.create_shader_from_dxbc_with_sigs(raw_bytes, &sig_buf[..sig_len]) {
         Ok(h) if h != 0 => {
             dev.report_diag(viogpu_abi::umd_diag_flags::SHADER_OK, 0, 0);
             h
@@ -6192,6 +6652,11 @@ unsafe extern "system" fn umd_destroy_shader(
     let handle = read_handle_u32(h_shader.pDrvPrivate);
     if handle != 0 {
         if let Some(dev) = get_dev(h_dev) {
+            for slot in &mut dev.active_shaders {
+                if *slot == handle {
+                    *slot = 0;
+                }
+            }
             dev.encoder.destroy_object(VirglObjectType::Shader, handle);
             dev.shaders.remove(&handle);
             dev.shader_sampler_pairs.remove(&handle);
@@ -6213,6 +6678,7 @@ unsafe fn set_constant_buffers_stage(
     if buffers.is_null() {
         return;
     }
+    let stage_idx = pipe_shader_stage_idx(stage);
     for i in 0..(num_buffers as usize) {
         let ubo_idx = start_slot.saturating_add(i as u32).saturating_add(1);
         if ubo_idx >= 16 {
@@ -6221,6 +6687,11 @@ unsafe fn set_constant_buffers_stage(
         let h = *buffers.add(i);
         let (res_id, len) = get_res(h).map_or((0, 0), |r| (r.host_res_id, r.width));
         let eff_res = if len > 0 { res_id } else { 0 };
+        let key = (eff_res, 0u32, len);
+        if dev.bound_ubs[stage_idx][ubo_idx as usize] == key {
+            continue;
+        }
+        dev.bound_ubs[stage_idx][ubo_idx as usize] = key;
         dev.encoder
             .set_uniform_buffer(stage, ubo_idx, 0, len, eff_res);
     }
@@ -6317,12 +6788,23 @@ unsafe fn set_shader_resources_stage(
     if views.is_null() || num_views == 0 || start_slot >= 32 {
         return;
     }
+    let stage_idx = pipe_shader_stage_idx(stage);
     let clamped_num = (num_views as usize).min(32 - start_slot as usize);
-    let mut handles = Vec::with_capacity(clamped_num);
+    let mut handles = [0u32; 32];
+    let mut changed = false;
     for i in 0..clamped_num {
-        handles.push(read_handle_u32((*views.add(i)).pDrvPrivate));
+        let h = read_handle_u32((*views.add(i)).pDrvPrivate);
+        handles[i] = h;
+        let slot = (start_slot as usize) + i;
+        if dev.bound_srvs[stage_idx][slot] != h {
+            dev.bound_srvs[stage_idx][slot] = h;
+            changed = true;
+        }
     }
-    dev.encoder.set_sampler_views(stage, start_slot, &handles);
+    if changed {
+        dev.encoder
+            .set_sampler_views(stage, start_slot, &handles[..clamped_num]);
+    }
 }
 
 unsafe extern "system" fn umd_vs_set_shader_resources(
@@ -6411,18 +6893,35 @@ unsafe fn set_samplers_stage(
     }
     let stage_idx = pipe_shader_stage_idx(stage);
     let clamped_num = (num_samplers as usize).min(16 - start_slot as usize);
-    let mut handles = Vec::with_capacity(clamped_num);
+    let mut handles = [0u32; 16];
+    let mut changed = false;
+    let mut emitted_changed = false;
     for i in 0..clamped_num {
         let h = read_handle_u32((*samplers.add(i)).pDrvPrivate);
-        handles.push(h);
-        let slot = (start_slot as usize).saturating_add(i);
-        if slot < 16 {
+        handles[i] = h;
+        let slot = (start_slot as usize) + i;
+        if dev.bound_samplers[stage_idx][slot] != h {
             dev.bound_samplers[stage_idx][slot] = h;
+            changed = true;
+        }
+        if dev.emitted_samplers[stage_idx][slot] != h {
+            emitted_changed = true;
         }
     }
-    dev.samplers_dirty[stage_idx] = true;
-    dev.encoder
-        .bind_sampler_states(stage, start_slot, &handles);
+    if changed {
+        dev.samplers_dirty[stage_idx] = true;
+    }
+    // Emit immediately only when the active shader has no remapped sampler pairs (avoiding
+    // double emission right before `sync_sampler_bindings` overwrites the exact same slots).
+    let active_sh = dev.active_shaders[stage_idx];
+    let has_remap = active_sh != 0 && dev.shader_sampler_pairs.contains_key(&active_sh);
+    if emitted_changed && !has_remap {
+        for i in 0..clamped_num {
+            dev.emitted_samplers[stage_idx][(start_slot as usize) + i] = handles[i];
+        }
+        dev.encoder
+            .bind_sampler_states(stage, start_slot, &handles[..clamped_num]);
+    }
 }
 
 unsafe extern "system" fn umd_vs_set_samplers(
@@ -6506,6 +7005,9 @@ unsafe extern "system" fn umd_ds_set_samplers(
 unsafe extern "system" fn umd_vs_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D3D10DDI_HSHADER) {
     if let Some(dev) = get_dev(h_dev) {
         let handle = read_handle_u32(h_shader.pDrvPrivate);
+        if dev.active_shaders[0] == handle {
+            return;
+        }
         dev.active_shaders[0] = handle;
         dev.samplers_dirty[0] = true;
         dev.encoder.bind_shader(handle, PipeShaderType::Vertex);
@@ -6515,6 +7017,9 @@ unsafe extern "system" fn umd_vs_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D
 unsafe extern "system" fn umd_ps_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D3D10DDI_HSHADER) {
     if let Some(dev) = get_dev(h_dev) {
         let handle = read_handle_u32(h_shader.pDrvPrivate);
+        if dev.active_shaders[1] == handle {
+            return;
+        }
         dev.active_shaders[1] = handle;
         dev.samplers_dirty[1] = true;
         dev.encoder.bind_shader(handle, PipeShaderType::Fragment);
@@ -6524,6 +7029,9 @@ unsafe extern "system" fn umd_ps_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D
 unsafe extern "system" fn umd_cs_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D3D10DDI_HSHADER) {
     if let Some(dev) = get_dev(h_dev) {
         let handle = read_handle_u32(h_shader.pDrvPrivate);
+        if dev.active_shaders[5] == handle {
+            return;
+        }
         dev.active_shaders[5] = handle;
         dev.samplers_dirty[5] = true;
         dev.encoder.bind_shader(handle, PipeShaderType::Compute);
@@ -6533,6 +7041,9 @@ unsafe extern "system" fn umd_cs_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D
 unsafe extern "system" fn umd_gs_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D3D10DDI_HSHADER) {
     if let Some(dev) = get_dev(h_dev) {
         let handle = read_handle_u32(h_shader.pDrvPrivate);
+        if dev.active_shaders[2] == handle {
+            return;
+        }
         dev.active_shaders[2] = handle;
         dev.samplers_dirty[2] = true;
         dev.encoder.bind_shader(handle, PipeShaderType::Geometry);
@@ -6542,6 +7053,9 @@ unsafe extern "system" fn umd_gs_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D
 unsafe extern "system" fn umd_hs_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D3D10DDI_HSHADER) {
     if let Some(dev) = get_dev(h_dev) {
         let handle = read_handle_u32(h_shader.pDrvPrivate);
+        if dev.active_shaders[3] == handle {
+            return;
+        }
         dev.active_shaders[3] = handle;
         dev.samplers_dirty[3] = true;
         dev.encoder.bind_shader(handle, PipeShaderType::TessCtrl);
@@ -6551,6 +7065,9 @@ unsafe extern "system" fn umd_hs_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D
 unsafe extern "system" fn umd_ds_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D3D10DDI_HSHADER) {
     if let Some(dev) = get_dev(h_dev) {
         let handle = read_handle_u32(h_shader.pDrvPrivate);
+        if dev.active_shaders[4] == handle {
+            return;
+        }
         dev.active_shaders[4] = handle;
         dev.samplers_dirty[4] = true;
         dev.encoder.bind_shader(handle, PipeShaderType::TessEval);
@@ -6713,10 +7230,13 @@ unsafe extern "system" fn umd_ia_set_input_layout(
     h_layout: D3D10DDI_HELEMENTLAYOUT,
 ) {
     if let Some(dev) = get_dev(h_dev) {
-        dev.encoder.bind_object(
-            VirglObjectType::VertexElements,
-            read_handle_u32(h_layout.pDrvPrivate),
-        );
+        let handle = read_handle_u32(h_layout.pDrvPrivate);
+        if dev.bound_input_layout == handle {
+            return;
+        }
+        dev.bound_input_layout = handle;
+        dev.encoder
+            .bind_object(VirglObjectType::VertexElements, handle);
     }
 }
 
@@ -6732,15 +7252,20 @@ unsafe extern "system" fn umd_ia_set_vertex_buffers(
         if buffers.is_null() || strides.is_null() || offsets.is_null() || num_buffers == 0 {
             return;
         }
+        let mut changed = false;
         for i in 0..(num_buffers as usize) {
             let slot = (start_slot as usize).saturating_add(i);
             if slot < dev.bound_vbs.len() {
                 let res_handle = get_res(*buffers.add(i)).map_or(0, |r| r.host_res_id);
-                dev.bound_vbs[slot] = VirglVertexBuffer {
+                let vb = VirglVertexBuffer {
                     stride: *strides.add(i),
                     offset: *offsets.add(i),
                     res_handle,
                 };
+                if dev.bound_vbs[slot] != vb {
+                    dev.bound_vbs[slot] = vb;
+                    changed = true;
+                }
             }
         }
         let end_slot = (start_slot as usize)
@@ -6748,10 +7273,12 @@ unsafe extern "system" fn umd_ia_set_vertex_buffers(
             .min(dev.bound_vbs.len());
         if end_slot > dev.bound_vb_count {
             dev.bound_vb_count = end_slot;
+            changed = true;
         }
-        let count = dev.bound_vb_count;
-        let vbs_copy: Vec<VirglVertexBuffer> = dev.bound_vbs[..count].to_vec();
-        dev.set_vertex_buffers(&vbs_copy);
+        if changed {
+            let count = dev.bound_vb_count;
+            dev.encoder.set_vertex_buffers(&dev.bound_vbs[..count]);
+        }
     }
 }
 
@@ -6768,6 +7295,15 @@ unsafe extern "system" fn umd_ia_set_index_buffer(
             4
         };
         let res_handle = get_res(h_buf).map_or(0, |r| r.host_res_id);
+        if dev.ib_bound_once
+            && dev.bound_ib_res == res_handle
+            && dev.current_index_size == index_size
+            && dev.bound_ib_base_offset == offset
+            && dev.bound_ib_effective_offset == offset
+        {
+            return;
+        }
+        dev.ib_bound_once = true;
         dev.current_index_size = index_size;
         dev.bound_ib_res = res_handle;
         dev.bound_ib_base_offset = offset;
@@ -6792,11 +7328,28 @@ unsafe extern "system" fn umd_set_blend_state(
     if let Some(dev) = get_dev(h_dev) {
         let h = read_handle_u32(h_blend.pDrvPrivate);
         let eff = if h != 0 { h } else { dev.default_blend_handle };
-        dev.encoder.bind_object(VirglObjectType::Blend, eff);
-        if !blend_factor.is_null() {
-            dev.encoder.set_blend_color(*blend_factor);
+        if dev.bound_blend_handle != eff {
+            dev.bound_blend_handle = eff;
+            dev.encoder.bind_object(VirglObjectType::Blend, eff);
         }
-        dev.encoder.set_sample_mask(sample_mask);
+        if !blend_factor.is_null() {
+            let bf = *blend_factor;
+            let bits = [
+                bf[0].to_bits(),
+                bf[1].to_bits(),
+                bf[2].to_bits(),
+                bf[3].to_bits(),
+            ];
+            if !dev.bound_blend_color_valid || dev.bound_blend_color_bits != bits {
+                dev.bound_blend_color_valid = true;
+                dev.bound_blend_color_bits = bits;
+                dev.encoder.set_blend_color(bf);
+            }
+        }
+        if dev.bound_sample_mask != sample_mask {
+            dev.bound_sample_mask = sample_mask;
+            dev.encoder.set_sample_mask(sample_mask);
+        }
     }
 }
 
@@ -6808,9 +7361,16 @@ unsafe extern "system" fn umd_set_depth_stencil_state(
     if let Some(dev) = get_dev(h_dev) {
         let h = read_handle_u32(h_dsa.pDrvPrivate);
         let eff = if h != 0 { h } else { dev.default_dsa_handle };
-        dev.encoder.bind_object(VirglObjectType::Dsa, eff);
-        dev.encoder
-            .set_stencil_ref((stencil_ref & 0xff) as u8, (stencil_ref & 0xff) as u8);
+        if dev.bound_dsa_handle != eff {
+            dev.bound_dsa_handle = eff;
+            dev.encoder.bind_object(VirglObjectType::Dsa, eff);
+        }
+        let sref = (stencil_ref & 0xff) as u8;
+        if !dev.bound_stencil_ref_valid || dev.bound_stencil_ref != sref {
+            dev.bound_stencil_ref_valid = true;
+            dev.bound_stencil_ref = sref;
+            dev.encoder.set_stencil_ref(sref, sref);
+        }
     }
 }
 
@@ -6821,7 +7381,10 @@ unsafe extern "system" fn umd_set_rasterizer_state(
     if let Some(dev) = get_dev(h_dev) {
         let h = read_handle_u32(h_rs.pDrvPrivate);
         let eff = if h != 0 { h } else { dev.default_rs_handle };
-        dev.encoder.bind_object(VirglObjectType::Rasterizer, eff);
+        if dev.bound_rs_handle != eff {
+            dev.bound_rs_handle = eff;
+            dev.encoder.bind_object(VirglObjectType::Rasterizer, eff);
+        }
     }
 }
 
@@ -6836,17 +7399,29 @@ unsafe extern "system" fn umd_set_viewports(
             return;
         }
         let clamped_vps = (num_viewports as usize).min(16);
-        let mut vps = Vec::with_capacity(clamped_vps);
+        let mut changed = dev.bound_vp_count != clamped_vps;
+        let mut vps = [VirglViewport {
+            scale: [0.0; 3],
+            translate: [0.0; 3],
+        }; 16];
         for i in 0..clamped_vps {
             let v = &*viewports.add(i);
             if i == 0 {
                 dev.last_vp_wh = (v.Width as u32, v.Height as u32);
             }
-            vps.push(VirglViewport::from_d3d11(
+            let vp = VirglViewport::from_d3d11(
                 v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth,
-            ));
+            );
+            vps[i] = vp;
+            if !changed && !viewports_bit_eq(&dev.bound_viewports[i], &vp) {
+                changed = true;
+            }
         }
-        dev.encoder.set_viewport_state(0, &vps);
+        if changed {
+            dev.bound_viewports[..clamped_vps].copy_from_slice(&vps[..clamped_vps]);
+            dev.bound_vp_count = clamped_vps;
+            dev.encoder.set_viewport_state(0, &vps[..clamped_vps]);
+        }
     }
 }
 
@@ -6858,26 +7433,39 @@ unsafe extern "system" fn umd_set_scissor_rects(
 ) {
     if let Some(dev) = get_dev(h_dev) {
         if rects.is_null() || num_rects == 0 {
-            dev.active_scissors.clear();
+            dev.active_scissor_count = 0;
             return;
         }
         let clamped_rects = (num_rects as usize).min(16);
-        let mut out = Vec::with_capacity(clamped_rects);
+        let mut changed = dev.active_scissor_count != clamped_rects;
+        let mut out = [VirglScissor {
+            minx: 0,
+            miny: 0,
+            maxx: 0,
+            maxy: 0,
+        }; 16];
         for i in 0..clamped_rects {
             let r = &*rects.add(i);
             let minx = r.left.clamp(0, 65535) as u16;
             let miny = r.top.clamp(0, 65535) as u16;
             let maxx = (r.right.clamp(0, 65535) as u16).max(minx);
             let maxy = (r.bottom.clamp(0, 65535) as u16).max(miny);
-            out.push(VirglScissor {
+            let sc = VirglScissor {
                 minx,
                 miny,
                 maxx,
                 maxy,
-            });
+            };
+            out[i] = sc;
+            if !changed && dev.active_scissors[i] != sc {
+                changed = true;
+            }
         }
-        dev.active_scissors = out.clone();
-        dev.encoder.set_scissor_state(0, &out);
+        if changed {
+            dev.active_scissors[..clamped_rects].copy_from_slice(&out[..clamped_rects]);
+            dev.active_scissor_count = clamped_rects;
+            dev.encoder.set_scissor_state(0, &out[..clamped_rects]);
+        }
     }
 }
 
@@ -6892,11 +7480,13 @@ unsafe fn clear_specific_rtv(dev: &mut UmdDevice, rtv_handle: u32, rgba: [f32; 4
             return;
         }
         // Temporarily bind the requested offscreen RTV, clear COLOR0, then restore previous framebuffer.
-        let prev_rtvs = dev.active_rtv_handles.clone();
+        let mut prev_rtvs = [0u32; 8];
+        let prev_cnt = dev.active_rtv_handles.len().min(8);
+        prev_rtvs[..prev_cnt].copy_from_slice(&dev.active_rtv_handles[..prev_cnt]);
         let prev_dsv = dev.active_dsv_handle;
         dev.encoder.set_framebuffer_state(0, &[rtv_handle]);
         dev.encoder.clear(PipeClearFlags::COLOR0, rgba, 1.0, 0);
-        dev.encoder.set_framebuffer_state(prev_dsv, &prev_rtvs);
+        dev.encoder.set_framebuffer_state(prev_dsv, &prev_rtvs[..prev_cnt]);
     } else {
         dev.clear_render_target(rgba);
     }
@@ -6937,11 +7527,13 @@ unsafe extern "system" fn umd_clear_dsv(
     if let Some(dev) = get_dev(h_dev) {
         let dsv_handle = read_handle_u32(h_dsv.pDrvPrivate);
         if dsv_handle != 0 && dsv_handle != dev.active_dsv_handle {
-            let prev_rtvs = dev.active_rtv_handles.clone();
+            let mut prev_rtvs = [0u32; 8];
+            let prev_cnt = dev.active_rtv_handles.len().min(8);
+            prev_rtvs[..prev_cnt].copy_from_slice(&dev.active_rtv_handles[..prev_cnt]);
             let prev_dsv = dev.active_dsv_handle;
             dev.encoder.set_framebuffer_state(dsv_handle, &[]);
             dev.clear_depth_stencil(flags, depth, stencil);
-            dev.encoder.set_framebuffer_state(prev_dsv, &prev_rtvs);
+            dev.encoder.set_framebuffer_state(prev_dsv, &prev_rtvs[..prev_cnt]);
         } else {
             dev.clear_depth_stencil(flags, depth, stencil);
         }
@@ -6991,6 +7583,7 @@ unsafe fn set_constant_buffers_stage_11_1(
     if buffers.is_null() {
         return;
     }
+    let stage_idx = pipe_shader_stage_idx(stage);
     for i in 0..(num_buffers as usize) {
         let ubo_idx = start_slot.saturating_add(i as u32).saturating_add(1);
         if ubo_idx >= 16 {
@@ -7014,6 +7607,11 @@ unsafe fn set_constant_buffers_stage_11_1(
             total_len.saturating_sub(byte_offset)
         };
         let eff_res = if byte_len > 0 { res_id } else { 0 };
+        let key = (eff_res, byte_offset, byte_len);
+        if dev.bound_ubs[stage_idx][ubo_idx as usize] == key {
+            continue;
+        }
+        dev.bound_ubs[stage_idx][ubo_idx as usize] = key;
         dev.encoder.set_uniform_buffer(
             stage,
             ubo_idx,
@@ -7260,7 +7858,8 @@ unsafe extern "system" fn umd_clear_view(
     };
 
     if !rects.is_null() && num_rects > 0 {
-        let prev_scissors = dev.active_scissors.clone();
+        let prev_count = dev.active_scissor_count;
+        let prev_scissors = dev.active_scissors;
         for i in 0..(num_rects as usize) {
             let r = &*rects.add(i);
             let sc = VirglScissor {
@@ -7272,8 +7871,8 @@ unsafe extern "system" fn umd_clear_view(
             dev.encoder.set_scissor_state(0, &[sc]);
             do_clear(dev);
         }
-        if !prev_scissors.is_empty() {
-            dev.encoder.set_scissor_state(0, &prev_scissors);
+        if prev_count > 0 {
+            dev.encoder.set_scissor_state(0, &prev_scissors[..prev_count]);
         } else {
             dev.encoder.set_scissor_state(
                 0,

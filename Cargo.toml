@@ -36,8 +36,8 @@ virtio-gpu-device = { path = "crates/virtio-gpu-device" }
 viogpu-emu = { path = "crates/viogpu-emu" }
 
 [profile.release]
-opt-level = 2
-lto = "thin"
+opt-level = 3
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = false

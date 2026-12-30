@@ -525,32 +525,95 @@ impl VirglEncoder {
         }
     }
 
+    #[inline]
     pub fn clear_buffer(&mut self) {
         self.dwords.clear();
     }
 
+    /// Swaps the internal DWORD buffer with `other` in O(1) without allocating or copying.
+    #[inline]
+    pub fn swap_dwords(&mut self, other: &mut Vec<u32>) {
+        core::mem::swap(&mut self.dwords, other);
+    }
+
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.dwords.is_empty()
     }
 
+    #[inline]
     pub fn len_dwords(&self) -> usize {
         self.dwords.len()
     }
 
+    #[inline]
     pub fn len_bytes(&self) -> usize {
         self.dwords.len() * 4
     }
 
+    #[inline]
     pub fn as_dwords(&self) -> &[u32] {
         &self.dwords
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.dwords.len() * 4);
+        let byte_len = self.dwords.len() * 4;
+        let mut out = Vec::with_capacity(byte_len);
+        #[cfg(target_endian = "little")]
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.dwords.as_ptr() as *const u8,
+                out.as_mut_ptr(),
+                byte_len,
+            );
+            out.set_len(byte_len);
+        }
+        #[cfg(not(target_endian = "little"))]
         for &w in &self.dwords {
             out.extend_from_slice(&w.to_le_bytes());
         }
         out
+    }
+
+    /// Appends arbitrary bytes packed as little-endian 32-bit DWORDs (zero-padded to 4 bytes).
+    #[inline]
+    fn push_bytes_le_padded(&mut self, data: &[u8]) {
+        let full_dwords = data.len() / 4;
+        let rem = data.len() & 3;
+        let total_dwords = full_dwords + usize::from(rem != 0);
+        self.dwords.reserve(total_dwords);
+
+        #[cfg(target_endian = "little")]
+        unsafe {
+            let start = self.dwords.len();
+            if full_dwords > 0 {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    self.dwords.as_mut_ptr().add(start) as *mut u8,
+                    full_dwords * 4,
+                );
+                self.dwords.set_len(start + full_dwords);
+            }
+            if rem != 0 {
+                let mut tail = [0u8; 4];
+                tail[..rem].copy_from_slice(&data[full_dwords * 4..]);
+                self.dwords.push(u32::from_le_bytes(tail));
+            }
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let chunks = data.chunks_exact(4);
+            let rem_slice = chunks.remainder();
+            for c in chunks {
+                self.dwords
+                    .push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            if !rem_slice.is_empty() {
+                let mut tail = [0u8; 4];
+                tail[..rem_slice.len()].copy_from_slice(rem_slice);
+                self.dwords.push(u32::from_le_bytes(tail));
+            }
+        }
     }
 
     pub fn push_raw_dword(&mut self, word: u32) {
@@ -706,6 +769,7 @@ impl VirglEncoder {
                 VIRGL_OBJ_SHADER_OFFSET_CONT | (offset as u32)
             };
 
+            self.dwords.reserve(6 + text_dwords);
             self.dwords.push(virgl_cmd0(
                 VirglCmd::CreateObject,
                 VirglObjectType::Shader,
@@ -717,17 +781,15 @@ impl VirglEncoder {
             self.dwords.push(num_tokens);
             self.dwords.push(0); // so_num_outputs = 0
 
-            for chunk_idx in 0..text_dwords {
-                let mut word_bytes = [0u8; 4];
-                for b in 0..4 {
-                    let pos = offset + chunk_idx * 4 + b;
-                    if pos < bytes.len() {
-                        word_bytes[b] = bytes[pos];
-                    } else {
-                        word_bytes[b] = 0;
-                    }
-                }
-                self.dwords.push(u32::from_le_bytes(word_bytes));
+            let slice_end = (offset + chunk_len).min(bytes.len());
+            if offset < bytes.len() {
+                self.push_bytes_le_padded(&bytes[offset..slice_end]);
+            }
+            // If this final chunk included the NUL terminator beyond `bytes.len()` and
+            // `bytes.len() - offset` was a multiple of 4, push the trailing zero DWORD.
+            let pushed_dwords = slice_end.saturating_sub(offset).div_ceil(4);
+            for _ in pushed_dwords..text_dwords {
+                self.dwords.push(0);
             }
 
             offset += chunk_len;
@@ -1234,6 +1296,7 @@ impl VirglEncoder {
     ) {
         let data_dwords = data.len().div_ceil(4);
         let payload_len = (11 + data_dwords) as u16;
+        self.dwords.reserve(12 + data_dwords);
         self.dwords.push(virgl_cmd0(
             VirglCmd::ResourceInlineWrite,
             VirglObjectType::Null,
@@ -1251,16 +1314,7 @@ impl VirglEncoder {
         self.dwords.push(h);
         self.dwords.push(d);
 
-        for chunk_idx in 0..data_dwords {
-            let mut word = [0u8; 4];
-            for b in 0..4 {
-                let idx = chunk_idx * 4 + b;
-                if idx < data.len() {
-                    word[b] = data[idx];
-                }
-            }
-            self.dwords.push(u32::from_le_bytes(word));
-        }
+        self.push_bytes_le_padded(data);
     }
 
     /// `VIRGL_CCMD_SET_SHADER_BUFFERS` (SSBO / Buffer UAV binding).

@@ -6,8 +6,101 @@
 //! buffers (`CUSTOMDATA`), multi-destination integer ops, and texture sampling, and emits
 //! VirGL (`virglrenderer`) compliant TGSI text.
 
+use std::collections::VecDeque;
 use std::fmt::Write;
+use std::sync::{Mutex, OnceLock};
 use virtio_gpu_proto::format::PipeShaderType;
+
+const SHADER_CACHE_MAX_ENTRIES: usize = 128;
+const SHADER_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+struct CachedShaderEntry {
+    hash: u64,
+    bytecode: Vec<u8>,
+    sigs: Vec<(u32, u32)>,
+    translated: TranslatedShader,
+    approx_bytes: usize,
+}
+
+struct ShaderTranslationCache {
+    entries: VecDeque<CachedShaderEntry>,
+    total_bytes: usize,
+}
+
+impl ShaderTranslationCache {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(SHADER_CACHE_MAX_ENTRIES),
+            total_bytes: 0,
+        }
+    }
+
+    fn lookup(&self, hash: u64, bytecode: &[u8], sigs: &[(u32, u32)]) -> Option<TranslatedShader> {
+        for entry in &self.entries {
+            if entry.hash == hash
+                && entry.bytecode.len() == bytecode.len()
+                && entry.sigs.len() == sigs.len()
+                && entry.sigs.as_slice() == sigs
+                && entry.bytecode.as_slice() == bytecode
+            {
+                return Some(entry.translated.clone());
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, hash: u64, bytecode: &[u8], sigs: &[(u32, u32)], translated: TranslatedShader) {
+        let approx_bytes = bytecode
+            .len()
+            .saturating_add(translated.tgsi_text.len())
+            .saturating_add(sigs.len() * 8)
+            .saturating_add(translated.sampler_pairs.len() * 8);
+        if approx_bytes > SHADER_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        while self.entries.len() >= SHADER_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(approx_bytes) > SHADER_CACHE_MAX_BYTES
+        {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.push_back(CachedShaderEntry {
+            hash,
+            bytecode: bytecode.to_vec(),
+            sigs: sigs.to_vec(),
+            translated,
+            approx_bytes,
+        });
+    }
+}
+
+static SHADER_CACHE: OnceLock<Mutex<ShaderTranslationCache>> = OnceLock::new();
+
+#[inline]
+fn hash_shader_key(bytecode: &[u8], sigs: &[(u32, u32)]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let chunks = bytecode.chunks_exact(8);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let v = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h ^= v;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    for &b in rem {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    for &(r, sv) in sigs {
+        let v = (r as u64) | ((sv as u64) << 32);
+        h ^= v;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
 
 /// Errors produced during DXBC container parsing or SM4/SM5 instruction translation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,6 +384,14 @@ pub fn translate_dxbc_to_tgsi_with_sigs(
         return Err(ShaderTranslateError::TooShort);
     }
 
+    let key_hash = hash_shader_key(bytecode, input_sys_values);
+    let cache_mutex = SHADER_CACHE.get_or_init(|| Mutex::new(ShaderTranslationCache::new()));
+    if let Ok(guard) = cache_mutex.lock() {
+        if let Some(hit) = guard.lookup(key_hash, bytecode, input_sys_values) {
+            return Ok(hit);
+        }
+    }
+
     let mut extracted_sigs: Vec<(u32, u32)> = Vec::new();
     let shader_dwords = if &bytecode[0..4] == b"DXBC" {
         if input_sys_values.is_empty() {
@@ -309,7 +410,11 @@ pub fn translate_dxbc_to_tgsi_with_sigs(
         input_sys_values
     };
 
-    translate_sm_tokens(&shader_dwords, sigs)
+    let translated = translate_sm_tokens(&shader_dwords, sigs)?;
+    if let Ok(mut guard) = cache_mutex.lock() {
+        guard.insert(key_hash, bytecode, input_sys_values, translated.clone());
+    }
+    Ok(translated)
 }
 
 fn extract_dxbc_input_sys_values(data: &[u8]) -> Vec<(u32, u32)> {
@@ -387,10 +492,20 @@ fn extract_dxbc_shader_chunk(data: &[u8]) -> Result<Vec<u32>, ShaderTranslateErr
 }
 
 fn bytes_to_dwords(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
+    let count = bytes.len() / 4;
+    let mut out = Vec::with_capacity(count);
+    #[cfg(target_endian = "little")]
+    unsafe {
+        if count > 0 {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, count * 4);
+            out.set_len(count);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    for c in bytes.chunks_exact(4) {
+        out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1153,9 +1268,9 @@ fn translate_sm_tokens(
     ctx.icb_base_temp = next_temp;
     ctx.icb_array_id = ctx.next_xtemp_array_id;
 
-    let mut decls = String::new();
-    let mut io_decls = String::new();
-    let mut body = String::new();
+    let mut decls = String::with_capacity(512);
+    let mut io_decls = String::with_capacity(512);
+    let mut body = String::with_capacity(limit.saturating_mul(16).min(256 * 1024));
 
     writeln!(&mut decls, "{header_tag}").ok();
     match stage {

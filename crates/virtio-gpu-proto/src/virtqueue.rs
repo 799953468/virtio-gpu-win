@@ -120,13 +120,26 @@ pub struct UsedCompletion {
 /// Maximum queue size supported statically without dynamic allocation in ring metadata.
 pub const MAX_VIRTQUEUE_SIZE: usize = 512;
 
+/// Per-descriptor driver-side metadata packed into a single cache-friendly 16-byte struct.
+/// Combining all tracking arrays into one heap allocation cuts `SplitVirtqueue` stack size
+/// and eliminates cross-array cache misses on `push_chain` / `pop_used`.
+#[derive(Clone, Copy, Default)]
+struct DescSlotMeta {
+    token: u64,
+    next_desc: u16,
+    chain_tail: u16,
+    chain_len: u16,
+    in_flight: bool,
+}
+
 /// Driver-side Split Virtqueue manager operating over a contiguous DMA buffer.
 ///
-/// Ring tracking arrays (`tokens`, `in_flight`) are heap-allocated when `alloc` is enabled
-/// so `size_of::<SplitVirtqueue>()` stays under 128 bytes and never overflows the 24 KiB
+/// Ring tracking metadata is packed into a single heap-allocated slice when `alloc` is enabled
+/// so `size_of::<SplitVirtqueue>()` stays under 96 bytes and never overflows the 24 KiB
 /// Windows kernel thread stack.
 pub struct SplitVirtqueue {
     queue_size: u16,
+    queue_mask: u16,
     queue_index: u16,
     notify_off: u16,
     layout: SplitVirtqueueLayout,
@@ -136,16 +149,11 @@ pub struct SplitVirtqueue {
     num_free: u16,
     avail_idx: u16,
     last_used_idx: u16,
-    /// Per-head-descriptor opaque caller token (e.g., fence ID or request tag).
+    /// Per-descriptor metadata (token, free/chain links, chain tail/length, in-flight state).
     #[cfg(any(feature = "alloc", test))]
-    tokens: Box<[u64]>,
+    meta: Box<[DescSlotMeta]>,
     #[cfg(not(any(feature = "alloc", test)))]
-    tokens: [u64; 32],
-    /// Tracks whether each descriptor index is currently head of an in-flight chain.
-    #[cfg(any(feature = "alloc", test))]
-    in_flight: Box<[bool]>,
-    #[cfg(not(any(feature = "alloc", test)))]
-    in_flight: [bool; 32],
+    meta: [DescSlotMeta; 32],
 }
 
 // Safety: `SplitVirtqueue` is synchronized externally by the driver's spinlock/mutex.
@@ -185,9 +193,15 @@ impl SplitVirtqueue {
         core::ptr::write_bytes(dma_va, 0, layout.total_size);
 
         // Initialize free descriptor list: desc[i].next = i + 1
+        #[cfg(any(feature = "alloc", test))]
+        let mut meta = vec![DescSlotMeta::default(); queue_size as usize].into_boxed_slice();
+        #[cfg(not(any(feature = "alloc", test)))]
+        let mut meta = [DescSlotMeta::default(); 32];
+
         let desc_ptr = dma_va.add(layout.desc_offset) as *mut VirtqDesc;
         for i in 0..queue_size {
             let next = if i + 1 < queue_size { i + 1 } else { 0 };
+            meta[i as usize].next_desc = next;
             core::ptr::write_volatile(
                 desc_ptr.add(i as usize),
                 VirtqDesc {
@@ -201,6 +215,7 @@ impl SplitVirtqueue {
 
         Ok(Self {
             queue_size,
+            queue_mask: queue_size - 1,
             queue_index,
             notify_off,
             layout,
@@ -210,14 +225,7 @@ impl SplitVirtqueue {
             num_free: queue_size,
             avail_idx: 0,
             last_used_idx: 0,
-            #[cfg(any(feature = "alloc", test))]
-            tokens: vec![0u64; queue_size as usize].into_boxed_slice(),
-            #[cfg(not(any(feature = "alloc", test)))]
-            tokens: [0u64; 32],
-            #[cfg(any(feature = "alloc", test))]
-            in_flight: vec![false; queue_size as usize].into_boxed_slice(),
-            #[cfg(not(any(feature = "alloc", test)))]
-            in_flight: [false; 32],
+            meta,
         })
     }
 
@@ -277,6 +285,7 @@ impl SplitVirtqueue {
 
         let head = self.free_head;
         let mut curr = head;
+        let mut tail = head;
         let mut remaining = total;
 
         unsafe {
@@ -284,7 +293,8 @@ impl SplitVirtqueue {
 
             for seg in readable.iter() {
                 remaining -= 1;
-                let next_free = core::ptr::read_volatile(desc_base.add(curr as usize)).next;
+                tail = curr;
+                let next_free = self.meta[curr as usize].next_desc;
                 let flags = if remaining > 0 { desc_flags::NEXT } else { 0 };
                 let next = if remaining > 0 { next_free } else { 0 };
 
@@ -302,7 +312,8 @@ impl SplitVirtqueue {
 
             for seg in writable.iter() {
                 remaining -= 1;
-                let next_free = core::ptr::read_volatile(desc_base.add(curr as usize)).next;
+                tail = curr;
+                let next_free = self.meta[curr as usize].next_desc;
                 let mut flags = desc_flags::WRITE;
                 if remaining > 0 {
                     flags |= desc_flags::NEXT;
@@ -323,13 +334,16 @@ impl SplitVirtqueue {
 
             self.free_head = curr;
             self.num_free -= total as u16;
-            self.tokens[head as usize] = token;
-            self.in_flight[head as usize] = true;
+            let head_meta = &mut self.meta[head as usize];
+            head_meta.token = token;
+            head_meta.in_flight = true;
+            head_meta.chain_tail = tail;
+            head_meta.chain_len = total as u16;
 
-            // Write head index into avail.ring[avail_idx % queue_size]
+            // Write head index into avail.ring[avail_idx & queue_mask]
             let avail_base = self.dma_va.add(self.layout.avail_offset);
             let ring_ptr = avail_base.add(4) as *mut u16;
-            let slot = (self.avail_idx % self.queue_size) as usize;
+            let slot = (self.avail_idx & self.queue_mask) as usize;
             core::ptr::write_volatile(ring_ptr.add(slot), head);
 
             // Ensure descriptor and ring writes are visible before advancing avail.idx
@@ -369,7 +383,7 @@ impl SplitVirtqueue {
             return None;
         }
 
-        let slot = (self.last_used_idx % self.queue_size) as usize;
+        let slot = (self.last_used_idx & self.queue_mask) as usize;
         let elem = unsafe {
             let used_base = self.dma_va.add(self.layout.used_offset);
             let ring_ptr = used_base.add(4) as *const VirtqUsedElem;
@@ -383,8 +397,9 @@ impl SplitVirtqueue {
             return None;
         }
 
-        let token = self.tokens[head as usize];
-        self.in_flight[head as usize] = false;
+        let head_meta = &mut self.meta[head as usize];
+        let token = head_meta.token;
+        head_meta.in_flight = false;
         self.reclaim_chain(head);
 
         Some(UsedCompletion {
@@ -394,32 +409,15 @@ impl SplitVirtqueue {
         })
     }
 
+    #[inline]
     fn reclaim_chain(&mut self, head: u16) {
-        unsafe {
-            let desc_base = self.dma_va.add(self.layout.desc_offset) as *mut VirtqDesc;
-            let mut curr = head;
-            let mut count: u16 = 1;
-
-            loop {
-                let d = core::ptr::read_volatile(desc_base.add(curr as usize));
-                if (d.flags & desc_flags::NEXT) != 0 {
-                    curr = d.next;
-                    count += 1;
-                    if count > self.queue_size {
-                        break;
-                    }
-                } else {
-                    // Link tail of reclaimed chain to current free_head
-                    let mut tail = d;
-                    tail.next = self.free_head;
-                    tail.flags = 0;
-                    core::ptr::write_volatile(desc_base.add(curr as usize), tail);
-                    break;
-                }
-            }
-
+        let count = self.meta[head as usize].chain_len;
+        let tail = self.meta[head as usize].chain_tail;
+        if count > 0 && tail < self.queue_size {
+            self.meta[tail as usize].next_desc = self.free_head;
             self.free_head = head;
             self.num_free = self.num_free.saturating_add(count);
+            self.meta[head as usize].chain_len = 0;
         }
     }
 }

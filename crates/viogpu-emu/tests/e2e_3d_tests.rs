@@ -595,7 +595,7 @@ fn test_wddm2_submit_private_data_and_in_flight_fence_linking() {
             caps.driver_version_minor,
             caps.driver_version_patch
         ),
-        (0, 7, 12)
+        (0, 7, 13)
     );
 
     // Verify ViogpuSubmitPrivateData constructors & attach_wddm_fence_to_in_flight
@@ -613,4 +613,184 @@ fn test_wddm2_submit_private_data_and_in_flight_fence_linking() {
     assert_eq!(inline_priv.flags, viogpu_abi::submit_flags::INLINE_VIRGL_STREAM);
     assert!(!gpu.attach_wddm_fence_to_in_flight(0, 1));
     assert!(!gpu.attach_wddm_fence_to_in_flight(999, 1));
+}
+
+#[test]
+fn test_zero_dma_and_shm_leaks_under_heavy_churn() {
+    let bus = QemuVirtioGpuBus::new();
+    let bus_obs = bus.clone();
+
+    {
+        let mut gpu = VirtioGpuDevice::init(bus).expect("init device");
+        let ctx_id = gpu
+            .create_context(capset::VIRGL2, "leak-stress")
+            .expect("create ctx");
+
+        // 1. Stress SHM free-list: map & unmap 128 x 1 MiB blobs (= 128 MiB > 64 MiB SHM BAR!)
+        // Without SHM free-list reclamation, iteration 64 would fail with OutOfShmSpace.
+        for i in 0..128u64 {
+            let blob_id = gpu
+                .create_blob(
+                    ctx_id,
+                    blob_mem::HOST3D,
+                    blob_flags::USE_MAPPABLE,
+                    i + 1,
+                    1024 * 1024,
+                )
+                .expect("create blob");
+            let (off, _) = gpu.map_blob(blob_id).expect("map blob must reuse SHM space");
+            assert_eq!(off, 0, "SHM free-list must rewind cursor after unmap");
+            gpu.unmap_blob(blob_id).expect("unmap blob");
+            gpu.destroy_resource(blob_id).expect("destroy blob");
+        }
+
+        // 2. Stress 3D resource create + transfer + zero-copy prepared Submit3d + destroy churn.
+        let mut enc = VirglEncoder::new();
+        enc.push_nop();
+        enc.clear(1, [0.1, 0.2, 0.3, 1.0], 1.0, 0);
+        let submit_bytes = enc.to_bytes();
+        let upload_data = [0x5Au8; 256];
+        let box3d = VirtioGpuBox {
+            x: 0,
+            y: 0,
+            z: 0,
+            w: 256,
+            h: 1,
+            d: 1,
+        };
+
+        let mut last_fence = 0u64;
+        for _ in 0..600 {
+            let res_id = gpu
+                .create_resource_3d(
+                    ctx_id,
+                    0,
+                    PipeFormat::R8Unorm as u32,
+                    PipeBindFlags::VERTEX_BUFFER,
+                    256,
+                    1,
+                    1,
+                    1,
+                    0,
+                    0,
+                    0,
+                )
+                .expect("create 3d resource");
+            let _ = gpu
+                .transfer_to_host_3d(ctx_id, res_id, box3d, 0, 0, 256, 0, Some(&upload_data))
+                .expect("transfer to host");
+
+            // Exercise zero-copy pre-filled Submit3d path used by KMD `ddi_escape`.
+            let dma = gpu
+                .alloc_submit_3d_dma(submit_bytes.len())
+                .expect("alloc submit dma");
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    submit_bytes.as_ptr(),
+                    dma.va.add(virtio_gpu_device::SUBMIT_3D_HEADER_SIZE),
+                    submit_bytes.len(),
+                );
+            }
+            last_fence = gpu
+                .submit_3d_prepared(ctx_id, dma, submit_bytes.len(), 0, None)
+                .expect("submit_3d_prepared");
+
+            gpu.destroy_resource(res_id).expect("destroy 3d resource");
+        }
+        assert!(gpu.wait_fence(last_fence, 200));
+        let _ = gpu.drain_completed_queues();
+
+        // Verify `attached_resources` has zero leaked entries after destroying all 600 resources.
+        let ctx = gpu.contexts.get(&ctx_id).expect("context alive");
+        assert!(
+            ctx.attached_resources.is_empty(),
+            "attached_resources leaked {} entries",
+            ctx.attached_resources.len()
+        );
+        assert!(gpu.resources.is_empty(), "resources map leaked entries");
+
+        gpu.destroy_context(ctx_id).expect("destroy ctx");
+        assert!(gpu.contexts.is_empty(), "contexts map leaked entries");
+    }
+
+    // After VirtioGpuDevice::drop, every single DMA allocation MUST be freed (zero leak!).
+    let stats = bus_obs.stats();
+    assert_eq!(
+        stats.dma_alloc_count, stats.dma_free_count,
+        "DMA leak detected! alloc={} free={}",
+        stats.dma_alloc_count, stats.dma_free_count
+    );
+    // Verify DMA command buffer pool kept total allocations tiny relative to 2,400+ commands.
+    // (600 resource backings + ~15 pooled cmd/queue buffers << 3,000 unpooled allocations!)
+    assert!(
+        stats.dma_alloc_count < 700,
+        "DMA command buffer pooling underperformed: dma_alloc_count={}",
+        stats.dma_alloc_count
+    );
+}
+
+#[test]
+fn test_blob_validation_idempotent_unmap_and_large_guest_blob() {
+    let bus = QemuVirtioGpuBus::new();
+    let bus_obs = bus.clone();
+
+    {
+        let mut gpu = VirtioGpuDevice::init(bus).expect("init device");
+        let ctx_id = gpu
+            .create_context(capset::VIRGL2, "blob-guard")
+            .expect("create ctx");
+
+        // Non-blob resource must be rejected by map_blob before sending any host command.
+        let res_3d = gpu
+            .create_resource_3d(
+                ctx_id,
+                0,
+                PipeFormat::R8Unorm as u32,
+                PipeBindFlags::VERTEX_BUFFER,
+                256,
+                1,
+                1,
+                1,
+                0,
+                0,
+                0,
+            )
+            .expect("create 3d resource");
+        assert_eq!(
+            gpu.map_blob(res_3d),
+            Err(virtio_gpu_device::DeviceError::InvalidParameter)
+        );
+        gpu.destroy_resource(res_3d).expect("destroy 3d resource");
+
+        // Unmapping an unmapped blob is an idempotent no-op.
+        let guest_blob = gpu
+            .create_blob(
+                ctx_id,
+                blob_mem::GUEST,
+                blob_flags::USE_MAPPABLE,
+                42,
+                2 * 1024 * 1024 + 4096,
+            )
+            .expect("create large >1MiB guest blob");
+        let chunk_count = gpu
+            .resources
+            .get(&guest_blob)
+            .expect("blob tracked")
+            .backing
+            .len();
+        assert!(
+            chunk_count >= 3,
+            "large guest blob should use chunked SG DMA (got {chunk_count})"
+        );
+        gpu.unmap_blob(guest_blob).expect("unmap of unmapped blob is ok");
+        gpu.destroy_resource(guest_blob).expect("destroy guest blob");
+        gpu.destroy_context(ctx_id).expect("destroy ctx");
+    }
+
+    let stats = bus_obs.stats();
+    assert_eq!(
+        stats.dma_alloc_count, stats.dma_free_count,
+        "DMA leak detected! alloc={} free={}",
+        stats.dma_alloc_count, stats.dma_free_count
+    );
 }

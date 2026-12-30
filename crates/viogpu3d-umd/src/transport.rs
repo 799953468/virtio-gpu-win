@@ -4,11 +4,36 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::OnceLock;
+
+/// Maximum per-thread TLS scratch buffer capacity retained across calls (2 MiB).
+/// Full-frame 4K transfers use `*_inplace` directly on `ShadowBuffer` and bypass TLS scratch,
+/// so capping retention at 2 MiB prevents worker threads from hoarding 33+ MiB indefinitely.
+const MAX_RETAINED_TLS_SCRATCH: usize = 2 * 1024 * 1024;
 
 thread_local! {
-    /// Reusable per-thread escape transfer bounce buffer avoiding multi-megabyte
-    /// `VirtualAlloc` / `VirtualFree` churn on every `TransferFromHost3d` / `TransferToHost3d`.
+    /// Reusable per-thread escape transfer bounce buffer avoiding `VirtualAlloc` / `VirtualFree`
+    /// churn on repeated `Submit3d`, `TransferFromHost3d`, and `TransferToHost3d` calls.
     static TRANSFER_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Ensures `buf` has length `needed` without zero-filling newly exposed bytes that the caller
+/// is about to overwrite completely.
+#[inline]
+unsafe fn resize_scratch_uninit(buf: &mut Vec<u8>, needed: usize) {
+    if buf.capacity() < needed {
+        let extra = needed.saturating_sub(buf.len());
+        buf.reserve(extra);
+    }
+    buf.set_len(needed);
+}
+
+#[inline]
+fn trim_tls_scratch(buf: &mut Vec<u8>) {
+    if buf.capacity() > MAX_RETAINED_TLS_SCRATCH {
+        buf.clear();
+        buf.shrink_to_fit();
+    }
 }
 
 use viogpu_abi::{
@@ -96,35 +121,63 @@ unsafe impl Send for D3dkmtTransport {}
 
 #[link(name = "kernel32")]
 extern "system" {
+    fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
     fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+}
+
+#[derive(Clone, Copy)]
+struct Gdi32D3dkmtFns {
+    enum_adapters2: unsafe extern "system" fn(*mut D3DKMT_ENUMADAPTERS2) -> NTSTATUS,
+    open_from_luid: unsafe extern "system" fn(*mut D3DKMT_OPENADAPTERFROMLUID) -> NTSTATUS,
+    escape: unsafe extern "system" fn(*const D3DKMT_ESCAPE) -> NTSTATUS,
+    close_adapter: unsafe extern "system" fn(*const D3DKMT_CLOSEADAPTER) -> NTSTATUS,
+}
+
+static GDI32_D3DKMT: OnceLock<Option<Gdi32D3dkmtFns>> = OnceLock::new();
+
+fn resolve_gdi32_d3dkmt() -> Option<Gdi32D3dkmtFns> {
+    *GDI32_D3DKMT.get_or_init(|| unsafe {
+        let mut gdi = GetModuleHandleA(b"gdi32.dll\0".as_ptr());
+        if gdi.is_null() {
+            gdi = LoadLibraryA(b"gdi32.dll\0".as_ptr());
+        }
+        if gdi.is_null() {
+            return None;
+        }
+        let p_enum = GetProcAddress(gdi, b"D3DKMTEnumAdapters2\0".as_ptr());
+        let p_open = GetProcAddress(gdi, b"D3DKMTOpenAdapterFromLuid\0".as_ptr());
+        let p_esc = GetProcAddress(gdi, b"D3DKMTEscape\0".as_ptr());
+        let p_close = GetProcAddress(gdi, b"D3DKMTCloseAdapter\0".as_ptr());
+        if p_enum.is_null() || p_open.is_null() || p_esc.is_null() || p_close.is_null() {
+            return None;
+        }
+        Some(Gdi32D3dkmtFns {
+            enum_adapters2: core::mem::transmute(p_enum),
+            open_from_luid: core::mem::transmute(p_open),
+            escape: core::mem::transmute(p_esc),
+            close_adapter: core::mem::transmute(p_close),
+        })
+    })
 }
 
 impl D3dkmtTransport {
     /// Enumerates all WDDM display adapters visible on the current Windows machine.
     pub fn enum_adapters() -> Vec<D3DKMT_ADAPTERINFO> {
+        let Some(fns) = resolve_gdi32_d3dkmt() else {
+            return Vec::new();
+        };
         unsafe {
-            let gdi = LoadLibraryA(b"gdi32.dll\0".as_ptr());
-            if gdi.is_null() {
-                return Vec::new();
-            }
-            let proc_ptr = GetProcAddress(gdi, b"D3DKMTEnumAdapters2\0".as_ptr());
-            if proc_ptr.is_null() {
-                return Vec::new();
-            }
-            let enum_fn: unsafe extern "system" fn(*mut D3DKMT_ENUMADAPTERS2) -> NTSTATUS =
-                core::mem::transmute(proc_ptr);
-
             let mut query = D3DKMT_ENUMADAPTERS2 {
                 NumAdapters: 0,
                 pAdapters: core::ptr::null_mut(),
             };
-            if enum_fn(&mut query) != STATUS_SUCCESS || query.NumAdapters == 0 {
+            if (fns.enum_adapters2)(&mut query) != STATUS_SUCCESS || query.NumAdapters == 0 {
                 return Vec::new();
             }
             let mut list = vec![D3DKMT_ADAPTERINFO::default(); query.NumAdapters as usize];
             query.pAdapters = list.as_mut_ptr();
-            if enum_fn(&mut query) != STATUS_SUCCESS {
+            if (fns.enum_adapters2)(&mut query) != STATUS_SUCCESS {
                 return Vec::new();
             }
             list.truncate(query.NumAdapters as usize);
@@ -134,30 +187,19 @@ impl D3dkmtTransport {
 
     /// Opens a specific WDDM adapter by LUID for direct `D3DKMTEscape` calls.
     pub fn open_by_luid(luid: LUID) -> Option<Self> {
+        let fns = resolve_gdi32_d3dkmt()?;
         unsafe {
-            let gdi = LoadLibraryA(b"gdi32.dll\0".as_ptr());
-            if gdi.is_null() {
-                return None;
-            }
-            let p_open = GetProcAddress(gdi, b"D3DKMTOpenAdapterFromLuid\0".as_ptr());
-            let p_esc = GetProcAddress(gdi, b"D3DKMTEscape\0".as_ptr());
-            let p_close = GetProcAddress(gdi, b"D3DKMTCloseAdapter\0".as_ptr());
-            if p_open.is_null() || p_esc.is_null() || p_close.is_null() {
-                return None;
-            }
-            let open_fn: unsafe extern "system" fn(*mut D3DKMT_OPENADAPTERFROMLUID) -> NTSTATUS =
-                core::mem::transmute(p_open);
             let mut req = D3DKMT_OPENADAPTERFROMLUID {
                 AdapterLuid: luid,
                 hAdapter: 0,
             };
-            if open_fn(&mut req) != STATUS_SUCCESS || req.hAdapter == 0 {
+            if (fns.open_from_luid)(&mut req) != STATUS_SUCCESS || req.hAdapter == 0 {
                 return None;
             }
             Some(Self {
                 h_adapter: req.hAdapter,
-                pfn_escape: core::mem::transmute(p_esc),
-                pfn_close: core::mem::transmute(p_close),
+                pfn_escape: fns.escape,
+                pfn_close: fns.close_adapter,
             })
         }
     }
@@ -431,8 +473,8 @@ pub fn escape_submit_3d(
     let total_len = hdr_sz + cmd_bytes.len();
     TRANSFER_SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
-        if buf.len() < total_len {
-            buf.resize(total_len, 0);
+        unsafe {
+            resize_scratch_uninit(&mut buf, total_len);
         }
         let slice = &mut buf[..total_len];
         let req = ViogpuEscapeSubmit3d {
@@ -451,6 +493,7 @@ pub fn escape_submit_3d(
         slice[hdr_sz..total_len].copy_from_slice(cmd_bytes);
         let res = transport.escape(slice);
         let resp = unsafe { core::ptr::read_unaligned(slice.as_ptr() as *const ViogpuEscapeSubmit3d) };
+        trim_tls_scratch(&mut buf);
         res?;
         Ok(resp.out_fence_id)
     })
@@ -509,8 +552,8 @@ pub fn escape_transfer_to_host_3d(
     let total_len = hdr_sz + data.len();
     TRANSFER_SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
-        if buf.len() < total_len {
-            buf.resize(total_len, 0);
+        unsafe {
+            resize_scratch_uninit(&mut buf, total_len);
         }
         let slice = &mut buf[..total_len];
         let req = ViogpuEscapeTransfer3d {
@@ -534,10 +577,7 @@ pub fn escape_transfer_to_host_3d(
         let res = transport.escape(slice);
         let resp =
             unsafe { core::ptr::read_unaligned(slice.as_ptr() as *const ViogpuEscapeTransfer3d) };
-        if buf.capacity() > 9 * 1024 * 1024 {
-            buf.clear();
-            buf.shrink_to_fit();
-        }
+        trim_tls_scratch(&mut buf);
         res?;
         Ok(resp.out_fence_id)
     })
@@ -647,8 +687,8 @@ pub fn escape_transfer_from_host_3d(
     let total_len = hdr_sz + out_data.len();
     TRANSFER_SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
-        if buf.len() < total_len {
-            buf.resize(total_len, 0);
+        unsafe {
+            resize_scratch_uninit(&mut buf, total_len);
         }
         let slice = &mut buf[..total_len];
         let req = ViogpuEscapeTransfer3d {
@@ -673,10 +713,7 @@ pub fn escape_transfer_from_host_3d(
         if res.is_ok() && !out_data.is_empty() {
             out_data.copy_from_slice(&slice[hdr_sz..total_len]);
         }
-        if buf.capacity() > 38 * 1024 * 1024 {
-            buf.clear();
-            buf.shrink_to_fit();
-        }
+        trim_tls_scratch(&mut buf);
         res
     })
 }

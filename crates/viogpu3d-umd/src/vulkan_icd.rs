@@ -25,6 +25,7 @@ const ICD_LOADER_MAGIC: usize = 0x01CD_C0DE;
 struct VenusInstance {
     loader_magic: usize,
     phys_dev: VenusPhysicalDevice,
+    transport: Option<D3dkmtTransport>,
 }
 
 #[repr(C)]
@@ -119,9 +120,13 @@ unsafe extern "system" fn vk_create_instance(
 
     let mut venus_ctx_id = 0u32;
     let mut shm_bar_size = 0u64;
+    let mut transport = None;
     if let Some((mut tr, caps)) = D3dkmtTransport::open_first_viogpu() {
         shm_bar_size = caps.shm_bar_size;
         venus_ctx_id = escape_create_context(&mut tr, capset::VENUS, "viogpu3d-venus").unwrap_or(0);
+        if venus_ctx_id != 0 {
+            transport = Some(tr);
+        }
     }
 
     let inst = Box::new(VenusInstance {
@@ -133,6 +138,7 @@ unsafe extern "system" fn vk_create_instance(
             device_id: 0x1050,
             shm_bar_size,
         },
+        transport,
     });
     *p_instance = Box::into_raw(inst) as VkInstance;
     VK_SUCCESS
@@ -145,9 +151,11 @@ unsafe extern "system" fn vk_destroy_instance(
     if instance.is_null() {
         return;
     }
-    let inst = Box::from_raw(instance as *mut VenusInstance);
+    let mut inst = Box::from_raw(instance as *mut VenusInstance);
     if inst.phys_dev.venus_ctx_id != 0 {
-        if let Some((mut tr, _)) = D3dkmtTransport::open_first_viogpu() {
+        if let Some(ref mut tr) = inst.transport {
+            let _ = escape_destroy_context(tr, inst.phys_dev.venus_ctx_id);
+        } else if let Some((mut tr, _)) = D3dkmtTransport::open_first_viogpu() {
             let _ = escape_destroy_context(&mut tr, inst.phys_dev.venus_ctx_id);
         }
     }

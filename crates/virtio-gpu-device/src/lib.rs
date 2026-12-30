@@ -10,5 +10,5 @@ pub mod escape;
 pub use bus::{DmaAllocation, VirtioBusError, VirtioHardwareBus};
 pub use device::{
     CapsetEntry, CompletedFence, DeviceError, GpuContext, GpuResource, ScanoutState,
-    VirtioGpuDevice,
+    VirtioGpuDevice, SUBMIT_3D_HEADER_SIZE,
 };
