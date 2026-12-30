@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use crate::format::{
     PipeBlendFactor, PipeBlendFunc, PipeCompareFunc, PipeCullFace, PipeFormat, PipePolygonMode,
     PipePrimType, PipeShaderType, PipeStencilOp, PipeTexFilter, PipeTexMipFilter, PipeTexWrap,
+    PipeTextureTarget,
 };
 
 /// Maximum render target blend entries in a VirGL blend state packet.
@@ -656,6 +657,10 @@ impl VirglEncoder {
     }
 
     /// `VIRGL_CCMD_CREATE_OBJECT` (`VIRGL_OBJECT_SHADER`) with TGSI text body.
+    ///
+    /// Automatically splits large Direct2D / XAML / game shaders (`> 8192` bytes) into
+    /// continuation packets (`VIRGL_OBJ_SHADER_OFFSET_CONT = 0x8000_0000`) matching upstream
+    /// `virglrenderer`'s `vrend_decode_create_shader`.
     pub fn create_shader(
         &mut self,
         handle: u32,
@@ -663,34 +668,49 @@ impl VirglEncoder {
         tgsi_text: &str,
         num_tokens: u32,
     ) {
+        const VIRGL_OBJ_SHADER_OFFSET_CONT: u32 = 0x8000_0000;
+        const CHUNK_BYTES: usize = 8192;
+
         let bytes = tgsi_text.as_bytes();
-        // Null-terminated and padded to 4-byte boundary.
+        // Null-terminated total byte length
         let total_bytes = bytes.len() + 1;
-        let text_dwords = total_bytes.div_ceil(4);
-        let payload_len = (5 + text_dwords) as u16;
+        let mut offset = 0usize;
 
-        self.dwords.push(virgl_cmd0(
-            VirglCmd::CreateObject,
-            VirglObjectType::Shader,
-            payload_len,
-        ));
-        self.dwords.push(handle);
-        self.dwords.push(shader_type as u32);
-        self.dwords.push(total_bytes as u32); // offset=total length on initial packet
-        self.dwords.push(num_tokens);
-        self.dwords.push(0); // so_num_outputs = 0
+        while offset < total_bytes {
+            let chunk_len = (total_bytes - offset).min(CHUNK_BYTES);
+            let text_dwords = chunk_len.div_ceil(4);
+            let payload_len = (5 + text_dwords) as u16;
+            let offset_word = if offset == 0 {
+                total_bytes as u32
+            } else {
+                VIRGL_OBJ_SHADER_OFFSET_CONT | (offset as u32)
+            };
 
-        for chunk_idx in 0..text_dwords {
-            let mut word_bytes = [0u8; 4];
-            for b in 0..4 {
-                let idx = chunk_idx * 4 + b;
-                if idx < bytes.len() {
-                    word_bytes[b] = bytes[idx];
-                } else {
-                    word_bytes[b] = 0;
+            self.dwords.push(virgl_cmd0(
+                VirglCmd::CreateObject,
+                VirglObjectType::Shader,
+                payload_len,
+            ));
+            self.dwords.push(handle);
+            self.dwords.push(shader_type as u32);
+            self.dwords.push(offset_word);
+            self.dwords.push(num_tokens);
+            self.dwords.push(0); // so_num_outputs = 0
+
+            for chunk_idx in 0..text_dwords {
+                let mut word_bytes = [0u8; 4];
+                for b in 0..4 {
+                    let pos = offset + chunk_idx * 4 + b;
+                    if pos < bytes.len() {
+                        word_bytes[b] = bytes[pos];
+                    } else {
+                        word_bytes[b] = 0;
+                    }
                 }
+                self.dwords.push(u32::from_le_bytes(word_bytes));
             }
-            self.dwords.push(u32::from_le_bytes(word_bytes));
+
+            offset += chunk_len;
         }
     }
 
@@ -734,11 +754,14 @@ impl VirglEncoder {
             .push((first_layer as u32) | ((last_layer as u32) << 16));
     }
 
-    /// `VIRGL_CCMD_CREATE_OBJECT` (`VIRGL_OBJECT_SAMPLER_VIEW`)
-    pub fn create_sampler_view(
+    /// `VIRGL_CCMD_CREATE_OBJECT` (`VIRGL_OBJECT_SAMPLER_VIEW`) with explicit `PIPE_TEXTURE_*` target
+    /// encoded in bits 24..31 of the format word (`virgl_protocol.h` / `vrend_decode_create_sampler_view`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_sampler_view_with_target(
         &mut self,
         handle: u32,
         res_handle: u32,
+        target: PipeTextureTarget,
         format: PipeFormat,
         first_layer: u16,
         last_layer: u16,
@@ -753,11 +776,64 @@ impl VirglEncoder {
         ));
         self.dwords.push(handle);
         self.dwords.push(res_handle);
-        self.dwords.push(format as u32);
+        self.dwords
+            .push(((format as u32) & 0x00FF_FFFF) | (((target as u32) & 0xFF) << 24));
         self.dwords
             .push((first_layer as u32) | ((last_layer as u32) << 16));
         self.dwords
             .push((first_level as u32) | ((last_level as u32) << 8));
+        let swiz_word = ((swizzle[0] as u32) & 0x7)
+            | (((swizzle[1] as u32) & 0x7) << 3)
+            | (((swizzle[2] as u32) & 0x7) << 6)
+            | (((swizzle[3] as u32) & 0x7) << 9);
+        self.dwords.push(swiz_word);
+    }
+
+    /// `VIRGL_CCMD_CREATE_OBJECT` (`VIRGL_OBJECT_SAMPLER_VIEW`)
+    pub fn create_sampler_view(
+        &mut self,
+        handle: u32,
+        res_handle: u32,
+        format: PipeFormat,
+        first_layer: u16,
+        last_layer: u16,
+        first_level: u8,
+        last_level: u8,
+        swizzle: [u8; 4],
+    ) {
+        self.create_sampler_view_with_target(
+            handle,
+            res_handle,
+            PipeTextureTarget::Texture2d,
+            format,
+            first_layer,
+            last_layer,
+            first_level,
+            last_level,
+            swizzle,
+        );
+    }
+
+    /// `VIRGL_CCMD_CREATE_OBJECT` (`VIRGL_OBJECT_SAMPLER_VIEW`) for `PIPE_BUFFER` resources.
+    pub fn create_buffer_sampler_view(
+        &mut self,
+        handle: u32,
+        res_handle: u32,
+        format: PipeFormat,
+        first_element: u32,
+        last_element: u32,
+        swizzle: [u8; 4],
+    ) {
+        self.dwords.push(virgl_cmd0(
+            VirglCmd::CreateObject,
+            VirglObjectType::SamplerView,
+            6,
+        ));
+        self.dwords.push(handle);
+        self.dwords.push(res_handle);
+        self.dwords.push(format as u32);
+        self.dwords.push(first_element);
+        self.dwords.push(last_element);
         let swiz_word = ((swizzle[0] as u32) & 0x7)
             | (((swizzle[1] as u32) & 0x7) << 3)
             | (((swizzle[2] as u32) & 0x7) << 6)
@@ -987,6 +1063,16 @@ impl VirglEncoder {
         for c in rgba {
             self.dwords.push(c.to_bits());
         }
+    }
+
+    /// `VIRGL_CCMD_SET_SAMPLE_MASK`
+    pub fn set_sample_mask(&mut self, sample_mask: u32) {
+        self.dwords.push(virgl_cmd0(
+            VirglCmd::SetSampleMask,
+            VirglObjectType::Null,
+            1,
+        ));
+        self.dwords.push(sample_mask);
     }
 
     /// `VIRGL_CCMD_SET_STENCIL_REF`

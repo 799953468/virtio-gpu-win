@@ -1775,3 +1775,186 @@ fn test_v051_dxgi_formats_mandatory_primary_retrieve_subobject_and_blt_present()
     }
 }
 
+#[test]
+fn test_real_d3dcompiler_sm5_d2d_icb_movc_ubo_and_shared_sampler_translation() {
+    use std::ffi::c_void;
+    use wddm_sys::nt::{HRESULT, SIZE_T, UINT};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryA(name: *const u8) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+
+    const HLSL: &[u8] = br#"
+static const float4 kTable[4] = {
+    float4(1, 0, 0, 1),
+    float4(0, 1, 0, 1),
+    float4(0, 0, 1, 1),
+    float4(1, 1, 0, 1),
+};
+
+cbuffer Params : register(b0) {
+    float4 tint;
+    int4 idx_params;
+};
+
+struct VSIn {
+    float2 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut VSMain(VSIn i) {
+    VSOut o;
+    o.pos = float4(i.pos, 0.0, 1.0);
+    o.uv = i.uv;
+    return o;
+}
+
+Texture2D colorTex : register(t0);
+Texture2D<float4> glyphTex : register(t1);
+SamplerState sharedSamp : register(s0);
+
+float4 PSMain(VSOut i) : SV_Target {
+    float4 c = colorTex.Sample(sharedSamp, i.uv);
+    float a = glyphTex.Sample(sharedSamp, i.uv).a;
+    float4 lut = kTable[idx_params.x & 3];
+    float eff = (a > 0.25) ? a : 0.1;
+    return float4(c.rgb * tint.rgb * lut.rgb, eff);
+}
+"#;
+
+    unsafe {
+        let dll = LoadLibraryA(b"d3dcompiler_47.dll\0".as_ptr());
+        assert!(!dll.is_null(), "d3dcompiler_47.dll should be available on Windows");
+        let p_compile = GetProcAddress(dll, b"D3DCompile\0".as_ptr());
+        assert!(!p_compile.is_null());
+        let d3d_compile: unsafe extern "system" fn(
+            *const c_void,
+            SIZE_T,
+            *const u8,
+            *const c_void,
+            *const c_void,
+            *const u8,
+            *const u8,
+            UINT,
+            UINT,
+            *mut *mut c_void,
+            *mut *mut c_void,
+        ) -> HRESULT = core::mem::transmute(p_compile);
+
+        let compile = |entry: &[u8], target: &[u8]| -> Vec<u8> {
+            let mut blob: *mut c_void = core::ptr::null_mut();
+            let mut errs: *mut c_void = core::ptr::null_mut();
+            let hr = d3d_compile(
+                HLSL.as_ptr() as *const c_void,
+                HLSL.len(),
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                entry.as_ptr(),
+                target.as_ptr(),
+                0,
+                0,
+                &mut blob,
+                &mut errs,
+            );
+            assert_eq!(hr, S_OK, "D3DCompile failed for {:?}", String::from_utf8_lossy(entry));
+            let vtbl = *(blob as *const *const *const c_void);
+            let get_ptr: unsafe extern "system" fn(*mut c_void) -> *const u8 =
+                core::mem::transmute(*vtbl.add(3));
+            let get_sz: unsafe extern "system" fn(*mut c_void) -> SIZE_T =
+                core::mem::transmute(*vtbl.add(4));
+            let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                core::mem::transmute(*vtbl.add(2));
+            let bytes = core::slice::from_raw_parts(get_ptr(blob), get_sz(blob)).to_vec();
+            let _ = rel(blob);
+            if !errs.is_null() {
+                let evtbl = *(errs as *const *const *const c_void);
+                let erel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    core::mem::transmute(*evtbl.add(2));
+                let _ = erel(errs);
+            }
+            bytes
+        };
+
+        let vs_dxbc = compile(b"VSMain\0", b"vs_5_0\0");
+        let ps_dxbc = compile(b"PSMain\0", b"ps_5_0\0");
+
+        let vs = translate_dxbc_to_tgsi(&vs_dxbc).expect("VS SM5 translate");
+        let ps = translate_dxbc_to_tgsi(&ps_dxbc).expect("PS SM5 translate");
+
+        // 1. VS->PS varying alignment: both must use GENERIC[1] for register 1 (`uv`)
+        assert!(vs.tgsi_text.contains("DCL OUT[0], POSITION"), "VS:\n{}", vs.tgsi_text);
+        assert!(vs.tgsi_text.contains("DCL OUT[1], GENERIC[1]"), "VS:\n{}", vs.tgsi_text);
+        assert!(ps.tgsi_text.contains("DCL IN[1], GENERIC[1]"), "PS:\n{}", ps.tgsi_text);
+
+        // 2. Fragment origin/center properties for Direct2D/XAML SV_Position
+        assert!(ps.tgsi_text.contains("PROPERTY FS_COORD_ORIGIN UPPER_LEFT"));
+        assert!(ps.tgsi_text.contains("PROPERTY FS_COORD_PIXEL_CENTER HALF_INTEGER"));
+
+        // 3. D3D11 cb0 MUST map to VirGL UBO CONST[1] (NOT CONST[0])
+        assert!(ps.tgsi_text.contains("CONST[1]"), "PS:\n{}", ps.tgsi_text);
+        assert!(!ps.tgsi_text.contains("CONST[0]"), "PS must not use CONST[0]:\n{}", ps.tgsi_text);
+
+        // 4. SM5 float compare + movc MUST emit FSLT/FSGE + UCMP (NOT legacy SLT + CMP)
+        assert!(
+            ps.tgsi_text.contains("FSLT") || ps.tgsi_text.contains("FSGE"),
+            "PS should use FSLT/FSGE:\n{}",
+            ps.tgsi_text
+        );
+        assert!(ps.tgsi_text.contains("UCMP"), "PS should use UCMP:\n{}", ps.tgsi_text);
+
+        // 5. CUSTOMDATA Immediate Constant Buffer (`kTable`) + relative indexing (`ADDR[0]` / `UARL`)
+        assert!(ps.tgsi_text.contains("DCL ADDR[0]"), "PS ICB needs ADDR[0]:\n{}", ps.tgsi_text);
+        assert!(ps.tgsi_text.contains("UARL"), "PS ICB needs UARL:\n{}", ps.tgsi_text);
+        assert!(ps.tgsi_text.contains("IMM["), "PS ICB needs IMM entries:\n{}", ps.tgsi_text);
+        assert!(!ps.tgsi_text.contains("TEMP("), "TGSI operands must use TEMP[...] not TEMP(id)[...]:\n{}", ps.tgsi_text);
+        assert!(!ps.tgsi_text.contains("NaN"), "TGSI must never contain NaN:\n{}", ps.tgsi_text);
+
+        // 5b. Resource swizzle on `glyphTex.Sample(...).a` MUST emit a swizzled MOV from `.w`!
+        assert!(
+            ps.tgsi_text.contains(".w"),
+            "PS must preserve .a/.w swizzle on glyphTex.Sample:\n{}",
+            ps.tgsi_text
+        );
+
+        // 6. Both t0 and t1 sampling with shared s0 must declare SAMP[0], SAMP[1] & track sampler_pairs
+        assert!(ps.tgsi_text.contains("DCL SAMP[0]"), "PS:\n{}", ps.tgsi_text);
+        assert!(ps.tgsi_text.contains("DCL SAMP[1]"), "PS:\n{}", ps.tgsi_text);
+        assert!(ps.sampler_pairs.contains(&(0, 0)));
+        assert!(ps.sampler_pairs.contains(&(1, 0)));
+    }
+}
+
+#[test]
+fn test_virgl_chunked_large_shader_encoding() {
+    use virtio_gpu_proto::virgl::{VirglCmd, VirglDecoder, VirglEncoder, VirglObjectType};
+
+    let big_tgsi = format!("FRAG\nDCL OUT[0], COLOR[0]\n{}\nEND\n", "MOV OUT[0], OUT[0]\n".repeat(600));
+    assert!(big_tgsi.len() > 8192);
+    let mut enc = VirglEncoder::new();
+    enc.create_shader(42, PipeShaderType::Fragment, &big_tgsi, 0);
+
+    let mut dec = VirglDecoder::new(enc.as_dwords());
+    let mut shader_pkts = 0usize;
+    let mut saw_cont_bit = false;
+    while let Some(Ok(pkt)) = dec.next_packet() {
+        if pkt.cmd == Some(VirglCmd::CreateObject) && pkt.obj == Some(VirglObjectType::Shader) {
+            shader_pkts += 1;
+            let off_word = pkt.payload[2];
+            if (off_word & 0x8000_0000) != 0 {
+                saw_cont_bit = true;
+            }
+        }
+    }
+    assert!(shader_pkts >= 2, "Large shader should be split across >= 2 VirGL packets");
+    assert!(saw_cont_bit, "Continuation chunks must set VIRGL_OBJ_SHADER_OFFSET_CONT");
+}
+
+

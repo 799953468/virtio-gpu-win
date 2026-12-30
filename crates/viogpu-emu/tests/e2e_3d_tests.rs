@@ -595,7 +595,7 @@ fn test_wddm2_submit_private_data_and_in_flight_fence_linking() {
             caps.driver_version_minor,
             caps.driver_version_patch
         ),
-        (0, 6, 3)
+        (0, 7, 0)
     );
 
     // Verify ViogpuSubmitPrivateData constructors & attach_wddm_fence_to_in_flight

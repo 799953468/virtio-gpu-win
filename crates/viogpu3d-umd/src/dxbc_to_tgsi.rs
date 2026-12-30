@@ -1,8 +1,10 @@
 //! DirectX Bytecode (DXBC SM4/SM5) to Gallium3D TGSI Shader IR Translator.
 //!
-//! Parses binary DXBC containers (`DXBC` magic, `ISGN`, `OSGN`, `SHDR`/`SHEX` chunks),
-//! decodes Shader Model 4.0/5.0 instructions and operands, and emits VirGL-compatible
-//! TGSI shader text for `VIRGL_CCMD_CREATE_OBJECT(VIRGL_OBJECT_SHADER)`.
+//! Parses binary DXBC containers (`DXBC` magic, `ISGN`/`OSGN`/`SHDR`/`SHEX` chunks) as well as
+//! raw SM4/SM5 DWORD token streams passed by `d3d11.dll` (`pfnCreateVertexShader`, etc.),
+//! decodes Shader Model 4.0/5.0 declarations, relative-indexed operands, immediate constant
+//! buffers (`CUSTOMDATA`), multi-destination integer ops, and texture sampling, and emits
+//! VirGL (`virglrenderer`) compliant TGSI text.
 
 use std::fmt::Write;
 use virtio_gpu_proto::format::PipeShaderType;
@@ -25,6 +27,10 @@ pub struct TranslatedShader {
     pub minor_version: u8,
     pub tgsi_text: String,
     pub num_tokens: u32,
+    /// `(d3d_srv_slot, d3d_sampler_slot)` pairings observed in `sample*` instructions.
+    /// VirGL/OpenGL binds sampler states to combined texture unit `d3d_srv_slot`, so `UmdDevice`
+    /// uses this table to bind the matching D3D11 sampler state onto each sampled SRV slot.
+    pub sampler_pairs: Vec<(u32, u32)>,
 }
 
 /// DXBC SM4/SM5 Program Types (`D3D10_SB_TOKENIZED_PROGRAM_TYPE`).
@@ -41,8 +47,13 @@ pub mod sm_opcode {
     pub const AND: u32 = 1;
     pub const BREAK: u32 = 2;
     pub const BREAKC: u32 = 3;
+    pub const CALL: u32 = 4;
+    pub const CALLC: u32 = 5;
+    pub const CASE: u32 = 6;
     pub const CONTINUE: u32 = 7;
     pub const CONTINUEC: u32 = 8;
+    pub const CUT: u32 = 9;
+    pub const DEFAULT: u32 = 10;
     pub const DERIV_RTX: u32 = 11;
     pub const DERIV_RTY: u32 = 12;
     pub const DISCARD: u32 = 13;
@@ -51,8 +62,11 @@ pub mod sm_opcode {
     pub const DP3: u32 = 16;
     pub const DP4: u32 = 17;
     pub const ELSE: u32 = 18;
+    pub const EMIT: u32 = 19;
+    pub const EMITTHENCUT: u32 = 20;
     pub const ENDIF: u32 = 21;
     pub const ENDLOOP: u32 = 22;
+    pub const ENDSWITCH: u32 = 23;
     pub const EQ: u32 = 24;
     pub const EXP: u32 = 25;
     pub const FRC: u32 = 26;
@@ -73,13 +87,16 @@ pub mod sm_opcode {
     pub const ISHL: u32 = 41;
     pub const ISHR: u32 = 42;
     pub const ITOF: u32 = 43;
+    pub const LABEL: u32 = 44;
     pub const LD: u32 = 45;
+    pub const LD_MS: u32 = 46;
     pub const LOG: u32 = 47;
     pub const LOOP: u32 = 48;
     pub const LT: u32 = 49;
     pub const MAD: u32 = 50;
     pub const MIN: u32 = 51;
     pub const MAX: u32 = 52;
+    pub const CUSTOMDATA: u32 = 53;
     pub const MOV: u32 = 54;
     pub const MOVC: u32 = 55;
     pub const MUL: u32 = 56;
@@ -102,6 +119,7 @@ pub mod sm_opcode {
     pub const SAMPLE_D: u32 = 73;
     pub const SAMPLE_B: u32 = 74;
     pub const SQRT: u32 = 75;
+    pub const SWITCH: u32 = 76;
     pub const SINCOS: u32 = 77;
     pub const UDIV: u32 = 78;
     pub const ULT: u32 = 79;
@@ -116,6 +134,10 @@ pub mod sm_opcode {
     pub const DCL_RESOURCE: u32 = 88;
     pub const DCL_CONSTANT_BUFFER: u32 = 89;
     pub const DCL_SAMPLER: u32 = 90;
+    pub const DCL_INDEX_RANGE: u32 = 91;
+    pub const DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY: u32 = 92;
+    pub const DCL_GS_INPUT_PRIMITIVE: u32 = 93;
+    pub const DCL_MAX_OUTPUT_VERTEX_COUNT: u32 = 94;
     pub const DCL_INPUT: u32 = 95;
     pub const DCL_INPUT_SGV: u32 = 96;
     pub const DCL_INPUT_SIV: u32 = 97;
@@ -126,23 +148,48 @@ pub mod sm_opcode {
     pub const DCL_OUTPUT_SGV: u32 = 102;
     pub const DCL_OUTPUT_SIV: u32 = 103;
     pub const DCL_TEMPS: u32 = 104;
+    pub const DCL_INDEXABLE_TEMP: u32 = 105;
     pub const DCL_GLOBAL_FLAGS: u32 = 106;
+    pub const LOD: u32 = 108;
     pub const GATHER4: u32 = 109;
+    pub const SAMPLE_POS: u32 = 110;
+    pub const SAMPLE_INFO: u32 = 111;
     pub const DERIV_RTX_COARSE: u32 = 122;
     pub const DERIV_RTX_FINE: u32 = 123;
     pub const DERIV_RTY_COARSE: u32 = 124;
     pub const DERIV_RTY_FINE: u32 = 125;
+    pub const GATHER4_C: u32 = 126;
+    pub const GATHER4_PO: u32 = 127;
+    pub const GATHER4_PO_C: u32 = 128;
     pub const RCP: u32 = 129;
     pub const F32TOF16: u32 = 130;
     pub const F16TOF32: u32 = 131;
+    pub const UADDC: u32 = 132;
+    pub const USUBB: u32 = 133;
     pub const COUNTBITS: u32 = 134;
     pub const FIRSTBIT_HI: u32 = 135;
     pub const FIRSTBIT_LO: u32 = 136;
+    pub const FIRSTBIT_SHI: u32 = 137;
+    pub const UBFE: u32 = 138;
+    pub const IBFE: u32 = 139;
+    pub const BFI: u32 = 140;
     pub const BFREV: u32 = 141;
+    pub const SWAPC: u32 = 142;
+    pub const SYNC: u32 = 190;
     pub const DCL_THREAD_GROUP: u32 = 155;
     pub const DCL_UAV_TYPED: u32 = 156;
     pub const DCL_UAV_RAW: u32 = 157;
     pub const DCL_UAV_STRUCTURED: u32 = 158;
+    pub const DCL_TGSM_RAW: u32 = 159;
+    pub const DCL_TGSM_STRUCTURED: u32 = 160;
+    pub const DCL_RESOURCE_RAW: u32 = 161;
+    pub const DCL_RESOURCE_STRUCTURED: u32 = 162;
+    pub const LD_UAV_TYPED: u32 = 163;
+    pub const STORE_UAV_TYPED: u32 = 164;
+    pub const LD_RAW: u32 = 165;
+    pub const STORE_RAW: u32 = 166;
+    pub const LD_STRUCTURED: u32 = 167;
+    pub const STORE_STRUCTURED: u32 = 168;
 }
 
 /// Selected SM4/SM5 operand register types (`D3D10_SB_OPERAND_TYPE`).
@@ -150,10 +197,58 @@ pub mod sm_reg {
     pub const TEMP: u32 = 0;
     pub const INPUT: u32 = 1;
     pub const OUTPUT: u32 = 2;
+    pub const INDEXABLE_TEMP: u32 = 3;
     pub const IMMEDIATE32: u32 = 4;
+    pub const IMMEDIATE64: u32 = 5;
     pub const SAMPLER: u32 = 6;
     pub const RESOURCE: u32 = 7;
     pub const CONSTANT_BUFFER: u32 = 8;
+    pub const IMMEDIATE_CONSTANT_BUFFER: u32 = 9;
+    pub const LABEL: u32 = 10;
+    pub const INPUT_PRIMITIVEID: u32 = 11;
+    pub const OUTPUT_DEPTH: u32 = 12;
+    pub const NULL: u32 = 13;
+    pub const RASTERIZER: u32 = 14;
+    pub const OUTPUT_COVERAGE_MASK: u32 = 15;
+    pub const STREAM: u32 = 16;
+    pub const FUNCTION_BODY: u32 = 17;
+    pub const FUNCTION_TABLE: u32 = 18;
+    pub const INTERFACE: u32 = 19;
+    pub const FUNCTION_INPUT: u32 = 20;
+    pub const FUNCTION_OUTPUT: u32 = 21;
+    pub const OUTPUT_CONTROL_POINT_ID: u32 = 22;
+    pub const INPUT_FORK_INSTANCE_ID: u32 = 23;
+    pub const INPUT_JOIN_INSTANCE_ID: u32 = 24;
+    pub const INPUT_CONTROL_POINT: u32 = 25;
+    pub const OUTPUT_CONTROL_POINT: u32 = 26;
+    pub const INPUT_PATCH_CONSTANT: u32 = 27;
+    pub const INPUT_DOMAIN_POINT: u32 = 28;
+    pub const THIS_POINTER: u32 = 29;
+    pub const UNORDERED_ACCESS_VIEW: u32 = 30;
+    pub const THREAD_GROUP_SHARED_MEMORY: u32 = 31;
+    pub const INPUT_THREAD_ID: u32 = 32;
+    pub const INPUT_THREAD_GROUP_ID: u32 = 33;
+    pub const INPUT_THREAD_ID_IN_GROUP: u32 = 34;
+    pub const INPUT_COVERAGE_MASK: u32 = 35;
+    pub const INPUT_THREAD_ID_IN_GROUP_FLATTENED: u32 = 36;
+    pub const INPUT_GS_INSTANCE_ID: u32 = 37;
+    pub const OUTPUT_DEPTH_GREATER_EQUAL: u32 = 38;
+    pub const OUTPUT_DEPTH_LESS_EQUAL: u32 = 39;
+    pub const CYCLE_COUNTER: u32 = 40;
+}
+
+/// D3D10/11 system-value semantic numbers (`D3D10_SB_NAME`).
+mod sm_sv {
+    pub const POSITION: u32 = 1;
+    pub const CLIP_DISTANCE: u32 = 2;
+    pub const CULL_DISTANCE: u32 = 3;
+    pub const RENDER_TARGET_ARRAY_INDEX: u32 = 4;
+    pub const VIEWPORT_ARRAY_INDEX: u32 = 5;
+    pub const VERTEX_ID: u32 = 6;
+    pub const PRIMITIVE_ID: u32 = 7;
+    pub const INSTANCE_ID: u32 = 8;
+    pub const IS_FRONT_FACE: u32 = 9;
+    pub const SAMPLE_INDEX: u32 = 10;
 }
 
 /// Translates either a full DXBC container (`b"DXBC"`) or raw SM4/SM5 DWORD token stream into TGSI.
@@ -185,7 +280,8 @@ fn extract_dxbc_shader_chunk(data: &[u8]) -> Result<Vec<u32>, ShaderTranslateErr
 
     for i in 0..chunk_count {
         let off_pos = 32 + i * 4;
-        let chunk_off = u32::from_le_bytes(data[off_pos..off_pos + 4].try_into().unwrap()) as usize;
+        let chunk_off =
+            u32::from_le_bytes(data[off_pos..off_pos + 4].try_into().unwrap()) as usize;
         if chunk_off + 8 > data.len() {
             continue;
         }
@@ -206,6 +302,398 @@ fn bytes_to_dwords(bytes: &[u8]) -> Vec<u32> {
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResTarget {
+    Buffer,
+    Tex1d,
+    Tex2d,
+    Tex2dMs,
+    Tex3d,
+    Cube,
+    Tex1dArray,
+    Tex2dArray,
+    CubeArray,
+}
+
+impl ResTarget {
+    fn from_d3d_dim(dim: u32) -> Self {
+        match dim {
+            1 => Self::Buffer,
+            2 => Self::Tex1d,
+            3 => Self::Tex2d,
+            4 => Self::Tex2dMs,
+            5 => Self::Tex3d,
+            6 => Self::Cube,
+            7 => Self::Tex1dArray,
+            8 => Self::Tex2dArray,
+            10 => Self::CubeArray,
+            _ => Self::Tex2d,
+        }
+    }
+
+    fn tgsi_name(self) -> &'static str {
+        match self {
+            Self::Buffer => "BUFFER",
+            Self::Tex1d => "1D",
+            Self::Tex2d => "2D",
+            Self::Tex2dMs => "2D_MSAA",
+            Self::Tex3d => "3D",
+            Self::Cube => "CUBE",
+            Self::Tex1dArray => "1D_ARRAY",
+            Self::Tex2dArray => "2D_ARRAY",
+            Self::CubeArray => "CUBE_ARRAY",
+        }
+    }
+
+    fn shadow_tgsi_name(self) -> &'static str {
+        match self {
+            Self::Tex1d => "SHADOW1D",
+            Self::Tex2d => "SHADOW2D",
+            Self::Cube => "SHADOWCUBE",
+            Self::Tex1dArray => "SHADOW1D_ARRAY",
+            Self::Tex2dArray => "SHADOW2D_ARRAY",
+            Self::CubeArray => "SHADOWCUBE_ARRAY",
+            _ => "SHADOW2D",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ImmEntry {
+    Flt32([u32; 4]),
+    Uint32([u32; 4]),
+}
+
+#[derive(Debug, Clone)]
+struct IndexableTempInfo {
+    array_id: u32,
+    base_temp: u32,
+    len: u32,
+}
+
+struct TranslateCtx {
+    #[allow(dead_code)]
+    stage: PipeShaderType,
+    immediates: Vec<ImmEntry>,
+    zero_imm_idx: Option<u32>,
+    icb_values: Vec<[u32; 4]>,
+    icb_base_temp: u32,
+    use_addr: bool,
+    num_temps_declared: u32,
+    scratch0: u32,
+    scratch1: u32,
+    depth_out_idx: Option<u32>,
+    max_out_idx: u32,
+    res_targets: [ResTarget; 32],
+    res_ret_types: [&'static str; 32],
+    declared_sviews: u32,
+    declared_samps: u32,
+    cb_sizes: [u32; 16],
+    /// Maps D3D11 input register `vN` to TGSI `SV[k]` when declared as `SV_VertexID` / `SV_InstanceID` / `SV_SampleIndex`.
+    sv_input_map: Vec<(u32, u32)>,
+    sv_decls: Vec<(u32, &'static str)>,
+    next_sv_idx: u32,
+    /// Indexable temp arrays (`x0`, `x1`, ...) mapped into `TEMP[base..base+len]`.
+    xtemps: Vec<(u32, IndexableTempInfo)>,
+    next_xtemp_array_id: u32,
+    sampler_pairs: Vec<(u32, u32)>,
+    clip_count: u32,
+    cull_count: u32,
+}
+
+impl TranslateCtx {
+    fn new(stage: PipeShaderType) -> Self {
+        Self {
+            stage,
+            immediates: Vec::new(),
+            zero_imm_idx: None,
+            icb_values: Vec::new(),
+            icb_base_temp: 0,
+            use_addr: false,
+            num_temps_declared: 0,
+            scratch0: 0,
+            scratch1: 1,
+            depth_out_idx: None,
+            max_out_idx: 0,
+            res_targets: [ResTarget::Tex2d; 32],
+            res_ret_types: ["FLOAT"; 32],
+            declared_sviews: 0,
+            declared_samps: 0,
+            cb_sizes: [0; 16],
+            sv_input_map: Vec::new(),
+            sv_decls: Vec::new(),
+            next_sv_idx: 0,
+            xtemps: Vec::new(),
+            next_xtemp_array_id: 1,
+            sampler_pairs: Vec::new(),
+            clip_count: 0,
+            cull_count: 0,
+        }
+    }
+
+    fn alloc_sv(&mut self, semantic: &'static str) -> u32 {
+        for &(idx, sem) in &self.sv_decls {
+            if sem == semantic {
+                return idx;
+            }
+        }
+        let idx = self.next_sv_idx;
+        self.next_sv_idx += 1;
+        self.sv_decls.push((idx, semantic));
+        idx
+    }
+
+    fn add_imm_raw(&mut self, vals: [u32; 4], prefer_uint: bool) -> u32 {
+        let is_bad_float = vals.iter().any(|&bits| {
+            let exp = (bits >> 23) & 0xff;
+            let mant = bits & 0x7fffff;
+            // Subnormal (e.g., integer 1, 2, 3...) or NaN/Inf (e.g., 0xFFFFFFFF): MUST emit UINT32!
+            (exp == 0 && mant != 0) || exp == 0xff
+        });
+        let entry = if prefer_uint || is_bad_float {
+            ImmEntry::Uint32(vals)
+        } else {
+            ImmEntry::Flt32(vals)
+        };
+        let idx = self.immediates.len() as u32;
+        self.immediates.push(entry);
+        idx
+    }
+
+    fn zero_imm(&mut self) -> u32 {
+        if let Some(idx) = self.zero_imm_idx {
+            return idx;
+        }
+        let idx = self.add_imm_raw([0, 0, 0, 0], true);
+        self.zero_imm_idx = Some(idx);
+        idx
+    }
+
+    fn record_sampler_pair(&mut self, res_slot: u32, samp_slot: u32) {
+        if !self.sampler_pairs.contains(&(res_slot, samp_slot)) {
+            self.sampler_pairs.push((res_slot, samp_slot));
+        }
+        if res_slot < 32 {
+            self.declared_samps |= 1u32 << res_slot;
+        }
+    }
+
+    fn record_cb_access(&mut self, d3d_slot: u32, elem: u32) {
+        let s = d3d_slot as usize;
+        if s < self.cb_sizes.len() {
+            let need = elem.saturating_add(1);
+            if need > self.cb_sizes[s] {
+                self.cb_sizes[s] = need;
+            }
+        }
+    }
+
+    fn get_or_alloc_depth_out(&mut self) -> u32 {
+        if let Some(idx) = self.depth_out_idx {
+            return idx;
+        }
+        let idx = self.max_out_idx.saturating_add(1);
+        self.max_out_idx = idx;
+        self.depth_out_idx = Some(idx);
+        idx
+    }
+
+    fn lookup_xtemp(&self, x_idx: u32) -> Option<&IndexableTempInfo> {
+        for (k, info) in &self.xtemps {
+            if *k == x_idx {
+                return Some(info);
+            }
+        }
+        None
+    }
+
+    fn lookup_sv_for_input(&self, in_idx: u32) -> Option<u32> {
+        for &(k, sv) in &self.sv_input_map {
+            if k == in_idx {
+                return Some(sv);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RelIndex {
+    reg_expr: String,
+}
+
+#[derive(Debug, Clone)]
+struct DecodedOperand {
+    reg_type: u32,
+    index: u32,
+    secondary_index: u32,
+    rel_dim0: Option<RelIndex>,
+    rel_dim1: Option<RelIndex>,
+    mask: u8,
+    swizzle: [u8; 4],
+    is_swizzle: bool,
+    negate: bool,
+    abs: bool,
+}
+
+impl DecodedOperand {
+    fn is_null(&self) -> bool {
+        self.reg_type == sm_reg::NULL
+    }
+
+    /// Emits `UARL ADDR[0].x, <rel>` if this operand uses relative indexing, and returns the TGSI register name.
+    fn materialize_base(&self, ctx: &mut TranslateCtx, body: &mut String) -> String {
+        match self.reg_type {
+            sm_reg::TEMP => format!("TEMP[{}]", self.index),
+            sm_reg::INPUT => {
+                if let Some(sv_idx) = ctx.lookup_sv_for_input(self.index) {
+                    format!("SV[{sv_idx}]")
+                } else if let Some(rel) = &self.rel_dim0 {
+                    ctx.use_addr = true;
+                    writeln!(body, "  0: UARL ADDR[0].x, {}", rel.reg_expr).ok();
+                    if self.index == 0 {
+                        "IN[ADDR[0].x]".to_string()
+                    } else {
+                        format!("IN[ADDR[0].x+{}]", self.index)
+                    }
+                } else {
+                    format!("IN[{}]", self.index)
+                }
+            }
+            sm_reg::OUTPUT => {
+                if self.index > ctx.max_out_idx {
+                    ctx.max_out_idx = self.index;
+                }
+                format!("OUT[{}]", self.index)
+            }
+            sm_reg::OUTPUT_DEPTH
+            | sm_reg::OUTPUT_DEPTH_GREATER_EQUAL
+            | sm_reg::OUTPUT_DEPTH_LESS_EQUAL => {
+                let d_idx = ctx.get_or_alloc_depth_out();
+                format!("OUT[{d_idx}]")
+            }
+            sm_reg::IMMEDIATE32 => format!("IMM[{}]", self.index),
+            sm_reg::SAMPLER => format!("SAMP[{}]", self.index),
+            sm_reg::RESOURCE => format!("SAMP[{}]", self.index),
+            sm_reg::CONSTANT_BUFFER => {
+                // Shift D3D11 cb0..cb13 -> VirGL CONST[1]..CONST[14] because `virglrenderer`
+                // treats `CONST[0]` as legacy inline uniforms rather than UBOs!
+                let virgl_cb = self.index + 1;
+                if let Some(rel) = &self.rel_dim1 {
+                    ctx.use_addr = true;
+                    ctx.record_cb_access(self.index, self.secondary_index.max(15));
+                    writeln!(body, "  0: UARL ADDR[0].x, {}", rel.reg_expr).ok();
+                    if self.secondary_index == 0 {
+                        format!("CONST[{virgl_cb}][ADDR[0].x]")
+                    } else {
+                        format!("CONST[{virgl_cb}][ADDR[0].x+{}]", self.secondary_index)
+                    }
+                } else {
+                    ctx.record_cb_access(self.index, self.secondary_index);
+                    format!("CONST[{virgl_cb}][{}]", self.secondary_index)
+                }
+            }
+            sm_reg::INDEXABLE_TEMP => {
+                if let Some(info) = ctx.lookup_xtemp(self.index).cloned() {
+                    if let Some(rel) = &self.rel_dim1 {
+                        ctx.use_addr = true;
+                        writeln!(body, "  0: UARL ADDR[0].x, {}", rel.reg_expr).ok();
+                        let off = info.base_temp + self.secondary_index;
+                        format!("TEMP[ADDR[0].x+{off}]")
+                    } else {
+                        let off = info.base_temp + self.secondary_index.min(info.len.saturating_sub(1));
+                        format!("TEMP[{off}]")
+                    }
+                } else {
+                    format!("TEMP[{}]", ctx.scratch1)
+                }
+            }
+            sm_reg::IMMEDIATE_CONSTANT_BUFFER => {
+                if !ctx.icb_values.is_empty() {
+                    let base = ctx.icb_base_temp;
+                    if let Some(rel) = &self.rel_dim0 {
+                        ctx.use_addr = true;
+                        writeln!(body, "  0: UARL ADDR[0].x, {}", rel.reg_expr).ok();
+                        let off = base + self.index;
+                        format!("TEMP[ADDR[0].x+{off}]")
+                    } else {
+                        let off = base + (self.index as usize).min(ctx.icb_values.len() - 1) as u32;
+                        format!("TEMP[{off}]")
+                    }
+                } else {
+                    let z = ctx.zero_imm();
+                    format!("IMM[{z}]")
+                }
+            }
+            sm_reg::INPUT_PRIMITIVEID => {
+                let sv = ctx.alloc_sv("PRIMID");
+                format!("SV[{sv}]")
+            }
+            sm_reg::INPUT_THREAD_ID => {
+                let sv = ctx.alloc_sv("THREAD_ID");
+                format!("SV[{sv}]")
+            }
+            sm_reg::INPUT_THREAD_GROUP_ID => {
+                let sv = ctx.alloc_sv("BLOCK_ID");
+                format!("SV[{sv}]")
+            }
+            sm_reg::INPUT_THREAD_ID_IN_GROUP => {
+                let sv = ctx.alloc_sv("THREAD_ID");
+                format!("SV[{sv}]")
+            }
+            sm_reg::UNORDERED_ACCESS_VIEW => format!("BUFFER[{}]", self.index),
+            _ => format!("TEMP[{}]", ctx.scratch1),
+        }
+    }
+
+    fn fmt_dst(&self, ctx: &mut TranslateCtx, body: &mut String) -> String {
+        let mut s = self.materialize_base(ctx, body);
+        if matches!(
+            self.reg_type,
+            sm_reg::OUTPUT_DEPTH
+                | sm_reg::OUTPUT_DEPTH_GREATER_EQUAL
+                | sm_reg::OUTPUT_DEPTH_LESS_EQUAL
+        ) {
+            s.push_str(".z");
+            return s;
+        }
+        if self.mask != 0 && self.mask != 0x0f {
+            s.push('.');
+            if (self.mask & 1) != 0 {
+                s.push('x');
+            }
+            if (self.mask & 2) != 0 {
+                s.push('y');
+            }
+            if (self.mask & 4) != 0 {
+                s.push('z');
+            }
+            if (self.mask & 8) != 0 {
+                s.push('w');
+            }
+        }
+        s
+    }
+
+    fn fmt_src(&self, ctx: &mut TranslateCtx, body: &mut String) -> String {
+        let mut core = self.materialize_base(ctx, body);
+        if self.is_swizzle && self.swizzle != [0, 1, 2, 3] {
+            const CH: [char; 4] = ['x', 'y', 'z', 'w'];
+            core.push('.');
+            for &c in &self.swizzle {
+                core.push(CH[(c & 3) as usize]);
+            }
+        }
+        if self.abs {
+            core = format!("|{core}|");
+        }
+        if self.negate {
+            core = format!("-{core}");
+        }
+        core
+    }
 }
 
 fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTranslateError> {
@@ -230,13 +718,104 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
     };
 
     let limit = declared_len.min(tokens.len());
+    let mut ctx = TranslateCtx::new(stage);
+
+    // Pass 1: Pre-scan declarations (`DCL_TEMPS`, `DCL_INDEXABLE_TEMP`, `CUSTOMDATA` ICB)
+    // so scratch TEMPs, indexable TEMP arrays, and ICB arrays get non-overlapping TEMP indices!
+    {
+        let mut scan_pos = 2usize;
+        while scan_pos < limit {
+            let op_tok = tokens[scan_pos];
+            let opcode = op_tok & 0x7ff;
+            let inst_len = if opcode == sm_opcode::CUSTOMDATA {
+                if scan_pos + 1 < limit {
+                    tokens[scan_pos + 1] as usize
+                } else {
+                    break;
+                }
+            } else {
+                ((op_tok >> 24) & 0x7f) as usize
+            };
+            if inst_len == 0 || scan_pos + inst_len > limit {
+                break;
+            }
+            let inst = &tokens[scan_pos..scan_pos + inst_len];
+            scan_pos += inst_len;
+
+            match opcode {
+                sm_opcode::DCL_TEMPS => {
+                    if inst.len() >= 2 && inst[1] > ctx.num_temps_declared {
+                        ctx.num_temps_declared = inst[1];
+                    }
+                }
+                sm_opcode::DCL_INDEXABLE_TEMP => {
+                    // Format: op_tok, reg_index, num_temps, num_components
+                    if inst.len() >= 4 {
+                        let x_idx = inst[1];
+                        let x_len = inst[2].max(1);
+                        let arr_id = ctx.next_xtemp_array_id;
+                        ctx.next_xtemp_array_id += 1;
+                        ctx.xtemps.push((
+                            x_idx,
+                            IndexableTempInfo {
+                                array_id: arr_id,
+                                base_temp: 0, // assigned after pass 1
+                                len: x_len,
+                            },
+                        ));
+                    }
+                }
+                sm_opcode::CUSTOMDATA => {
+                    // Class in bits 11..31; class 3 = D3D10_SB_CUSTOMDATA_DCL_IMMEDIATE_CONSTANT_BUFFER
+                    let class = (op_tok >> 11) & 0x1f_ffff;
+                    if class == 3 && inst.len() > 2 {
+                        let payload = &inst[2..];
+                        for chunk in payload.chunks(4) {
+                            let mut v = [0u32; 4];
+                            for (i, &w) in chunk.iter().enumerate() {
+                                v[i] = w;
+                            }
+                            ctx.icb_values.push(v);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Assign non-overlapping TEMP ranges:
+    //   [0 .. num_temps_declared)       -> shader's r0..rN
+    //   [scratch0, scratch1]            -> 2 internal scratch registers
+    //   [xtemp arrays ...]              -> each DCL_INDEXABLE_TEMP as TEMP(array_id)
+    //   [icb_base_temp .. +icb.len()]   -> DCL_IMMEDIATE_CONSTANT_BUFFER as TEMP(99)
+    ctx.scratch0 = ctx.num_temps_declared;
+    ctx.scratch1 = ctx.num_temps_declared + 1;
+    let mut next_temp = ctx.num_temps_declared + 2;
+    for (_, info) in &mut ctx.xtemps {
+        info.base_temp = next_temp;
+        next_temp += info.len;
+    }
+    ctx.icb_base_temp = next_temp;
+
     let mut decls = String::new();
-    let mut immediates: Vec<[f32; 4]> = Vec::new();
+    let mut io_decls = String::new();
     let mut body = String::new();
 
     writeln!(&mut decls, "{header_tag}").ok();
     if stage == PipeShaderType::Fragment {
-        writeln!(&mut decls, "PROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1").ok();
+        // Direct3D 11 SV_Position uses upper-left origin and half-integer pixel centers (0.5, 0.5).
+        writeln!(&mut decls, "PROPERTY FS_COORD_ORIGIN UPPER_LEFT").ok();
+        writeln!(&mut decls, "PROPERTY FS_COORD_PIXEL_CENTER HALF_INTEGER").ok();
+    }
+
+    // Populate ICB temp array at entry of shader if `DCL_IMMEDIATE_CONSTANT_BUFFER` was present.
+    if !ctx.icb_values.is_empty() {
+        let base = ctx.icb_base_temp;
+        for (i, &vals) in ctx.icb_values.clone().iter().enumerate() {
+            let imm_idx = ctx.add_imm_raw(vals, false);
+            writeln!(&mut body, "  0: MOV TEMP[{}], IMM[{imm_idx}]", base + i as u32).ok();
+        }
     }
 
     let mut pos = 2usize;
@@ -245,16 +824,32 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
     while pos < limit {
         let op_tok = tokens[pos];
         let opcode = op_tok & 0x7ff;
-        let sat = (op_tok & (1 << 13)) != 0;
-        let sat_suffix = if sat { "_SAT" } else { "" };
-        let inst_len = ((op_tok >> 24) & 0x7f) as usize;
+        let inst_len = if opcode == sm_opcode::CUSTOMDATA {
+            if pos + 1 < limit {
+                tokens[pos + 1] as usize
+            } else {
+                break;
+            }
+        } else {
+            ((op_tok >> 24) & 0x7f) as usize
+        };
         if inst_len == 0 || pos + inst_len > limit {
             break;
         }
         let inst = &tokens[pos..pos + inst_len];
         pos += inst_len;
 
-        // Skip any extended opcode tokens (bit 31 set)
+        if opcode == sm_opcode::CUSTOMDATA {
+            // Already extracted in Pass 1
+            continue;
+        }
+
+        let sat = (op_tok & (1 << 13)) != 0;
+        let sat_suffix = if sat { "_SAT" } else { "" };
+        // Bit 18: D3D10_SB_INSTRUCTION_TEST_BOOLEAN (0 = TEST_ZERO, 1 = TEST_NONZERO)
+        let test_nz = ((op_tok >> 18) & 1) != 0;
+
+        // Parse extended opcode tokens (bit 31 set), e.g., AOFFIMMI texel offsets
         let mut op_idx = 1usize;
         if (op_tok & (1 << 31)) != 0 {
             while op_idx < inst.len() {
@@ -267,70 +862,199 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
         }
 
         match opcode {
-            sm_opcode::DCL_GLOBAL_FLAGS | sm_opcode::NOP => {}
-            sm_opcode::DCL_TEMPS => {
-                if op_idx < inst.len() {
-                    let count = inst[op_idx];
-                    if count > 0 {
-                        writeln!(&mut decls, "DCL TEMP[0..{}]", count - 1).ok();
+            sm_opcode::DCL_GLOBAL_FLAGS
+            | sm_opcode::NOP
+            | sm_opcode::DCL_TEMPS
+            | sm_opcode::DCL_INDEXABLE_TEMP
+            | sm_opcode::DCL_INDEX_RANGE
+            | sm_opcode::DCL_GS_INPUT_PRIMITIVE
+            | sm_opcode::DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY
+            | sm_opcode::DCL_MAX_OUTPUT_VERTEX_COUNT
+            | sm_opcode::DCL_TGSM_RAW
+            | sm_opcode::DCL_TGSM_STRUCTURED
+            | sm_opcode::SYNC => {}
+
+            sm_opcode::DCL_INPUT => {
+                if let Some((op, _)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    if op.reg_type == sm_reg::INPUT {
+                        writeln!(&mut io_decls, "DCL IN[{}]", op.index).ok();
                     }
                 }
             }
-            sm_opcode::DCL_INPUT | sm_opcode::DCL_INPUT_PS => {
-                if let Some((op, _)) = decode_operand(inst, op_idx, &mut immediates) {
-                    if stage == PipeShaderType::Fragment {
-                        writeln!(&mut decls, "DCL IN[{}], GENERIC[{}], PERSPECTIVE", op.index, op.index).ok();
-                    } else {
-                        writeln!(&mut decls, "DCL IN[{}]", op.index).ok();
+            sm_opcode::DCL_INPUT_SGV | sm_opcode::DCL_INPUT_SIV => {
+                if let Some((op, next_idx)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    let sv = inst.get(next_idx).copied().unwrap_or(0);
+                    match sv {
+                        sm_sv::VERTEX_ID => {
+                            let sv_idx = ctx.alloc_sv("VERTEXID_NOBASE");
+                            ctx.sv_input_map.push((op.index, sv_idx));
+                        }
+                        sm_sv::INSTANCE_ID => {
+                            let sv_idx = ctx.alloc_sv("INSTANCEID");
+                            ctx.sv_input_map.push((op.index, sv_idx));
+                        }
+                        sm_sv::PRIMITIVE_ID => {
+                            let sv_idx = ctx.alloc_sv("PRIMID");
+                            ctx.sv_input_map.push((op.index, sv_idx));
+                        }
+                        _ => {
+                            if op.reg_type == sm_reg::INPUT {
+                                writeln!(&mut io_decls, "DCL IN[{}]", op.index).ok();
+                            }
+                        }
                     }
+                }
+            }
+            sm_opcode::DCL_INPUT_PS => {
+                let interp_mode = (op_tok >> 11) & 0xf;
+                let interp = match interp_mode {
+                    1 => "CONSTANT",
+                    4 | 5 | 7 => "LINEAR",
+                    _ => "PERSPECTIVE",
+                };
+                if let Some((op, _)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    // Use exact register index `op.index` for GENERIC[op.index] so VS OUT[k]
+                    // ALWAYS links 1-to-1 with PS IN[k]!
+                    writeln!(
+                        &mut io_decls,
+                        "DCL IN[{}], GENERIC[{}], {interp}",
+                        op.index, op.index
+                    )
+                    .ok();
                 }
             }
             sm_opcode::DCL_INPUT_PS_SIV | sm_opcode::DCL_INPUT_PS_SGV => {
-                if let Some((op, _)) = decode_operand(inst, op_idx, &mut immediates) {
-                    writeln!(&mut decls, "DCL IN[{}], POSITION, LINEAR", op.index).ok();
+                if let Some((op, next_idx)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    let sv = inst.get(next_idx).copied().unwrap_or(0);
+                    match sv {
+                        sm_sv::POSITION => {
+                            writeln!(&mut io_decls, "DCL IN[{}], POSITION, LINEAR", op.index).ok();
+                        }
+                        sm_sv::IS_FRONT_FACE => {
+                            writeln!(&mut io_decls, "DCL IN[{}], FACE, CONSTANT", op.index).ok();
+                        }
+                        sm_sv::PRIMITIVE_ID => {
+                            writeln!(&mut io_decls, "DCL IN[{}], PRIMID, CONSTANT", op.index).ok();
+                        }
+                        sm_sv::SAMPLE_INDEX => {
+                            let sv_idx = ctx.alloc_sv("SAMPLEID");
+                            ctx.sv_input_map.push((op.index, sv_idx));
+                        }
+                        _ => {
+                            writeln!(
+                                &mut io_decls,
+                                "DCL IN[{}], GENERIC[{}], LINEAR",
+                                op.index, op.index
+                            )
+                            .ok();
+                        }
+                    }
                 }
             }
             sm_opcode::DCL_OUTPUT => {
-                if let Some((op, _)) = decode_operand(inst, op_idx, &mut immediates) {
-                    if stage == PipeShaderType::Fragment {
-                        writeln!(&mut decls, "DCL OUT[{}], COLOR[{}]", op.index, op.index).ok();
-                    } else if op.index == 0 {
-                        writeln!(&mut decls, "DCL OUT[0], POSITION").ok();
-                    } else {
-                        writeln!(&mut decls, "DCL OUT[{}], GENERIC[{}]", op.index, op.index - 1).ok();
+                if let Some((op, _)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    if matches!(
+                        op.reg_type,
+                        sm_reg::OUTPUT_DEPTH
+                            | sm_reg::OUTPUT_DEPTH_GREATER_EQUAL
+                            | sm_reg::OUTPUT_DEPTH_LESS_EQUAL
+                    ) {
+                        let _ = ctx.get_or_alloc_depth_out();
+                    } else if op.reg_type == sm_reg::OUTPUT {
+                        if op.index > ctx.max_out_idx {
+                            ctx.max_out_idx = op.index;
+                        }
+                        if stage == PipeShaderType::Fragment {
+                            writeln!(&mut io_decls, "DCL OUT[{}], COLOR[{}]", op.index, op.index)
+                                .ok();
+                        } else {
+                            // Use exact register index `op.index` for GENERIC[op.index] so VS OUT[k]
+                            // matches PS IN[k] even if SV_Position is not in o0!
+                            writeln!(&mut io_decls, "DCL OUT[{}], GENERIC[{}]", op.index, op.index)
+                                .ok();
+                        }
                     }
                 }
             }
             sm_opcode::DCL_OUTPUT_SIV | sm_opcode::DCL_OUTPUT_SGV => {
-                if let Some((op, _)) = decode_operand(inst, op_idx, &mut immediates) {
-                    let sem = if stage == PipeShaderType::Vertex {
-                        "POSITION"
+                if let Some((op, next_idx)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    let sv = inst.get(next_idx).copied().unwrap_or(0);
+                    if op.index > ctx.max_out_idx {
+                        ctx.max_out_idx = op.index;
+                    }
+                    let sem = if stage == PipeShaderType::Fragment {
+                        "COLOR[0]".to_string()
                     } else {
-                        "COLOR[0]"
+                        match sv {
+                            sm_sv::POSITION => "POSITION".to_string(),
+                            sm_sv::CLIP_DISTANCE => {
+                                let c = ctx.clip_count;
+                                ctx.clip_count += 1;
+                                format!("CLIPDIST[{c}]")
+                            }
+                            sm_sv::CULL_DISTANCE => {
+                                let c = ctx.cull_count;
+                                ctx.cull_count += 1;
+                                format!("CULLDIST[{c}]")
+                            }
+                            sm_sv::RENDER_TARGET_ARRAY_INDEX => "LAYER".to_string(),
+                            sm_sv::VIEWPORT_ARRAY_INDEX => "VIEWPORT_INDEX".to_string(),
+                            _ => format!("GENERIC[{}]", op.index),
+                        }
                     };
-                    writeln!(&mut decls, "DCL OUT[{}], {sem}", op.index).ok();
+                    writeln!(&mut io_decls, "DCL OUT[{}], {sem}", op.index).ok();
                 }
             }
             sm_opcode::DCL_CONSTANT_BUFFER => {
-                if let Some((op, _)) = decode_operand(inst, op_idx, &mut immediates) {
+                if let Some((op, _)) = decode_operand(inst, op_idx, &mut ctx, false) {
                     let count = op.secondary_index.max(1);
-                    writeln!(&mut decls, "DCL CONST[{}][0..{}]", op.index, count - 1).ok();
+                    ctx.record_cb_access(op.index, count - 1);
                 }
             }
             sm_opcode::DCL_SAMPLER => {
-                if let Some((op, _)) = decode_operand(inst, op_idx, &mut immediates) {
-                    writeln!(&mut decls, "DCL SAMP[{}]", op.index).ok();
+                // Samplers are declared per sampled texture unit in `declared_samps` so
+                // VirGL combined texture-sampler units match D3D11 `tN` slots cleanly.
+                if let Some((op, _)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    if op.index < 32 {
+                        ctx.declared_samps |= 1u32 << op.index;
+                    }
                 }
             }
             sm_opcode::DCL_RESOURCE => {
-                if let Some((op, _)) = decode_operand(inst, op_idx, &mut immediates) {
-                    writeln!(&mut decls, "DCL SVIEW[{}], 2D, FLOAT", op.index).ok();
+                let dim = (op_tok >> 11) & 0x1f;
+                let target = ResTarget::from_d3d_dim(dim);
+                if let Some((op, next_idx)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    let ret_tok = inst.get(next_idx).copied().unwrap_or(0);
+                    let ret_kind = ret_tok & 0xf;
+                    let ret_str = match ret_kind {
+                        3 => "SINT",
+                        4 => "UINT",
+                        _ => "FLOAT",
+                    };
+                    let slot = op.index as usize;
+                    if slot < 32 {
+                        ctx.res_targets[slot] = target;
+                        ctx.res_ret_types[slot] = ret_str;
+                        ctx.declared_sviews |= 1u32 << slot;
+                        ctx.declared_samps |= 1u32 << slot;
+                    }
+                }
+            }
+            sm_opcode::DCL_RESOURCE_RAW | sm_opcode::DCL_RESOURCE_STRUCTURED => {
+                if let Some((op, _)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    let slot = op.index as usize;
+                    if slot < 32 {
+                        ctx.res_targets[slot] = ResTarget::Buffer;
+                        ctx.res_ret_types[slot] = "UINT";
+                        ctx.declared_sviews |= 1u32 << slot;
+                        ctx.declared_samps |= 1u32 << slot;
+                    }
                 }
             }
             sm_opcode::DCL_THREAD_GROUP => {
                 if op_idx + 2 < inst.len() {
                     writeln!(
-                        &mut decls,
+                        &mut io_decls,
                         "PROPERTY CS_FIXED_BLOCK_WIDTH {}\nPROPERTY CS_FIXED_BLOCK_HEIGHT {}\nPROPERTY CS_FIXED_BLOCK_DEPTH {}",
                         inst[op_idx],
                         inst[op_idx + 1],
@@ -340,294 +1064,565 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                 }
             }
             sm_opcode::DCL_UAV_TYPED | sm_opcode::DCL_UAV_RAW | sm_opcode::DCL_UAV_STRUCTURED => {
-                if let Some((op, _)) = decode_operand(inst, op_idx, &mut immediates) {
-                    writeln!(&mut decls, "DCL BUFFER[{}]", op.index).ok();
+                if let Some((op, _)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    writeln!(&mut io_decls, "DCL BUFFER[{}]", op.index).ok();
                 }
             }
-            sm_opcode::DCL_INPUT_SGV | sm_opcode::DCL_INPUT_SIV => {
-                if let Some((op, _)) = decode_operand(inst, op_idx, &mut immediates) {
-                    writeln!(&mut decls, "DCL IN[{}]", op.index).ok();
-                }
-            }
+
+            // --- Unary float & integer ops ---
             sm_opcode::MOV => {
-                emit_unary(&format!("MOV{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emit_unary(&format!("MOV{sat_suffix}"), inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::RCP => {
-                emit_unary(&format!("RCP{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emit_unary(&format!("RCP{sat_suffix}"), inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::RSQ => {
-                emit_unary(&format!("RSQ{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emit_unary(&format!("RSQ{sat_suffix}"), inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::SQRT => {
-                emit_unary(&format!("SQRT{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emit_unary(&format!("SQRT{sat_suffix}"), inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::FRC => {
-                emit_unary("FRC", inst, op_idx, &mut immediates, &mut body);
+                emit_unary("FRC", inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::EXP => {
-                emit_unary(&format!("EX2{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emit_unary(&format!("EX2{sat_suffix}"), inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::LOG => {
-                emit_unary(&format!("LG2{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emit_unary(&format!("LG2{sat_suffix}"), inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::ROUND_NE => {
-                emit_unary("ROUND", inst, op_idx, &mut immediates, &mut body);
+                emit_unary("ROUND", inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::ROUND_NI => {
-                emit_unary("FLR", inst, op_idx, &mut immediates, &mut body);
+                emit_unary("FLR", inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::ROUND_PI => {
-                emit_unary("CEIL", inst, op_idx, &mut immediates, &mut body);
+                emit_unary("CEIL", inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::ROUND_Z => {
-                emit_unary("TRUNC", inst, op_idx, &mut immediates, &mut body);
+                emit_unary("TRUNC", inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::INEG => {
-                emit_unary("INEG", inst, op_idx, &mut immediates, &mut body);
+                emit_unary("INEG", inst, op_idx, &mut ctx, &mut body, true);
                 emitted_ops += 1;
             }
             sm_opcode::F32TOF16 => {
-                emit_unary("F2H", inst, op_idx, &mut immediates, &mut body);
+                emit_unary("F2H", inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::F16TOF32 => {
-                emit_unary("H2F", inst, op_idx, &mut immediates, &mut body);
+                emit_unary("H2F", inst, op_idx, &mut ctx, &mut body, true);
                 emitted_ops += 1;
             }
             sm_opcode::COUNTBITS => {
-                emit_unary("POPC", inst, op_idx, &mut immediates, &mut body);
+                emit_unary("POPC", inst, op_idx, &mut ctx, &mut body, true);
                 emitted_ops += 1;
             }
             sm_opcode::FIRSTBIT_HI => {
-                emit_unary("UMSB", inst, op_idx, &mut immediates, &mut body);
+                emit_unary("UMSB", inst, op_idx, &mut ctx, &mut body, true);
                 emitted_ops += 1;
             }
             sm_opcode::FIRSTBIT_LO => {
-                emit_unary("LSB", inst, op_idx, &mut immediates, &mut body);
+                emit_unary("LSB", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::FIRSTBIT_SHI => {
+                emit_unary("IMSB", inst, op_idx, &mut ctx, &mut body, true);
                 emitted_ops += 1;
             }
             sm_opcode::BFREV => {
-                emit_unary("BREV", inst, op_idx, &mut immediates, &mut body);
+                emit_unary("BREV", inst, op_idx, &mut ctx, &mut body, true);
                 emitted_ops += 1;
             }
             sm_opcode::DERIV_RTX | sm_opcode::DERIV_RTX_COARSE | sm_opcode::DERIV_RTX_FINE => {
-                emit_unary("DDX", inst, op_idx, &mut immediates, &mut body);
+                emit_unary("DDX", inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::DERIV_RTY | sm_opcode::DERIV_RTY_COARSE | sm_opcode::DERIV_RTY_FINE => {
-                emit_unary("DDY", inst, op_idx, &mut immediates, &mut body);
+                emit_unary("DDY", inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
+            sm_opcode::ITOF => {
+                emit_unary("I2F", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::UTOF => {
+                emit_unary("U2F", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::FTOI => {
+                emit_unary("F2I", inst, op_idx, &mut ctx, &mut body, false);
+                emitted_ops += 1;
+            }
+            sm_opcode::FTOU => {
+                emit_unary("F2U", inst, op_idx, &mut ctx, &mut body, false);
+                emitted_ops += 1;
+            }
+            sm_opcode::NOT => {
+                emit_unary("NOT", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+
+            // --- SINCOS (2 destinations, either may be NULL) ---
             sm_opcode::SINCOS => {
-                if let Some((dst_sin, n1)) = decode_operand(inst, op_idx, &mut immediates) {
-                    if let Some((dst_cos, n2)) = decode_operand(inst, n1, &mut immediates) {
-                        if let Some((src, _)) = decode_operand(inst, n2, &mut immediates) {
-                            writeln!(&mut body, "  0: SIN {}, {}", dst_sin.fmt_dst(), src.fmt_src())
-                                .ok();
-                            writeln!(&mut body, "  0: COS {}, {}", dst_cos.fmt_dst(), src.fmt_src())
-                                .ok();
-                            emitted_ops += 2;
+                if let Some((dst_sin, n1)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    if let Some((dst_cos, n2)) = decode_operand(inst, n1, &mut ctx, false) {
+                        if let Some((src, _)) = decode_operand(inst, n2, &mut ctx, false) {
+                            let src_s = src.fmt_src(&mut ctx, &mut body);
+                            if !dst_sin.is_null() {
+                                let d = dst_sin.fmt_dst(&mut ctx, &mut body);
+                                writeln!(&mut body, "  0: SIN {d}, {src_s}").ok();
+                                emitted_ops += 1;
+                            }
+                            if !dst_cos.is_null() {
+                                let d = dst_cos.fmt_dst(&mut ctx, &mut body);
+                                writeln!(&mut body, "  0: COS {d}, {src_s}").ok();
+                                emitted_ops += 1;
+                            }
                         }
                     }
                 }
             }
-            sm_opcode::DISCARD => {
-                if let Some((cond, _)) = decode_operand(inst, op_idx, &mut immediates) {
-                    writeln!(&mut body, "  0: KILL_IF -{}", cond.fmt_src()).ok();
-                    emitted_ops += 1;
-                }
-            }
-            sm_opcode::ITOF => {
-                emit_unary("I2F", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::UTOF => {
-                emit_unary("U2F", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::FTOI => {
-                emit_unary("F2I", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::FTOU => {
-                emit_unary("F2U", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::NOT => {
-                emit_unary("NOT", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
+
+            // --- Binary float ops ---
             sm_opcode::ADD => {
-                emit_binary(&format!("ADD{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emit_binary(&format!("ADD{sat_suffix}"), inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::MUL => {
-                emit_binary(&format!("MUL{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emit_binary(&format!("MUL{sat_suffix}"), inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::DIV => {
-                emit_binary(&format!("DIV{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emit_binary(&format!("DIV{sat_suffix}"), inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::DP2 => {
-                emit_binary(&format!("DP2{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emit_binary(&format!("DP2{sat_suffix}"), inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::DP3 => {
-                emit_binary(&format!("DP3{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emit_binary(&format!("DP3{sat_suffix}"), inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::DP4 => {
-                emit_binary(&format!("DP4{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emit_binary(&format!("DP4{sat_suffix}"), inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::MIN => {
-                emit_binary(&format!("MIN{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emit_binary(&format!("MIN{sat_suffix}"), inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::MAX => {
-                emit_binary(&format!("MAX{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emit_binary(&format!("MAX{sat_suffix}"), inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
-            sm_opcode::IADD => {
-                emit_binary("UADD", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::IMUL | sm_opcode::UMUL => {
-                emit_binary("UMUL", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::UDIV => {
-                emit_binary("UDIV", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::IMIN => {
-                emit_binary("IMIN", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::IMAX => {
-                emit_binary("IMAX", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::UMIN => {
-                emit_binary("UMIN", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::UMAX => {
-                emit_binary("UMAX", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::IEQ => {
-                emit_binary("USEQ", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::INE => {
-                emit_binary("USNE", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::ILT => {
-                emit_binary("ISLT", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::IGE => {
-                emit_binary("ISGE", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::ULT => {
-                emit_binary("USLT", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::UGE => {
-                emit_binary("USGE", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::IMAD | sm_opcode::UMAD => {
-                emit_ternary("UMAD", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::AND => {
-                emit_binary("AND", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::OR => {
-                emit_binary("OR", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::XOR => {
-                emit_binary("XOR", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::ISHL => {
-                emit_binary("SHL", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::ISHR => {
-                emit_binary("ISHR", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
-            sm_opcode::USHR => {
-                emit_binary("USHR", inst, op_idx, &mut immediates, &mut body);
-                emitted_ops += 1;
-            }
+
+            // --- Float comparisons returning exact SM4/SM5 0xFFFFFFFF / 0x00000000 masks ---
             sm_opcode::LT => {
-                emit_binary("SLT", inst, op_idx, &mut immediates, &mut body);
+                emit_binary("FSLT", inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::GE => {
-                emit_binary("SGE", inst, op_idx, &mut immediates, &mut body);
+                emit_binary("FSGE", inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::EQ => {
-                emit_binary("SEQ", inst, op_idx, &mut immediates, &mut body);
+                emit_binary("FSEQ", inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
             sm_opcode::NE => {
-                emit_binary("SNE", inst, op_idx, &mut immediates, &mut body);
+                emit_binary("FSNE", inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
+
+            // --- Binary integer & bitwise ops ---
+            sm_opcode::IADD => {
+                emit_binary("UADD", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::IMIN => {
+                emit_binary("IMIN", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::IMAX => {
+                emit_binary("IMAX", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::UMIN => {
+                emit_binary("UMIN", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::UMAX => {
+                emit_binary("UMAX", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::IEQ => {
+                emit_binary("USEQ", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::INE => {
+                emit_binary("USNE", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::ILT => {
+                emit_binary("ISLT", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::IGE => {
+                emit_binary("ISGE", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::ULT => {
+                emit_binary("USLT", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::UGE => {
+                emit_binary("USGE", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::AND => {
+                emit_binary("AND", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::OR => {
+                emit_binary("OR", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::XOR => {
+                emit_binary("XOR", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::ISHL => {
+                emit_binary("SHL", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::ISHR => {
+                emit_binary("ISHR", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::USHR => {
+                emit_binary("USHR", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+
+            // --- 4-operand dual-destination integer multiply & divide ---
+            sm_opcode::IMUL | sm_opcode::UMUL => {
+                if let Some((dst_hi, n1)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    if let Some((dst_lo, n2)) = decode_operand(inst, n1, &mut ctx, true) {
+                        if let Some((src0, n3)) = decode_operand(inst, n2, &mut ctx, true) {
+                            if let Some((src1, _)) = decode_operand(inst, n3, &mut ctx, true) {
+                                let s0 = src0.fmt_src(&mut ctx, &mut body);
+                                let s1 = src1.fmt_src(&mut ctx, &mut body);
+                                if !dst_hi.is_null() {
+                                    let d = dst_hi.fmt_dst(&mut ctx, &mut body);
+                                    let hi_op = if opcode == sm_opcode::IMUL {
+                                        "IMUL_HI"
+                                    } else {
+                                        "UMUL_HI"
+                                    };
+                                    writeln!(&mut body, "  0: {hi_op} {d}, {s0}, {s1}").ok();
+                                    emitted_ops += 1;
+                                }
+                                if !dst_lo.is_null() {
+                                    let d = dst_lo.fmt_dst(&mut ctx, &mut body);
+                                    writeln!(&mut body, "  0: UMUL {d}, {s0}, {s1}").ok();
+                                    emitted_ops += 1;
+                                }
+                            } else {
+                                // Legacy 3-operand fallback used by synthetic unit tests
+                                let d = dst_hi.fmt_dst(&mut ctx, &mut body);
+                                let s0 = dst_lo.fmt_src(&mut ctx, &mut body);
+                                let s1 = src0.fmt_src(&mut ctx, &mut body);
+                                writeln!(&mut body, "  0: UMUL {d}, {s0}, {s1}").ok();
+                                emitted_ops += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            sm_opcode::UDIV => {
+                if let Some((dst_q, n1)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    if let Some((dst_r, n2)) = decode_operand(inst, n1, &mut ctx, true) {
+                        if let Some((src0, n3)) = decode_operand(inst, n2, &mut ctx, true) {
+                            if let Some((src1, _)) = decode_operand(inst, n3, &mut ctx, true) {
+                                let s0 = src0.fmt_src(&mut ctx, &mut body);
+                                let s1 = src1.fmt_src(&mut ctx, &mut body);
+                                if !dst_q.is_null() {
+                                    let d = dst_q.fmt_dst(&mut ctx, &mut body);
+                                    writeln!(&mut body, "  0: UDIV {d}, {s0}, {s1}").ok();
+                                    emitted_ops += 1;
+                                }
+                                if !dst_r.is_null() {
+                                    let d = dst_r.fmt_dst(&mut ctx, &mut body);
+                                    writeln!(&mut body, "  0: UMOD {d}, {s0}, {s1}").ok();
+                                    emitted_ops += 1;
+                                }
+                            } else {
+                                let d = dst_q.fmt_dst(&mut ctx, &mut body);
+                                let s0 = dst_r.fmt_src(&mut ctx, &mut body);
+                                let s1 = src0.fmt_src(&mut ctx, &mut body);
+                                writeln!(&mut body, "  0: UDIV {d}, {s0}, {s1}").ok();
+                                emitted_ops += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Ternary / Quaternary ops ---
             sm_opcode::MAD => {
-                emit_ternary(&format!("MAD{sat_suffix}"), inst, op_idx, &mut immediates, &mut body);
+                emit_ternary(&format!("MAD{sat_suffix}"), inst, op_idx, &mut ctx, &mut body, false);
+                emitted_ops += 1;
+            }
+            sm_opcode::IMAD | sm_opcode::UMAD => {
+                emit_ternary("UMAD", inst, op_idx, &mut ctx, &mut body, true);
                 emitted_ops += 1;
             }
             sm_opcode::MOVC => {
-                emit_ternary("CMP", inst, op_idx, &mut immediates, &mut body);
+                // TGSI `UCMP dst, cond, true_val, false_val` checks bitwise `cond != 0` (exact SM4/SM5!)
+                emit_ternary("UCMP", inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
-            sm_opcode::SAMPLE
-            | sm_opcode::SAMPLE_L
-            | sm_opcode::SAMPLE_B
-            | sm_opcode::SAMPLE_C
-            | sm_opcode::SAMPLE_C_LZ
-            | sm_opcode::SAMPLE_D
-            | sm_opcode::GATHER4 => {
-                let tgsi_tex = match opcode {
-                    sm_opcode::SAMPLE_L => "TXL",
-                    sm_opcode::SAMPLE_B => "TXB",
-                    sm_opcode::SAMPLE_D => "TXD",
-                    sm_opcode::GATHER4 => "TG4",
-                    _ => "TEX",
+            sm_opcode::UBFE => {
+                emit_ternary("UBFE", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::IBFE => {
+                emit_ternary("IBFE", inst, op_idx, &mut ctx, &mut body, true);
+                emitted_ops += 1;
+            }
+            sm_opcode::BFI => {
+                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    if let Some((width, n2)) = decode_operand(inst, n1, &mut ctx, true) {
+                        if let Some((offset, n3)) = decode_operand(inst, n2, &mut ctx, true) {
+                            if let Some((src2, n4)) = decode_operand(inst, n3, &mut ctx, true) {
+                                if let Some((src3, _)) = decode_operand(inst, n4, &mut ctx, true) {
+                                    let d = dst.fmt_dst(&mut ctx, &mut body);
+                                    let s3 = src3.fmt_src(&mut ctx, &mut body);
+                                    let s2 = src2.fmt_src(&mut ctx, &mut body);
+                                    let off = offset.fmt_src(&mut ctx, &mut body);
+                                    let wid = width.fmt_src(&mut ctx, &mut body);
+                                    // TGSI BFI dst, base(src3), insert(src2), offset, bits(width)
+                                    writeln!(&mut body, "  0: BFI {d}, {s3}, {s2}, {off}, {wid}")
+                                        .ok();
+                                    emitted_ops += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sm_opcode::SWAPC => {
+                if let Some((dst0, n1)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    if let Some((dst1, n2)) = decode_operand(inst, n1, &mut ctx, false) {
+                        if let Some((cond, n3)) = decode_operand(inst, n2, &mut ctx, true) {
+                            if let Some((src0, n4)) = decode_operand(inst, n3, &mut ctx, false) {
+                                if let Some((src1, _)) = decode_operand(inst, n4, &mut ctx, false) {
+                                    let c = cond.fmt_src(&mut ctx, &mut body);
+                                    let a = src0.fmt_src(&mut ctx, &mut body);
+                                    let b = src1.fmt_src(&mut ctx, &mut body);
+                                    let s0 = ctx.scratch0;
+                                    writeln!(&mut body, "  0: UCMP TEMP[{s0}], {c}, {b}, {a}")
+                                        .ok();
+                                    if !dst1.is_null() {
+                                        let d1 = dst1.fmt_dst(&mut ctx, &mut body);
+                                        writeln!(&mut body, "  0: UCMP {d1}, {c}, {a}, {b}").ok();
+                                    }
+                                    if !dst0.is_null() {
+                                        let d0 = dst0.fmt_dst(&mut ctx, &mut body);
+                                        writeln!(&mut body, "  0: MOV {d0}, TEMP[{s0}]").ok();
+                                    }
+                                    emitted_ops += 3;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // --- Texture sampling, fetch & query (honoring DXBC resource operand swizzle!) ---
+            sm_opcode::SAMPLE => {
+                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    if let Some((coord, n2)) = decode_operand(inst, n1, &mut ctx, false) {
+                        if let Some((res, n3)) = decode_operand(inst, n2, &mut ctx, false) {
+                            if let Some((samp, _)) = decode_operand(inst, n3, &mut ctx, false) {
+                                let res_slot = res.index.min(31);
+                                ctx.record_sampler_pair(res_slot, samp.index);
+                                let tgt = ctx.res_targets[res_slot as usize].tgsi_name();
+                                let d = dst.fmt_dst(&mut ctx, &mut body);
+                                let c = coord.fmt_src(&mut ctx, &mut body);
+                                emit_tex_op_swizzled(
+                                    &mut body,
+                                    "TEX",
+                                    &d,
+                                    &c,
+                                    res_slot,
+                                    tgt,
+                                    &res,
+                                    ctx.scratch1,
+                                    &mut emitted_ops,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            sm_opcode::SAMPLE_L | sm_opcode::SAMPLE_B => {
+                let tgsi_op = if opcode == sm_opcode::SAMPLE_L {
+                    "TXL"
+                } else {
+                    "TXB"
                 };
-                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut immediates) {
-                    if let Some((coord, n2)) = decode_operand(inst, n1, &mut immediates) {
-                        if let Some((_res, n3)) = decode_operand(inst, n2, &mut immediates) {
-                            if let Some((samp, _)) = decode_operand(inst, n3, &mut immediates) {
+                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    if let Some((coord, n2)) = decode_operand(inst, n1, &mut ctx, false) {
+                        if let Some((res, n3)) = decode_operand(inst, n2, &mut ctx, false) {
+                            if let Some((samp, n4)) = decode_operand(inst, n3, &mut ctx, false) {
+                                let res_slot = res.index.min(31);
+                                ctx.record_sampler_pair(res_slot, samp.index);
+                                let tgt = ctx.res_targets[res_slot as usize].tgsi_name();
+                                let d = dst.fmt_dst(&mut ctx, &mut body);
+                                let c = coord.fmt_src(&mut ctx, &mut body);
+                                if let Some((extra, _)) = decode_operand(inst, n4, &mut ctx, false)
+                                {
+                                    let e = extra.fmt_src(&mut ctx, &mut body);
+                                    let s0 = ctx.scratch0;
+                                    writeln!(&mut body, "  0: MOV TEMP[{s0}].xyz, {c}").ok();
+                                    writeln!(&mut body, "  0: MOV TEMP[{s0}].w, {e}").ok();
+                                    emitted_ops += 2;
+                                    let coord_expr = format!("TEMP[{s0}]");
+                                    emit_tex_op_swizzled(
+                                        &mut body,
+                                        tgsi_op,
+                                        &d,
+                                        &coord_expr,
+                                        res_slot,
+                                        tgt,
+                                        &res,
+                                        ctx.scratch1,
+                                        &mut emitted_ops,
+                                    );
+                                } else {
+                                    emit_tex_op_swizzled(
+                                        &mut body,
+                                        tgsi_op,
+                                        &d,
+                                        &c,
+                                        res_slot,
+                                        tgt,
+                                        &res,
+                                        ctx.scratch1,
+                                        &mut emitted_ops,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sm_opcode::SAMPLE_C | sm_opcode::SAMPLE_C_LZ => {
+                let tgsi_op = if opcode == sm_opcode::SAMPLE_C_LZ {
+                    "TXL"
+                } else {
+                    "TEX"
+                };
+                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    if let Some((coord, n2)) = decode_operand(inst, n1, &mut ctx, false) {
+                        if let Some((res, n3)) = decode_operand(inst, n2, &mut ctx, false) {
+                            if let Some((samp, n4)) = decode_operand(inst, n3, &mut ctx, false) {
+                                let res_slot = res.index.min(31);
+                                ctx.record_sampler_pair(res_slot, samp.index);
+                                let tgt = ctx.res_targets[res_slot as usize].shadow_tgsi_name();
+                                let d = dst.fmt_dst(&mut ctx, &mut body);
+                                let c = coord.fmt_src(&mut ctx, &mut body);
+                                let s0 = ctx.scratch0;
+                                writeln!(&mut body, "  0: MOV TEMP[{s0}].xy, {c}").ok();
+                                if let Some((refz, _)) = decode_operand(inst, n4, &mut ctx, false) {
+                                    let r = refz.fmt_src(&mut ctx, &mut body);
+                                    writeln!(&mut body, "  0: MOV TEMP[{s0}].z, {r}").ok();
+                                }
+                                let z = ctx.zero_imm();
+                                writeln!(&mut body, "  0: MOV TEMP[{s0}].w, IMM[{z}].xxxx").ok();
+                                emitted_ops += 3;
+                                let coord_expr = format!("TEMP[{s0}]");
+                                emit_tex_op_swizzled(
+                                    &mut body,
+                                    tgsi_op,
+                                    &d,
+                                    &coord_expr,
+                                    res_slot,
+                                    tgt,
+                                    &res,
+                                    ctx.scratch1,
+                                    &mut emitted_ops,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            sm_opcode::SAMPLE_D => {
+                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    if let Some((coord, n2)) = decode_operand(inst, n1, &mut ctx, false) {
+                        if let Some((res, n3)) = decode_operand(inst, n2, &mut ctx, false) {
+                            if let Some((samp, n4)) = decode_operand(inst, n3, &mut ctx, false) {
+                                let res_slot = res.index.min(31);
+                                ctx.record_sampler_pair(res_slot, samp.index);
+                                let tgt = ctx.res_targets[res_slot as usize].tgsi_name();
+                                let d = dst.fmt_dst(&mut ctx, &mut body);
+                                let c = coord.fmt_src(&mut ctx, &mut body);
+                                if let Some((ddx, n5)) = decode_operand(inst, n4, &mut ctx, false) {
+                                    if let Some((ddy, _)) =
+                                        decode_operand(inst, n5, &mut ctx, false)
+                                    {
+                                        let dx = ddx.fmt_src(&mut ctx, &mut body);
+                                        let dy = ddy.fmt_src(&mut ctx, &mut body);
+                                        let args = format!("{c}, {dx}, {dy}");
+                                        emit_tex_op_swizzled(
+                                            &mut body,
+                                            "TXD",
+                                            &d,
+                                            &args,
+                                            res_slot,
+                                            tgt,
+                                            &res,
+                                            ctx.scratch1,
+                                            &mut emitted_ops,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sm_opcode::GATHER4 | sm_opcode::GATHER4_C => {
+                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    if let Some((coord, n2)) = decode_operand(inst, n1, &mut ctx, false) {
+                        if let Some((res, n3)) = decode_operand(inst, n2, &mut ctx, false) {
+                            if let Some((samp, _)) = decode_operand(inst, n3, &mut ctx, false) {
+                                let res_slot = res.index.min(31);
+                                ctx.record_sampler_pair(res_slot, samp.index);
+                                let tgt = ctx.res_targets[res_slot as usize].tgsi_name();
+                                let d = dst.fmt_dst(&mut ctx, &mut body);
+                                let c = coord.fmt_src(&mut ctx, &mut body);
+                                let comp = res.swizzle[0] as u32;
+                                let comp_imm = ctx.add_imm_raw([comp, comp, comp, comp], true);
                                 writeln!(
                                     &mut body,
-                                    "  0: {tgsi_tex} {}, {}, {}, 2D",
-                                    dst.fmt_dst(),
-                                    coord.fmt_src(),
-                                    samp.fmt_src()
+                                    "  0: TG4 {d}, {c}, IMM[{comp_imm}].xxxx, SAMP[{res_slot}], {tgt}"
                                 )
                                 .ok();
                                 emitted_ops += 1;
@@ -636,45 +1631,69 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                     }
                 }
             }
-            sm_opcode::RESINFO => {
-                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut immediates) {
-                    if let Some((lod, n2)) = decode_operand(inst, n1, &mut immediates) {
-                        if let Some((res, _)) = decode_operand(inst, n2, &mut immediates) {
-                            writeln!(
+            sm_opcode::LD | sm_opcode::LD_MS => {
+                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    if let Some((coord, n2)) = decode_operand(inst, n1, &mut ctx, true) {
+                        if let Some((res, _)) = decode_operand(inst, n2, &mut ctx, false) {
+                            let res_slot = res.index.min(31);
+                            let tgt = ctx.res_targets[res_slot as usize].tgsi_name();
+                            let d = dst.fmt_dst(&mut ctx, &mut body);
+                            let c = coord.fmt_src(&mut ctx, &mut body);
+                            emit_tex_op_swizzled(
                                 &mut body,
-                                "  0: TXQ {}, {}, {}, 2D",
-                                dst.fmt_dst(),
-                                lod.fmt_src(),
-                                res.fmt_src()
-                            )
-                            .ok();
+                                "TXF",
+                                &d,
+                                &c,
+                                res_slot,
+                                tgt,
+                                &res,
+                                ctx.scratch1,
+                                &mut emitted_ops,
+                            );
+                        }
+                    }
+                }
+            }
+            sm_opcode::RESINFO => {
+                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    if let Some((lod, n2)) = decode_operand(inst, n1, &mut ctx, true) {
+                        if let Some((res, _)) = decode_operand(inst, n2, &mut ctx, false) {
+                            let res_slot = res.index.min(31);
+                            let tgt = ctx.res_targets[res_slot as usize].tgsi_name();
+                            let d = dst.fmt_dst(&mut ctx, &mut body);
+                            let l = lod.fmt_src(&mut ctx, &mut body);
+                            writeln!(&mut body, "  0: TXQ {d}, {l}, SAMP[{res_slot}], {tgt}").ok();
                             emitted_ops += 1;
                         }
                     }
                 }
             }
-            sm_opcode::LD => {
-                // ld dst, coord, resource -> TXF dst, coord, SVIEW[r], 2D
-                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut immediates) {
-                    if let Some((coord, n2)) = decode_operand(inst, n1, &mut immediates) {
-                        if let Some((res, _)) = decode_operand(inst, n2, &mut immediates) {
-                            writeln!(
-                                &mut body,
-                                "  0: TXF {}, {}, {}, 2D",
-                                dst.fmt_dst(),
-                                coord.fmt_src(),
-                                res.fmt_src()
-                            )
-                            .ok();
-                            emitted_ops += 1;
-                        }
+
+            // --- Control flow (honoring bit 18 TEST_ZERO vs TEST_NONZERO!) ---
+            sm_opcode::DISCARD => {
+                if let Some((cond, _)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    let c = cond.fmt_src(&mut ctx, &mut body);
+                    if test_nz {
+                        writeln!(&mut body, "  0: UIF {c}\n  0: KILL\n  0: ENDIF").ok();
+                    } else {
+                        writeln!(&mut body, "  0: UIF {c}\n  0: ELSE\n  0: KILL\n  0: ENDIF").ok();
                     }
+                    emitted_ops += 3;
                 }
             }
             sm_opcode::IF => {
-                if let Some((cond, _)) = decode_operand(inst, op_idx, &mut immediates) {
-                    writeln!(&mut body, "  0: UIF {}", cond.fmt_src()).ok();
-                    emitted_ops += 1;
+                if let Some((cond, _)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    let c = cond.fmt_src(&mut ctx, &mut body);
+                    if test_nz {
+                        writeln!(&mut body, "  0: UIF {c}").ok();
+                        emitted_ops += 1;
+                    } else {
+                        let z = ctx.zero_imm();
+                        let s0 = ctx.scratch0;
+                        writeln!(&mut body, "  0: USEQ TEMP[{s0}].x, {c}, IMM[{z}].xxxx").ok();
+                        writeln!(&mut body, "  0: UIF TEMP[{s0}].xxxx").ok();
+                        emitted_ops += 2;
+                    }
                 }
             }
             sm_opcode::ELSE => {
@@ -698,8 +1717,13 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                 emitted_ops += 1;
             }
             sm_opcode::BREAKC => {
-                if let Some((cond, _)) = decode_operand(inst, op_idx, &mut immediates) {
-                    writeln!(&mut body, "  0: UIF {}\n  0: BRK\n  0: ENDIF", cond.fmt_src()).ok();
+                if let Some((cond, _)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    let c = cond.fmt_src(&mut ctx, &mut body);
+                    if test_nz {
+                        writeln!(&mut body, "  0: UIF {c}\n  0: BRK\n  0: ENDIF").ok();
+                    } else {
+                        writeln!(&mut body, "  0: UIF {c}\n  0: ELSE\n  0: BRK\n  0: ENDIF").ok();
+                    }
                     emitted_ops += 3;
                 }
             }
@@ -708,18 +1732,51 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
                 emitted_ops += 1;
             }
             sm_opcode::CONTINUEC => {
-                if let Some((cond, _)) = decode_operand(inst, op_idx, &mut immediates) {
-                    writeln!(&mut body, "  0: UIF {}\n  0: CONT\n  0: ENDIF", cond.fmt_src()).ok();
+                if let Some((cond, _)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    let c = cond.fmt_src(&mut ctx, &mut body);
+                    if test_nz {
+                        writeln!(&mut body, "  0: UIF {c}\n  0: CONT\n  0: ENDIF").ok();
+                    } else {
+                        writeln!(&mut body, "  0: UIF {c}\n  0: ELSE\n  0: CONT\n  0: ENDIF").ok();
+                    }
                     emitted_ops += 3;
                 }
             }
             sm_opcode::RETC => {
-                if let Some((cond, _)) = decode_operand(inst, op_idx, &mut immediates) {
-                    writeln!(&mut body, "  0: UIF {}\n  0: RET\n  0: ENDIF", cond.fmt_src()).ok();
+                if let Some((cond, _)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    let c = cond.fmt_src(&mut ctx, &mut body);
+                    if test_nz {
+                        writeln!(&mut body, "  0: UIF {c}\n  0: RET\n  0: ENDIF").ok();
+                    } else {
+                        writeln!(&mut body, "  0: UIF {c}\n  0: ELSE\n  0: RET\n  0: ENDIF").ok();
+                    }
                     emitted_ops += 3;
                 }
             }
+            sm_opcode::SWITCH => {
+                if let Some((sel, _)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    let s = sel.fmt_src(&mut ctx, &mut body);
+                    writeln!(&mut body, "  0: SWITCH {s}").ok();
+                    emitted_ops += 1;
+                }
+            }
+            sm_opcode::CASE => {
+                if let Some((val, _)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    let v = val.fmt_src(&mut ctx, &mut body);
+                    writeln!(&mut body, "  0: CASE {v}").ok();
+                    emitted_ops += 1;
+                }
+            }
+            sm_opcode::DEFAULT => {
+                writeln!(&mut body, "  0: DEFAULT").ok();
+                emitted_ops += 1;
+            }
+            sm_opcode::ENDSWITCH => {
+                writeln!(&mut body, "  0: ENDSWITCH").ok();
+                emitted_ops += 1;
+            }
             sm_opcode::RET => {
+                // Only emit END for top-level RET (or RET in main); `END` is appended below if absent.
                 writeln!(&mut body, "  0: END").ok();
                 emitted_ops += 1;
             }
@@ -727,100 +1784,165 @@ fn translate_sm_tokens(tokens: &[u32]) -> Result<TranslatedShader, ShaderTransla
         }
     }
 
-    if !body.contains("END") {
+    if !body.contains("END\n") {
         writeln!(&mut body, "  0: END").ok();
     }
 
-    // Emit IMM declarations between DCLs and instructions
-    for (idx, imm) in immediates.iter().enumerate() {
+    // Assemble complete declaration block in canonical TGSI order:
+    //   Header + Properties -> IN/OUT/SV -> SAMP/SVIEW -> CONST -> TEMP/ARRAY -> ADDR -> IMM -> Body
+    decls.push_str(&io_decls);
+    if let Some(d_idx) = ctx.depth_out_idx {
+        writeln!(&mut decls, "DCL OUT[{d_idx}], DEPTH").ok();
+    }
+    for &(sv_idx, sem) in &ctx.sv_decls {
+        writeln!(&mut decls, "DCL SV[{sv_idx}], {sem}").ok();
+    }
+    for slot in 0..32u32 {
+        if (ctx.declared_samps & (1u32 << slot)) != 0 {
+            writeln!(&mut decls, "DCL SAMP[{slot}]").ok();
+        }
+        if (ctx.declared_sviews & (1u32 << slot)) != 0 {
+            let tgt = ctx.res_targets[slot as usize].tgsi_name();
+            let ret = ctx.res_ret_types[slot as usize];
+            writeln!(&mut decls, "DCL SVIEW[{slot}], {tgt}, {ret}").ok();
+        }
+    }
+    for (d3d_slot, &count) in ctx.cb_sizes.iter().enumerate() {
+        if count > 0 {
+            // VirGL UBO slot = d3d_slot + 1 (CONST[1]..CONST[14])!
+            let virgl_cb = d3d_slot + 1;
+            writeln!(&mut decls, "DCL CONST[{virgl_cb}][0..{}]", count - 1).ok();
+        }
+    }
+
+    // Declare scalar/vector TEMPs (r0..rN + 2 internal scratch TEMPs)
+    let total_plain_temps = ctx.num_temps_declared + 2;
+    writeln!(&mut decls, "DCL TEMP[0..{}]", total_plain_temps - 1).ok();
+
+    // Declare indexable TEMP arrays (`x0`, `x1`, ...)
+    for (_, info) in &ctx.xtemps {
         writeln!(
             &mut decls,
-            "IMM[{idx}] FLT32 {{ {:.6}, {:.6}, {:.6}, {:.6} }}",
-            imm[0], imm[1], imm[2], imm[3]
+            "DCL TEMP[{}..{}], ARRAY({})",
+            info.base_temp,
+            info.base_temp + info.len - 1,
+            info.array_id
         )
         .ok();
     }
 
-    let mut full = decls;
-    full.push_str(&body);
+    // Declare ICB array with the next sequential ArrayID (>= 1)
+    if !ctx.icb_values.is_empty() {
+        let icb_array_id = ctx.next_xtemp_array_id;
+        writeln!(
+            &mut decls,
+            "DCL TEMP[{}..{}], ARRAY({icb_array_id})",
+            ctx.icb_base_temp,
+            ctx.icb_base_temp + (ctx.icb_values.len() as u32) - 1
+        )
+        .ok();
+    }
+
+    if ctx.use_addr {
+        writeln!(&mut decls, "DCL ADDR[0]").ok();
+    }
+
+    for (idx, imm) in ctx.immediates.iter().enumerate() {
+        match *imm {
+            ImmEntry::Flt32(bits) => {
+                writeln!(
+                    &mut decls,
+                    "IMM[{idx}] FLT32 {{ {:.9e}, {:.9e}, {:.9e}, {:.9e} }}",
+                    f32::from_bits(bits[0]),
+                    f32::from_bits(bits[1]),
+                    f32::from_bits(bits[2]),
+                    f32::from_bits(bits[3]),
+                )
+                .ok();
+            }
+            ImmEntry::Uint32(bits) => {
+                writeln!(
+                    &mut decls,
+                    "IMM[{idx}] UINT32 {{ {}, {}, {}, {} }}",
+                    bits[0], bits[1], bits[2], bits[3],
+                )
+                .ok();
+            }
+        }
+    }
+
+    decls.push_str(&body);
 
     Ok(TranslatedShader {
         stage,
         major_version: major,
         minor_version: minor,
-        tgsi_text: full,
-        num_tokens: (emitted_ops + 8) * 4,
+        tgsi_text: decls,
+        num_tokens: (emitted_ops + 16) * 4,
+        sampler_pairs: ctx.sampler_pairs,
     })
 }
 
-struct DecodedOperand {
-    reg_type: u32,
-    index: u32,
-    secondary_index: u32,
-    mask: u8,
-    swizzle: [u8; 4],
-    is_swizzle: bool,
-    negate: bool,
-    abs: bool,
-}
-
-impl DecodedOperand {
-    fn base_name(&self) -> String {
-        match self.reg_type {
-            sm_reg::TEMP => format!("TEMP[{}]", self.index),
-            sm_reg::INPUT => format!("IN[{}]", self.index),
-            sm_reg::OUTPUT => format!("OUT[{}]", self.index),
-            sm_reg::IMMEDIATE32 => format!("IMM[{}]", self.index),
-            sm_reg::SAMPLER => format!("SAMP[{}]", self.index),
-            sm_reg::RESOURCE => format!("SVIEW[{}]", self.index),
-            sm_reg::CONSTANT_BUFFER => format!("CONST[{}][{}]", self.index, self.secondary_index),
-            other => format!("TEMP[{other}]"),
-        }
-    }
-
-    fn fmt_dst(&self) -> String {
-        let mut s = self.base_name();
-        if self.mask != 0 && self.mask != 0x0f {
-            s.push('.');
-            if (self.mask & 1) != 0 {
-                s.push('x');
+fn decode_index_dim(
+    inst: &[u32],
+    mut idx: usize,
+    rep: u32,
+    ctx: &mut TranslateCtx,
+) -> Option<(u32, Option<RelIndex>, usize)> {
+    // D3D10_SB_OPERAND_INDEX_REPRESENTATION:
+    //   0 = IMM32, 1 = IMM64, 2 = RELATIVE, 3 = IMM32_PLUS_RELATIVE, 4 = IMM64_PLUS_RELATIVE
+    match rep {
+        0 => {
+            if idx >= inst.len() {
+                return None;
             }
-            if (self.mask & 2) != 0 {
-                s.push('y');
-            }
-            if (self.mask & 4) != 0 {
-                s.push('z');
-            }
-            if (self.mask & 8) != 0 {
-                s.push('w');
-            }
+            let v = inst[idx];
+            Some((v, None, idx + 1))
         }
-        s
-    }
-
-    fn fmt_src(&self) -> String {
-        let mut core = self.base_name();
-        if self.is_swizzle && self.swizzle != [0, 1, 2, 3] {
-            const CH: [char; 4] = ['x', 'y', 'z', 'w'];
-            core.push('.');
-            for &c in &self.swizzle {
-                core.push(CH[(c & 3) as usize]);
+        1 => {
+            if idx + 1 >= inst.len() {
+                return None;
             }
+            let v = inst[idx];
+            Some((v, None, idx + 2))
         }
-        if self.abs {
-            core = format!("|{core}|");
+        2 => {
+            let (rel_op, next_idx) = decode_operand(inst, idx, ctx, true)?;
+            let mut dummy = String::new();
+            let expr = rel_op.fmt_src(ctx, &mut dummy);
+            Some((0, Some(RelIndex { reg_expr: expr }), next_idx))
         }
-        if self.negate {
-            core = format!("-{core}");
+        3 => {
+            if idx >= inst.len() {
+                return None;
+            }
+            let base = inst[idx];
+            idx += 1;
+            let (rel_op, next_idx) = decode_operand(inst, idx, ctx, true)?;
+            let mut dummy = String::new();
+            let expr = rel_op.fmt_src(ctx, &mut dummy);
+            Some((base, Some(RelIndex { reg_expr: expr }), next_idx))
         }
-        core
+        4 => {
+            if idx + 1 >= inst.len() {
+                return None;
+            }
+            let base = inst[idx];
+            idx += 2;
+            let (rel_op, next_idx) = decode_operand(inst, idx, ctx, true)?;
+            let mut dummy = String::new();
+            let expr = rel_op.fmt_src(ctx, &mut dummy);
+            Some((base, Some(RelIndex { reg_expr: expr }), next_idx))
+        }
+        _ => Some((0, None, idx)),
     }
 }
 
 fn decode_operand(
     inst: &[u32],
     mut idx: usize,
-    immediates: &mut Vec<[f32; 4]>,
+    ctx: &mut TranslateCtx,
+    prefer_uint_imm: bool,
 ) -> Option<(DecodedOperand, usize)> {
     if idx >= inst.len() {
         return None;
@@ -832,6 +1954,9 @@ fn decode_operand(
     let sel_mode = (tok >> 2) & 0x3; // 0=mask, 1=swizzle, 2=select1
     let reg_type = (tok >> 12) & 0xff;
     let index_dim = (tok >> 20) & 0x3;
+    let rep0 = (tok >> 22) & 0x7;
+    let rep1 = (tok >> 25) & 0x7;
+    let rep2 = (tok >> 28) & 0x7;
     let extended = (tok & (1 << 31)) != 0;
 
     let mut mask = 0x0fu8;
@@ -863,38 +1988,64 @@ fn decode_operand(
 
     let mut negate = false;
     let mut abs = false;
-    if extended && idx < inst.len() {
-        let ext = inst[idx];
-        idx += 1;
-        let mod_bits = (ext >> 6) & 0x3;
-        negate = (mod_bits & 1) != 0;
-        abs = (mod_bits & 2) != 0;
+    if extended {
+        while idx < inst.len() {
+            let ext = inst[idx];
+            idx += 1;
+            let ext_type = ext & 0x3f;
+            if ext_type == 1 {
+                // D3D10_SB_EXTENDED_OPERAND_MODIFIER
+                let mod_bits = (ext >> 6) & 0x3;
+                negate = (mod_bits & 1) != 0;
+                abs = (mod_bits & 2) != 0;
+            }
+            if (ext & (1 << 31)) == 0 {
+                break;
+            }
+        }
     }
 
     if reg_type == sm_reg::IMMEDIATE32 {
         let vals = if num_comp == 2 && idx + 4 <= inst.len() {
-            let v = [
-                f32::from_bits(inst[idx]),
-                f32::from_bits(inst[idx + 1]),
-                f32::from_bits(inst[idx + 2]),
-                f32::from_bits(inst[idx + 3]),
-            ];
+            let v = [inst[idx], inst[idx + 1], inst[idx + 2], inst[idx + 3]];
             idx += 4;
             v
         } else if idx < inst.len() {
-            let f = f32::from_bits(inst[idx]);
+            let w = inst[idx];
             idx += 1;
-            [f, f, f, f]
+            [w, w, w, w]
         } else {
             return None;
         };
-        let imm_idx = immediates.len() as u32;
-        immediates.push(vals);
+        let imm_idx = ctx.add_imm_raw(vals, prefer_uint_imm);
         return Some((
             DecodedOperand {
                 reg_type,
                 index: imm_idx,
                 secondary_index: 0,
+                rel_dim0: None,
+                rel_dim1: None,
+                mask: 0x0f,
+                swizzle: [0, 1, 2, 3],
+                is_swizzle: false,
+                negate,
+                abs,
+            },
+            idx,
+        ));
+    }
+
+    if reg_type == sm_reg::IMMEDIATE64 {
+        let skip = if num_comp == 2 { 8 } else { 2 };
+        idx = (idx + skip).min(inst.len());
+        let z = ctx.zero_imm();
+        return Some((
+            DecodedOperand {
+                reg_type: sm_reg::IMMEDIATE32,
+                index: z,
+                secondary_index: 0,
+                rel_dim0: None,
+                rel_dim1: None,
                 mask: 0x0f,
                 swizzle: [0, 1, 2, 3],
                 is_swizzle: false,
@@ -907,13 +2058,24 @@ fn decode_operand(
 
     let mut index = 0u32;
     let mut secondary_index = 0u32;
-    if index_dim >= 1 && idx < inst.len() {
-        index = inst[idx];
-        idx += 1;
+    let mut rel_dim0 = None;
+    let mut rel_dim1 = None;
+
+    if index_dim >= 1 {
+        let (v, rel, next) = decode_index_dim(inst, idx, rep0, ctx)?;
+        index = v;
+        rel_dim0 = rel;
+        idx = next;
     }
-    if index_dim >= 2 && idx < inst.len() {
-        secondary_index = inst[idx];
-        idx += 1;
+    if index_dim >= 2 {
+        let (v, rel, next) = decode_index_dim(inst, idx, rep1, ctx)?;
+        secondary_index = v;
+        rel_dim1 = rel;
+        idx = next;
+    }
+    if index_dim >= 3 {
+        let (_, _, next) = decode_index_dim(inst, idx, rep2, ctx)?;
+        idx = next;
     }
 
     Some((
@@ -921,6 +2083,8 @@ fn decode_operand(
             reg_type,
             index,
             secondary_index,
+            rel_dim0,
+            rel_dim1,
             mask,
             swizzle,
             is_swizzle,
@@ -931,16 +2095,58 @@ fn decode_operand(
     ))
 }
 
+fn emit_tex_op_swizzled(
+    body: &mut String,
+    tgsi_op: &str,
+    dst: &str,
+    coord_args: &str,
+    res_slot: u32,
+    tgt: &str,
+    res_op: &DecodedOperand,
+    scratch: u32,
+    emitted_ops: &mut u32,
+) {
+    // In SM4/SM5 DXBC, `sample r0.x, v1.xyxx, t1.wxyz, s0` applies the resource operand's swizzle
+    // (`.wxyz` -> `.w` = alpha!) to the fetched texel. Gallium TGSI `TEX` ignores sampler swizzles,
+    // so when `res_op.swizzle != [0, 1, 2, 3]`, sample into `TEMP[scratch]` then swizzle-MOV!
+    if res_op.is_swizzle && res_op.swizzle != [0, 1, 2, 3] {
+        const CH: [char; 4] = ['x', 'y', 'z', 'w'];
+        let mut sw = String::with_capacity(4);
+        for &c in &res_op.swizzle {
+            sw.push(CH[(c & 3) as usize]);
+        }
+        writeln!(
+            body,
+            "  0: {tgsi_op} TEMP[{scratch}], {coord_args}, SAMP[{res_slot}], {tgt}"
+        )
+        .ok();
+        writeln!(body, "  0: MOV {dst}, TEMP[{scratch}].{sw}").ok();
+        *emitted_ops += 2;
+    } else {
+        writeln!(
+            body,
+            "  0: {tgsi_op} {dst}, {coord_args}, SAMP[{res_slot}], {tgt}"
+        )
+        .ok();
+        *emitted_ops += 1;
+    }
+}
+
 fn emit_unary(
     op_name: &str,
     inst: &[u32],
     op_idx: usize,
-    imms: &mut Vec<[f32; 4]>,
+    ctx: &mut TranslateCtx,
     body: &mut String,
+    prefer_uint: bool,
 ) {
-    if let Some((dst, n1)) = decode_operand(inst, op_idx, imms) {
-        if let Some((src0, _)) = decode_operand(inst, n1, imms) {
-            writeln!(body, "  0: {op_name} {}, {}", dst.fmt_dst(), src0.fmt_src()).ok();
+    if let Some((dst, n1)) = decode_operand(inst, op_idx, ctx, prefer_uint) {
+        if let Some((src0, _)) = decode_operand(inst, n1, ctx, prefer_uint) {
+            if !dst.is_null() {
+                let d = dst.fmt_dst(ctx, body);
+                let s0 = src0.fmt_src(ctx, body);
+                writeln!(body, "  0: {op_name} {d}, {s0}").ok();
+            }
         }
     }
 }
@@ -949,20 +2155,19 @@ fn emit_binary(
     op_name: &str,
     inst: &[u32],
     op_idx: usize,
-    imms: &mut Vec<[f32; 4]>,
+    ctx: &mut TranslateCtx,
     body: &mut String,
+    prefer_uint: bool,
 ) {
-    if let Some((dst, n1)) = decode_operand(inst, op_idx, imms) {
-        if let Some((src0, n2)) = decode_operand(inst, n1, imms) {
-            if let Some((src1, _)) = decode_operand(inst, n2, imms) {
-                writeln!(
-                    body,
-                    "  0: {op_name} {}, {}, {}",
-                    dst.fmt_dst(),
-                    src0.fmt_src(),
-                    src1.fmt_src()
-                )
-                .ok();
+    if let Some((dst, n1)) = decode_operand(inst, op_idx, ctx, prefer_uint) {
+        if let Some((src0, n2)) = decode_operand(inst, n1, ctx, prefer_uint) {
+            if let Some((src1, _)) = decode_operand(inst, n2, ctx, prefer_uint) {
+                if !dst.is_null() {
+                    let d = dst.fmt_dst(ctx, body);
+                    let s0 = src0.fmt_src(ctx, body);
+                    let s1 = src1.fmt_src(ctx, body);
+                    writeln!(body, "  0: {op_name} {d}, {s0}, {s1}").ok();
+                }
             }
         }
     }
@@ -972,22 +2177,21 @@ fn emit_ternary(
     op_name: &str,
     inst: &[u32],
     op_idx: usize,
-    imms: &mut Vec<[f32; 4]>,
+    ctx: &mut TranslateCtx,
     body: &mut String,
+    prefer_uint: bool,
 ) {
-    if let Some((dst, n1)) = decode_operand(inst, op_idx, imms) {
-        if let Some((src0, n2)) = decode_operand(inst, n1, imms) {
-            if let Some((src1, n3)) = decode_operand(inst, n2, imms) {
-                if let Some((src2, _)) = decode_operand(inst, n3, imms) {
-                    writeln!(
-                        body,
-                        "  0: {op_name} {}, {}, {}, {}",
-                        dst.fmt_dst(),
-                        src0.fmt_src(),
-                        src1.fmt_src(),
-                        src2.fmt_src()
-                    )
-                    .ok();
+    if let Some((dst, n1)) = decode_operand(inst, op_idx, ctx, prefer_uint) {
+        if let Some((src0, n2)) = decode_operand(inst, n1, ctx, prefer_uint) {
+            if let Some((src1, n3)) = decode_operand(inst, n2, ctx, prefer_uint) {
+                if let Some((src2, _)) = decode_operand(inst, n3, ctx, prefer_uint) {
+                    if !dst.is_null() {
+                        let d = dst.fmt_dst(ctx, body);
+                        let s0 = src0.fmt_src(ctx, body);
+                        let s1 = src1.fmt_src(ctx, body);
+                        let s2 = src2.fmt_src(ctx, body);
+                        writeln!(body, "  0: {op_name} {d}, {s0}, {s1}, {s2}").ok();
+                    }
                 }
             }
         }

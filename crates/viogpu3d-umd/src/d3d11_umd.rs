@@ -24,9 +24,10 @@ use wddm_sys::umd::*;
 use crate::dxbc_to_tgsi::{translate_dxbc_to_tgsi, ShaderTranslateError};
 use crate::transport::{
     escape_attach_resource, escape_create_context, escape_create_resource_3d,
-    escape_destroy_context, escape_destroy_resource, escape_detach_resource, escape_flush_scanout,
-    escape_submit_3d, escape_transfer_from_host_3d, escape_transfer_to_host_3d, escape_wait_fence,
-    D3dkmtTransport, EscapeTransport, WddmCallbackTransport,
+    escape_create_resource_3d_ex, escape_destroy_context, escape_destroy_resource,
+    escape_detach_resource, escape_flush_scanout, escape_submit_3d,
+    escape_transfer_from_host_3d, escape_transfer_to_host_3d, escape_wait_fence, D3dkmtTransport,
+    EscapeTransport, WddmCallbackTransport,
 };
 
 /// UMD Adapter state created in `OpenAdapter10_2`.
@@ -49,6 +50,7 @@ pub struct UmdResource {
     pub is_resident: bool,
     pub hw_protected: bool,
     pub is_primary: bool,
+    pub is_dedicated_vram: bool,
     pub dimension: u32,
     pub target: PipeTextureTarget,
     pub raw_dxgi_format: u32,
@@ -57,6 +59,8 @@ pub struct UmdResource {
     pub width: u32,
     pub height: u32,
     pub depth: u32,
+    pub mip_levels: u32,
+    pub array_size: u32,
     pub num_rows: u32,
     pub row_pitch: u32,
     pub depth_pitch: u32,
@@ -101,6 +105,12 @@ pub struct UmdDevice {
     pub active_rtv_handles: Vec<u32>,
     pub active_dsv_handle: u32,
     pub active_scissors: Vec<VirglScissor>,
+    pub bound_vbs: [VirglVertexBuffer; 16],
+    pub bound_vb_count: usize,
+    pub active_shaders: [u32; 6],
+    pub bound_samplers: [[u32; 16]; 6],
+    pub samplers_dirty: [bool; 6],
+    pub shader_sampler_pairs: BTreeMap<u32, Vec<(u32, u32)>>,
     pub marker_mode: u32,
     pub hw_protection_enabled: bool,
     pub shaders: BTreeMap<u32, PipeShaderType>,
@@ -139,6 +149,16 @@ impl UmdDevice {
             active_rtv_handles: Vec::new(),
             active_dsv_handle: 0,
             active_scissors: Vec::new(),
+            bound_vbs: [VirglVertexBuffer {
+                stride: 0,
+                offset: 0,
+                res_handle: 0,
+            }; 16],
+            bound_vb_count: 0,
+            active_shaders: [0; 6],
+            bound_samplers: [[0; 16]; 6],
+            samplers_dirty: [false; 6],
+            shader_sampler_pairs: BTreeMap::new(),
             marker_mode: 0,
             hw_protection_enabled: false,
             shaders: BTreeMap::new(),
@@ -238,6 +258,10 @@ impl UmdDevice {
             translated.num_tokens,
         );
         self.shaders.insert(handle, translated.stage);
+        if !translated.sampler_pairs.is_empty() {
+            self.shader_sampler_pairs
+                .insert(handle, translated.sampler_pairs);
+        }
         Ok(handle)
     }
 
@@ -331,7 +355,49 @@ impl UmdDevice {
             .clear(clear_flags, [0.0; 4], depth as f64, stencil as u32);
     }
 
+    /// Reconciles separate D3D11 SRV (`tN`) and Sampler (`sM`) bindings onto VirGL combined
+    /// texture-sampler units (`SAMP[N]`) whenever the active shader or sampler table changed.
+    fn sync_sampler_bindings(&mut self) {
+        const STAGES: [PipeShaderType; 6] = [
+            PipeShaderType::Vertex,
+            PipeShaderType::Fragment,
+            PipeShaderType::Geometry,
+            PipeShaderType::TessCtrl,
+            PipeShaderType::TessEval,
+            PipeShaderType::Compute,
+        ];
+        for (idx, &stage) in STAGES.iter().enumerate() {
+            if !self.samplers_dirty[idx] {
+                continue;
+            }
+            self.samplers_dirty[idx] = false;
+            let sh_handle = self.active_shaders[idx];
+            if sh_handle == 0 {
+                continue;
+            }
+            if let Some(pairs) = self.shader_sampler_pairs.get(&sh_handle) {
+                let mut max_slot = 0usize;
+                let mut combined = [0u32; 32];
+                for &(res_slot, samp_slot) in pairs {
+                    let rs = res_slot as usize;
+                    let ss = samp_slot as usize;
+                    if rs < 32 && ss < 16 {
+                        combined[rs] = self.bound_samplers[idx][ss];
+                        if rs + 1 > max_slot {
+                            max_slot = rs + 1;
+                        }
+                    }
+                }
+                if max_slot > 0 {
+                    self.encoder
+                        .bind_sampler_states(stage, 0, &combined[..max_slot]);
+                }
+            }
+        }
+    }
+
     pub fn draw(&mut self, vertex_count: u32, start_vertex: u32) {
+        self.sync_sampler_bindings();
         self.encoder.draw_vbo(&VirglDrawVbo {
             start: start_vertex,
             count: vertex_count,
@@ -343,6 +409,7 @@ impl UmdDevice {
     }
 
     pub fn draw_indexed(&mut self, index_count: u32, start_index: u32, base_vertex: i32) {
+        self.sync_sampler_bindings();
         self.encoder.draw_vbo(&VirglDrawVbo {
             start: start_index,
             count: index_count,
@@ -361,6 +428,7 @@ impl UmdDevice {
         start_vertex: u32,
         start_instance: u32,
     ) {
+        self.sync_sampler_bindings();
         self.encoder.draw_vbo(&VirglDrawVbo {
             start: start_vertex,
             count: vertex_count_per_instance,
@@ -373,6 +441,7 @@ impl UmdDevice {
     }
 
     pub fn dispatch(&mut self, groups_x: u32, groups_y: u32, groups_z: u32) {
+        self.sync_sampler_bindings();
         self.encoder
             .launch_grid([1, 1, 1], [groups_x, groups_y, groups_z]);
     }
@@ -927,6 +996,106 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
     }
 }
 
+/// Synchronizes rendered host VirGL pixels back into a Windows WDDM Aperture (Segment 1)
+/// allocation via `pfnLock2Cb` / `pfnUnlock2Cb` so DWM, WARP, GDI, and RDP (`RdpIdd.dll`)
+/// immediately observe every frame rendered by VirtIO-GPU 3D.
+unsafe fn sync_virgl_to_aperture_via_lock2(
+    dev: &mut UmdDevice,
+    res: &UmdResource,
+    dirty_y_range: Option<(u32, u32)>,
+) {
+    if res.host_res_id == 0
+        || res.km_alloc_handle == 0
+        || res.is_dedicated_vram
+        || res.byte_size == 0
+        || res.target == PipeTextureTarget::Buffer
+        || dev.kt_callbacks.is_null()
+        || dev.h_rt_device.is_null()
+    {
+        return;
+    }
+    let kt = &*dev.kt_callbacks;
+    let (Some(lock2_fn), Some(unlock2_fn)) = (kt.pfnLock2Cb, kt.pfnUnlock2Cb) else {
+        return;
+    };
+
+    let mut lock_req = D3DDDICB_LOCK2 {
+        hAllocation: res.km_alloc_handle,
+        Flags: 0,
+        pData: core::ptr::null_mut(),
+    };
+    if lock2_fn(dev.h_rt_device, &mut lock_req) != S_OK || lock_req.pData.is_null() {
+        return;
+    }
+
+    let dst_ptr = lock_req.pData as *mut u8;
+    let total_len = res.byte_size;
+    let layout = dxgi_format_surface_layout(res.raw_dxgi_format, res.width, res.height);
+    let rp = (res.row_pitch as usize).max(1);
+    let bh = layout.block_height.max(1);
+    let num_rows = res.num_rows.max(1) as usize;
+    let rows_per_chunk = (MAX_ESCAPE_TRANSFER_BYTES / rp).max(1);
+
+    let (start_row, end_row) = if let Some((y0, y1)) = dirty_y_range {
+        let r0 = ((y0 / bh) as usize).min(num_rows);
+        let r1 = (y1.div_ceil(bh) as usize).min(num_rows);
+        if r1 > r0 {
+            (r0, r1)
+        } else {
+            (0, num_rows)
+        }
+    } else {
+        (0, num_rows)
+    };
+
+    let mut row = start_row;
+    while row < end_row {
+        let chunk_rows = rows_per_chunk.min(end_row - row);
+        let byte_off = row.saturating_mul(rp);
+        let byte_len = chunk_rows
+            .saturating_mul(rp)
+            .min(total_len.saturating_sub(byte_off));
+        if byte_len == 0 {
+            break;
+        }
+        let tex_y = (row as u32).saturating_mul(bh);
+        let tex_h = if tex_y < res.height {
+            (chunk_rows as u32)
+                .saturating_mul(bh)
+                .min(res.height - tex_y)
+                .max(1)
+        } else {
+            1
+        };
+        let box3d = VirtioGpuBox {
+            x: 0,
+            y: tex_y.min(res.height.saturating_sub(1)),
+            z: 0,
+            w: res.width.max(1),
+            h: tex_h,
+            d: 1,
+        };
+        let dst_slice = core::slice::from_raw_parts_mut(dst_ptr.add(byte_off), byte_len);
+        let _ = escape_transfer_from_host_3d(
+            dev.transport.as_mut(),
+            dev.ctx_id,
+            res.host_res_id,
+            box3d,
+            byte_off as u64,
+            0,
+            res.row_pitch,
+            res.depth_pitch,
+            dst_slice,
+        );
+        row += chunk_rows;
+    }
+
+    let unlock_req = D3DDDICB_UNLOCK2 {
+        hAllocation: res.km_alloc_handle,
+    };
+    let _ = unlock2_fn(dev.h_rt_device, &unlock_req);
+}
+
 // ---------------------------------------------------------------------------
 // Official WDDM D3D10.2 / D3D11 UMD FFI Callback Entry Points
 // ---------------------------------------------------------------------------
@@ -940,45 +1109,13 @@ fn umd_trace_enabled() -> bool {
 
 #[inline]
 fn should_enable_virgl_d3d11_for_process() -> bool {
+    // Enabled uniformly for ALL Windows processes (Direct2D, DirectWrite, XAML, DWM,
+    // browsers, UWP apps, 3D games, and benchmarks). Only `VIOGPU_DISABLE_D3D11_UMD=1`
+    // remains as an explicit diagnostic kill switch.
     let disabled = std::env::var("VIOGPU_DISABLE_D3D11_UMD")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    if disabled {
-        return false;
-    }
-    // Explicit global or per-app opt-in for any D3D11 game / benchmark / 3D app.
-    let force_enable = std::env::var("VIOGPU_ENABLE_D3D11_UMD")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if force_enable {
-        return true;
-    }
-    if let Ok(path) = std::env::current_exe() {
-        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-            let lower = name.to_ascii_lowercase();
-            // Always allow `dwm.exe` (unless explicitly disabled via `VIOGPU_DISABLE_DWM_UMD=1`)
-            // so `dwmcore.dll` NEVER hits the 8x FailFast `0xE0464645` crash loop on RDP login
-            // or console startup (while `bEnumerateHWBeforeSW=0` + `CrossAdapterResource=0` keep
-            // RDP display output safely on WARP).
-            if lower == "dwm.exe" {
-                let disable_dwm = std::env::var("VIOGPU_DISABLE_DWM_UMD")
-                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                    .unwrap_or(false);
-                return !disable_dwm;
-            }
-            // Enable by default for our diagnostic/benchmark CLI and Rust unit test harnesses.
-            if lower == "viogpu-ctl.exe"
-                || lower.starts_with("umd_tests")
-                || lower.starts_with("e2e_3d_tests")
-            {
-                return true;
-            }
-        }
-    }
-    // Keep all Windows Direct2D / XAML / UWP UI apps (`SystemSettings.exe`, browsers, Explorer,
-    // `WUDFHost.exe`/RdpIdd, etc.) on WARP by default so system fonts and desktop UI remain 100%
-    // crisp and visible until full Direct2D SM4/SM5 shader + DWM readback support is complete.
-    false
+    !disabled
 }
 
 pub unsafe fn open_adapter_10_2(args: *mut D3D10DDIARG_OPENADAPTER) -> HRESULT {
@@ -1253,6 +1390,16 @@ unsafe extern "system" fn umd_create_device(
                 active_rtv_handles: Vec::new(),
                 active_dsv_handle: 0,
                 active_scissors: Vec::new(),
+                bound_vbs: [VirglVertexBuffer {
+                    stride: 0,
+                    offset: 0,
+                    res_handle: 0,
+                }; 16],
+                bound_vb_count: 0,
+                active_shaders: [0u32; 6],
+                bound_samplers: [[0u32; 16]; 6],
+                samplers_dirty: [false; 6],
+                shader_sampler_pairs: BTreeMap::new(),
                 marker_mode: 0,
                 hw_protection_enabled: false,
                 shaders: BTreeMap::new(),
@@ -1724,6 +1871,16 @@ unsafe extern "system" fn dxgi_present(args: *mut DXGI_DDI_ARG_PRESENT) -> HRESU
 
         let _ = dev.finish(2000);
 
+        // Sync rendered VirGL pixels into the Windows Aperture allocation so DWM/RDP/WARP
+        // observe the live rendered frame without black rectangles.
+        if p.hDstResource != 0 && p.hDstResource != p.hSurfaceToPresent {
+            if let Some(dst) = get_res(h_dst) {
+                sync_virgl_to_aperture_via_lock2(dev, dst, None);
+            }
+        } else if let Some(src) = get_res(h_src) {
+            sync_virgl_to_aperture_via_lock2(dev, src, None);
+        }
+
         if let Some(src) = get_res(h_src) {
             let mut presented_via_cb = false;
             if !dev.dxgi_callbacks.is_null()
@@ -1823,6 +1980,14 @@ unsafe extern "system" fn dxgi_blt(args: *mut DXGI_DDI_ARG_BLT) -> HRESULT {
     }
     if let Some(dev) = get_dev(h_dev) {
         let _ = dev.finish(2000);
+        if let Some(dst) = get_res(h_dst) {
+            let dirty_y = if b.DstBottom > b.DstTop {
+                Some((b.DstTop, b.DstBottom))
+            } else {
+                None
+            };
+            sync_virgl_to_aperture_via_lock2(dev, dst, dirty_y);
+        }
     }
     S_OK
 }
@@ -1866,8 +2031,14 @@ unsafe extern "system" fn dxgi_resolve_shared_resource(
         let h_dev = D3D10DDI_HDEVICE {
             pDrvPrivate: r.hDevice as PVOID,
         };
+        let h_res = D3D10DDI_HRESOURCE {
+            pDrvPrivate: r.hResource as PVOID,
+        };
         if let Some(dev) = get_dev(h_dev) {
             let _ = dev.finish(2000);
+            if let Some(res) = get_res(h_res) {
+                sync_virgl_to_aperture_via_lock2(dev, res, None);
+            }
         }
     }
     S_OK
@@ -1964,6 +2135,34 @@ unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRE
         }
 
         let _ = dev.finish(2000);
+
+        let dirty_y_range = if !p.pDirtyRects.is_null() && p.DirtyRects > 0 {
+            let rect_count = (p.DirtyRects as usize).min(256);
+            let mut min_y = u32::MAX;
+            let mut max_y = 0u32;
+            for i in 0..rect_count {
+                let r = *p.pDirtyRects.add(i);
+                if r.bottom > r.top {
+                    min_y = min_y.min(r.top.max(0) as u32);
+                    max_y = max_y.max(r.bottom.max(0) as u32);
+                }
+            }
+            if max_y > min_y {
+                Some((min_y, max_y))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if p.hDstResource != 0 && p.hDstResource != src_h {
+            if let Some(dst) = get_res(h_dst) {
+                sync_virgl_to_aperture_via_lock2(dev, dst, dirty_y_range);
+            }
+        } else if let Some(src) = get_res(h_src) {
+            sync_virgl_to_aperture_via_lock2(dev, src, dirty_y_range);
+        }
 
         if let Some(src) = get_res(h_src) {
             let mut presented_via_cb = false;
@@ -2073,6 +2272,7 @@ unsafe extern "system" fn dxgi_blt1(args: *mut DXGI_DDI_ARG_BLT1) -> HRESULT {
             );
         }
         let _ = dev.finish(2000);
+        sync_virgl_to_aperture_via_lock2(dev, dst, Some((b.DstTop, b.DstTop.saturating_add(h))));
     }
     S_OK
 }
@@ -2405,8 +2605,17 @@ unsafe extern "system" fn umd_create_resource(
     let total_bytes = (depth_pitch as usize).saturating_mul(depth as usize).max(1);
     let pipe_bind = map_d3d11_bind_flags(desc.BindFlags, desc.ResourceDimension);
 
+    let mip_levels = desc.MipLevels.max(1);
+    let array_size = desc.ArraySize.max(1);
+    let last_level = mip_levels.saturating_sub(1);
+    let nr_samples = if desc.SampleDesc.Count > 1 {
+        desc.SampleDesc.Count
+    } else {
+        0
+    };
+
     let mut host_res_id = if dev.ctx_id != 0 {
-        escape_create_resource_3d(
+        escape_create_resource_3d_ex(
             dev.transport.as_mut(),
             dev.ctx_id,
             target as u32,
@@ -2415,6 +2624,9 @@ unsafe extern "system" fn umd_create_resource(
             width,
             height,
             depth,
+            array_size,
+            last_level,
+            nr_samples,
         )
         .unwrap_or(0)
     } else {
@@ -2598,6 +2810,7 @@ unsafe extern "system" fn umd_create_resource(
         km_alloc_handle,
         km_resource_handle,
         kmd_owns_host_res,
+        is_dedicated_vram: want_dedicated_vram,
         gpu_va: 0,
         gpu_va_size: 0,
         is_resident: false,
@@ -2611,6 +2824,8 @@ unsafe extern "system" fn umd_create_resource(
         width,
         height,
         depth,
+        mip_levels,
+        array_size,
         num_rows,
         row_pitch,
         depth_pitch,
@@ -2623,6 +2838,72 @@ unsafe extern "system" fn umd_create_resource(
 
     if !desc.pInitialDataUP.is_null() && res.host_res_id != 0 {
         upload_resource_to_host(dev, &res);
+
+        // Upload any additional mip levels / array slices provided in `pInitialDataUP[1..]`.
+        let total_subresources = mip_levels.saturating_mul(array_size);
+        if total_subresources > 1 && target != PipeTextureTarget::Buffer {
+            for sub in 1..total_subresources {
+                let init = &*desc.pInitialDataUP.add(sub as usize);
+                if init.pSysMem.is_null() {
+                    continue;
+                }
+                let level = sub % mip_levels;
+                let layer = sub / mip_levels;
+                let mip_w = (width >> level).max(1);
+                let mip_h = if target == PipeTextureTarget::Texture1d {
+                    1
+                } else {
+                    (height >> level).max(1)
+                };
+                let mip_layout = dxgi_format_surface_layout(desc.Format, mip_w, mip_h);
+                let mip_rp = mip_layout.row_pitch.max(1) as usize;
+                let mip_rows = if target == PipeTextureTarget::Texture1d {
+                    1usize
+                } else {
+                    mip_layout.num_rows.max(1) as usize
+                };
+                let src_p = if init.SysMemPitch > 0 {
+                    init.SysMemPitch as usize
+                } else {
+                    mip_rp
+                };
+                let copy_row = mip_rp.min(src_p);
+                let mut packed = vec![0u8; mip_rp.saturating_mul(mip_rows)];
+                let src_ptr = init.pSysMem as *const u8;
+                for y in 0..mip_rows {
+                    if copy_row > 0 {
+                        core::ptr::copy_nonoverlapping(
+                            src_ptr.add(y.saturating_mul(src_p)),
+                            packed.as_mut_ptr().add(y.saturating_mul(mip_rp)),
+                            copy_row,
+                        );
+                    }
+                }
+                let box3d = VirtioGpuBox {
+                    x: 0,
+                    y: 0,
+                    z: layer,
+                    w: mip_w,
+                    h: mip_h,
+                    d: 1,
+                };
+                if let Ok(fence) = escape_transfer_to_host_3d(
+                    dev.transport.as_mut(),
+                    dev.ctx_id,
+                    res.host_res_id,
+                    box3d,
+                    0,
+                    level,
+                    mip_rp as u32,
+                    packed.len() as u32,
+                    &packed,
+                ) {
+                    if fence != 0 {
+                        let _ = escape_wait_fence(dev.transport.as_mut(), fence, 2000);
+                    }
+                }
+            }
+        }
     }
 
     *(h_res.pDrvPrivate as *mut *mut UmdResource) = Box::into_raw(res);
@@ -2642,6 +2923,7 @@ unsafe extern "system" fn umd_open_resource(
     let mut km_alloc_handle: D3DKMT_HANDLE = 0;
     let mut km_resource_handle: D3DKMT_HANDLE = 0;
     let mut kmd_owns_host_res = false;
+    let mut is_dedicated_vram = false;
     let mut is_primary = false;
     let mut target = PipeTextureTarget::Texture2d;
     let mut pipe_format = PipeFormat::B8G8R8A8Unorm;
@@ -2649,6 +2931,8 @@ unsafe extern "system" fn umd_open_resource(
     let mut width = 256u32;
     let mut height = 256u32;
     let mut depth = 1u32;
+    let mut mip_levels = 1u32;
+    let mut array_size = 1u32;
     let mut num_rows = 256u32;
     let mut row_pitch = width * 4;
     let mut depth_pitch = row_pitch * height;
@@ -2673,6 +2957,7 @@ unsafe extern "system" fn umd_open_resource(
                 if priv_data.magic == viogpu_abi::VIOGPU_ABI_MAGIC {
                     opened_from_priv_data = true;
                     host_res_id = priv_data.host_res_id;
+                    is_dedicated_vram = (priv_data.flags & viogpu_abi::alloc_flags::DEDICATED_VRAM) != 0;
                     is_primary = priv_data.is_primary != 0;
                     target = PipeTextureTarget::from_u32(priv_data.target);
                     pipe_format =
@@ -2681,6 +2966,8 @@ unsafe extern "system" fn umd_open_resource(
                     width = priv_data.width.max(1);
                     height = priv_data.height.max(1);
                     depth = priv_data.depth.max(1);
+                    mip_levels = priv_data.mip_levels.max(1);
+                    array_size = priv_data.array_size.max(1);
                     let bpp = pipe_format.bytes_per_pixel().max(1);
                     let (calc_rp, calc_rows) = if target == PipeTextureTarget::Buffer {
                         (width, 1u32)
@@ -2764,6 +3051,7 @@ unsafe extern "system" fn umd_open_resource(
         km_alloc_handle,
         km_resource_handle,
         kmd_owns_host_res,
+        is_dedicated_vram,
         gpu_va: 0,
         gpu_va_size: 0,
         is_resident: false,
@@ -2777,6 +3065,8 @@ unsafe extern "system" fn umd_open_resource(
         width,
         height,
         depth,
+        mip_levels,
+        array_size,
         num_rows,
         row_pitch,
         depth_pitch,
@@ -2974,14 +3264,13 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
     let Some(res) = get_res(h_dst_res) else {
         return;
     };
-    // Only subresource 0 is backed by `res.shadow`; higher mip levels/slices have smaller
-    // dimensions than `res.width x res.height`, so never over-read `src_data` for them.
-    if dst_subresource != 0 {
-        return;
-    }
-    res.ensure_shadow();
+    let mip_levels = res.mip_levels.max(1);
+    let level = dst_subresource % mip_levels;
+    let layer = dst_subresource / mip_levels;
     let src_ptr = src_data as *const u8;
+
     if res.target == PipeTextureTarget::Buffer {
+        res.ensure_shadow();
         let buf_limit = (res.width as usize).min(res.shadow.len());
         let (start, len) = if !dst_box.is_null() {
             let b = &*dst_box;
@@ -2993,68 +3282,160 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
         };
         if len > 0 && start + len <= res.shadow.len() {
             core::ptr::copy_nonoverlapping(src_ptr, res.shadow.as_mut_ptr().add(start), len);
-        }
-    } else {
-        let layout = dxgi_format_surface_layout(res.raw_dxgi_format, res.width, res.height);
-        let bw = layout.block_width.max(1) as usize;
-        let bh = layout.block_height.max(1) as usize;
-        let block_bytes = layout.block_bytes.max(1) as usize;
-        let row_p = res.row_pitch as usize;
-        let total_rows = res.num_rows.max(1) as usize;
-
-        let (bx_bytes, by_rows, copy_bytes, copy_rows) = if !dst_box.is_null() {
-            let b = &*dst_box;
-            let x0 = (b.left.max(0) as usize).min(res.width as usize);
-            let x1 = (b.right.max(b.left) as usize).min(res.width as usize);
-            let (y0, y1) = if res.target == PipeTextureTarget::Texture1d {
-                (0usize, 1usize)
-            } else {
-                (
-                    (b.top.max(0) as usize).min(res.height as usize),
-                    (b.bottom.max(b.top) as usize).min(res.height as usize),
-                )
-            };
-            let bx0 = x0 / bw;
-            let bx1 = x1.div_ceil(bw);
-            let by0 = y0 / bh;
-            let by1 = y1.div_ceil(bh);
-            (
-                bx0.saturating_mul(block_bytes),
-                by0,
-                bx1.saturating_sub(bx0).saturating_mul(block_bytes),
-                by1.saturating_sub(by0),
-            )
-        } else {
-            (0, 0, row_p, total_rows)
-        };
-
-        let src_p = if src_row_pitch > 0 {
-            src_row_pitch as usize
-        } else {
-            copy_bytes
-        };
-        let safe_row_bytes = copy_bytes
-            .min(src_p)
-            .min(row_p.saturating_sub(bx_bytes));
-        let safe_rows = copy_rows.min(total_rows.saturating_sub(by_rows));
-
-        if safe_row_bytes > 0 && safe_rows > 0 {
-            for y in 0..safe_rows {
-                let dst_off = (by_rows + y).saturating_mul(row_p).saturating_add(bx_bytes);
-                let src_off = y.saturating_mul(src_p);
-                if dst_off + safe_row_bytes <= res.shadow.len() {
-                    core::ptr::copy_nonoverlapping(
-                        src_ptr.add(src_off),
-                        res.shadow.as_mut_ptr().add(dst_off),
-                        safe_row_bytes,
-                    );
+            if let Some(dev) = get_dev(h_dev) {
+                if res.host_res_id != 0 {
+                    let mut off = 0usize;
+                    let mut last_fence = 0u64;
+                    while off < len {
+                        let chunk = (len - off).min(MAX_ESCAPE_TRANSFER_BYTES);
+                        let cur_start = start + off;
+                        let box3d = VirtioGpuBox {
+                            x: cur_start as u32,
+                            y: 0,
+                            z: 0,
+                            w: chunk as u32,
+                            h: 1,
+                            d: 1,
+                        };
+                        if let Ok(f) = escape_transfer_to_host_3d(
+                            dev.transport.as_mut(),
+                            dev.ctx_id,
+                            res.host_res_id,
+                            box3d,
+                            cur_start as u64,
+                            0,
+                            0,
+                            0,
+                            &res.shadow[cur_start..cur_start + chunk],
+                        ) {
+                            if f != 0 {
+                                last_fence = f;
+                            }
+                        }
+                        off += chunk;
+                    }
+                    if last_fence != 0 {
+                        let _ = escape_wait_fence(dev.transport.as_mut(), last_fence, 2000);
+                    }
                 }
+            }
+        }
+        return;
+    }
+
+    let mip_w = (res.width >> level).max(1);
+    let mip_h = if res.target == PipeTextureTarget::Texture1d {
+        1u32
+    } else {
+        (res.height >> level).max(1)
+    };
+    let layout = dxgi_format_surface_layout(res.raw_dxgi_format, mip_w, mip_h);
+    let bw = layout.block_width.max(1) as usize;
+    let bh = layout.block_height.max(1) as usize;
+    let block_bytes = layout.block_bytes.max(1) as usize;
+
+    let (x0, x1, y0, y1) = if !dst_box.is_null() {
+        let b = &*dst_box;
+        let x0 = (b.left.max(0) as usize).min(mip_w as usize);
+        let x1 = (b.right.max(b.left) as usize).min(mip_w as usize);
+        let (y0, y1) = if res.target == PipeTextureTarget::Texture1d {
+            (0usize, 1usize)
+        } else {
+            (
+                (b.top.max(0) as usize).min(mip_h as usize),
+                (b.bottom.max(b.top) as usize).min(mip_h as usize),
+            )
+        };
+        (x0, x1, y0, y1)
+    } else {
+        (0usize, mip_w as usize, 0usize, mip_h as usize)
+    };
+
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    let bx0 = x0 / bw;
+    let bx1 = x1.div_ceil(bw);
+    let by0 = y0 / bh;
+    let by1 = y1.div_ceil(bh);
+    let copy_bytes = bx1.saturating_sub(bx0).saturating_mul(block_bytes);
+    let copy_rows = by1.saturating_sub(by0);
+    if copy_bytes == 0 || copy_rows == 0 {
+        return;
+    }
+    let src_p = if src_row_pitch > 0 {
+        src_row_pitch as usize
+    } else {
+        copy_bytes
+    };
+    let safe_row_bytes = copy_bytes.min(src_p);
+
+    if dst_subresource == 0 {
+        res.ensure_shadow();
+        let row_p = res.row_pitch as usize;
+        let bx_bytes = bx0.saturating_mul(block_bytes);
+        let total_rows = res.num_rows.max(1) as usize;
+        let shadow_row_bytes = safe_row_bytes.min(row_p.saturating_sub(bx_bytes));
+        let shadow_rows = copy_rows.min(total_rows.saturating_sub(by0));
+        for y in 0..shadow_rows {
+            let dst_off = (by0 + y).saturating_mul(row_p).saturating_add(bx_bytes);
+            let src_off = y.saturating_mul(src_p);
+            if shadow_row_bytes > 0 && dst_off + shadow_row_bytes <= res.shadow.len() {
+                core::ptr::copy_nonoverlapping(
+                    src_ptr.add(src_off),
+                    res.shadow.as_mut_ptr().add(dst_off),
+                    shadow_row_bytes,
+                );
             }
         }
     }
 
     if let Some(dev) = get_dev(h_dev) {
-        upload_resource_to_host(dev, res);
+        if res.host_res_id != 0 {
+            let rows_per_chunk = (MAX_ESCAPE_TRANSFER_BYTES / copy_bytes).max(1);
+            let mut row = 0usize;
+            while row < copy_rows {
+                let chunk_rows = rows_per_chunk.min(copy_rows - row);
+                let mut packed = vec![0u8; chunk_rows.saturating_mul(copy_bytes)];
+                for r in 0..chunk_rows {
+                    let s_off = (row + r).saturating_mul(src_p);
+                    let d_off = r.saturating_mul(copy_bytes);
+                    core::ptr::copy_nonoverlapping(
+                        src_ptr.add(s_off),
+                        packed.as_mut_ptr().add(d_off),
+                        safe_row_bytes,
+                    );
+                }
+                let tex_y = ((by0 + row) * bh) as u32;
+                let max_h = (y1 as u32).saturating_sub(tex_y).max(1);
+                let tex_h = ((chunk_rows * bh) as u32).min(max_h).max(1);
+                let box3d = VirtioGpuBox {
+                    x: x0 as u32,
+                    y: tex_y.min(mip_h.saturating_sub(1)),
+                    z: layer,
+                    w: (x1 - x0) as u32,
+                    h: tex_h,
+                    d: 1,
+                };
+                if let Ok(fence) = escape_transfer_to_host_3d(
+                    dev.transport.as_mut(),
+                    dev.ctx_id,
+                    res.host_res_id,
+                    box3d,
+                    0,
+                    level,
+                    copy_bytes as u32,
+                    packed.len() as u32,
+                    &packed,
+                ) {
+                    if fence != 0 {
+                        let _ = escape_wait_fence(dev.transport.as_mut(), fence, 2000);
+                    }
+                }
+                row += chunk_rows;
+            }
+        }
     }
 }
 
@@ -3144,6 +3525,23 @@ unsafe extern "system" fn umd_calc_handle_size(_h_dev: D3D10DDI_HDEVICE, _arg: P
     size_of::<u64>()
 }
 
+fn resolve_view_pipe_format(view_dxgi_fmt: u32, res: &UmdResource) -> (PipeFormat, [u8; 4]) {
+    let eff = if view_dxgi_fmt != 0 {
+        view_dxgi_fmt
+    } else {
+        res.raw_dxgi_format
+    };
+    let pipe_fmt = match DxgiFormat::from_u32(eff).to_pipe_format() {
+        PipeFormat::None => res.pipe_format,
+        f => f,
+    };
+    let swizzle = match pipe_fmt {
+        PipeFormat::B8G8R8X8Unorm | PipeFormat::B8G8R8X8Srgb => [0, 1, 2, 5],
+        _ => [0, 1, 2, 3],
+    };
+    (pipe_fmt, swizzle)
+}
+
 unsafe extern "system" fn umd_create_render_target_view(
     h_dev: D3D10DDI_HDEVICE,
     args: *const D3D10DDIARG_CREATERENDERTARGETVIEW,
@@ -3157,14 +3555,34 @@ unsafe extern "system" fn umd_create_render_target_view(
         return;
     };
     let desc = &*args;
-    let res_id = get_res(desc.hDrvResource).map_or(0, |r| r.host_res_id);
-    if res_id != 0 {
-        let fmt = DxgiFormat::from_u32(desc.Format);
-        let handle = dev.create_render_target_view(res_id, fmt);
-        write_handle_u32(h_rtv.pDrvPrivate, handle);
-    } else {
-        write_handle_u32(h_rtv.pDrvPrivate, 0);
+    if let Some(res) = get_res(desc.hDrvResource) {
+        if res.host_res_id != 0 {
+            let (fmt, _) = resolve_view_pipe_format(desc.Format, res);
+            let handle = dev.alloc_handle();
+            let level = desc.Tex2D.MipSlice.min(res.mip_levels.saturating_sub(1));
+            let first_layer = desc.Tex2D.FirstArraySlice.min(res.array_size.saturating_sub(1));
+            let layer_count = if desc.Tex2D.ArraySize == 0 || desc.Tex2D.ArraySize == u32::MAX {
+                1
+            } else {
+                desc.Tex2D.ArraySize
+            };
+            let last_layer = first_layer
+                .saturating_add(layer_count.saturating_sub(1))
+                .min(res.array_size.saturating_sub(1));
+            dev.encoder.create_surface(
+                handle,
+                res.host_res_id,
+                fmt,
+                level,
+                first_layer as u16,
+                last_layer as u16,
+            );
+            dev.surfaces.insert(handle, res.host_res_id);
+            write_handle_u32(h_rtv.pDrvPrivate, handle);
+            return;
+        }
     }
+    write_handle_u32(h_rtv.pDrvPrivate, 0);
 }
 
 unsafe extern "system" fn umd_destroy_render_target_view(
@@ -3194,18 +3612,38 @@ unsafe extern "system" fn umd_create_depth_stencil_view(
         return;
     };
     let desc = &*args;
-    let res_id = get_res(desc.hDrvResource).map_or(0, |r| r.host_res_id);
-    if res_id != 0 {
-        let handle = dev.alloc_handle();
-        let fmt = match DxgiFormat::from_u32(desc.Format).to_pipe_format() {
-            PipeFormat::None => PipeFormat::Z24UnormS8Uint,
-            f => f,
-        };
-        dev.encoder.create_surface(handle, res_id, fmt, 0, 0, 0);
-        write_handle_u32(h_dsv.pDrvPrivate, handle);
-    } else {
-        write_handle_u32(h_dsv.pDrvPrivate, 0);
+    if let Some(res) = get_res(desc.hDrvResource) {
+        if res.host_res_id != 0 {
+            let handle = dev.alloc_handle();
+            let (resolved, _) = resolve_view_pipe_format(desc.Format, res);
+            let fmt = if resolved == PipeFormat::None {
+                PipeFormat::Z24UnormS8Uint
+            } else {
+                resolved
+            };
+            let level = desc.Tex2D.MipSlice.min(res.mip_levels.saturating_sub(1));
+            let first_layer = desc.Tex2D.FirstArraySlice.min(res.array_size.saturating_sub(1));
+            let layer_count = if desc.Tex2D.ArraySize == 0 || desc.Tex2D.ArraySize == u32::MAX {
+                1
+            } else {
+                desc.Tex2D.ArraySize
+            };
+            let last_layer = first_layer
+                .saturating_add(layer_count.saturating_sub(1))
+                .min(res.array_size.saturating_sub(1));
+            dev.encoder.create_surface(
+                handle,
+                res.host_res_id,
+                fmt,
+                level,
+                first_layer as u16,
+                last_layer as u16,
+            );
+            write_handle_u32(h_dsv.pDrvPrivate, handle);
+            return;
+        }
     }
+    write_handle_u32(h_dsv.pDrvPrivate, 0);
 }
 
 unsafe extern "system" fn umd_destroy_depth_stencil_view(
@@ -3234,19 +3672,62 @@ unsafe extern "system" fn umd_create_shader_resource_view(
         return;
     };
     let desc = &*args;
-    let res_id = get_res(desc.hDrvResource).map_or(0, |r| r.host_res_id);
-    if res_id != 0 {
-        let handle = dev.alloc_handle();
-        let fmt = match DxgiFormat::from_u32(desc.Format).to_pipe_format() {
-            PipeFormat::None => PipeFormat::B8G8R8A8Unorm,
-            f => f,
-        };
-        dev.encoder
-            .create_sampler_view(handle, res_id, fmt, 0, 0, 0, 0, [0, 1, 2, 3]);
-        write_handle_u32(h_srv.pDrvPrivate, handle);
-    } else {
-        write_handle_u32(h_srv.pDrvPrivate, 0);
+    if let Some(res) = get_res(desc.hDrvResource) {
+        if res.host_res_id != 0 {
+            let handle = dev.alloc_handle();
+            let (fmt, swizzle) = resolve_view_pipe_format(desc.Format, res);
+            if desc.ResourceDimension == D3D10DDIRESOURCE_BUFFER {
+                let first_elem = desc.Data[0];
+                let num_elems = desc.Data[1].max(1);
+                let bpe = fmt.bytes_per_pixel().max(1);
+                let first_byte = first_elem.saturating_mul(bpe);
+                let last_byte = first_byte
+                    .saturating_add(num_elems.saturating_mul(bpe))
+                    .saturating_sub(1);
+                dev.encoder.create_buffer_sampler_view(
+                    handle,
+                    res.host_res_id,
+                    fmt,
+                    first_byte,
+                    last_byte,
+                    swizzle,
+                );
+            } else {
+                let first_level = desc.Data[0].min(res.mip_levels.saturating_sub(1));
+                let mip_count = if desc.Data[2] == 0 || desc.Data[2] == u32::MAX {
+                    res.mip_levels.saturating_sub(first_level).max(1)
+                } else {
+                    desc.Data[2]
+                };
+                let last_level = first_level
+                    .saturating_add(mip_count.saturating_sub(1))
+                    .min(res.mip_levels.saturating_sub(1));
+                let first_layer = desc.Data[1].min(res.array_size.saturating_sub(1));
+                let layer_count = if desc.Data[3] == 0 || desc.Data[3] == u32::MAX {
+                    res.array_size.saturating_sub(first_layer).max(1)
+                } else {
+                    desc.Data[3]
+                };
+                let last_layer = first_layer
+                    .saturating_add(layer_count.saturating_sub(1))
+                    .min(res.array_size.saturating_sub(1));
+                dev.encoder.create_sampler_view_with_target(
+                    handle,
+                    res.host_res_id,
+                    res.target,
+                    fmt,
+                    first_layer as u16,
+                    last_layer as u16,
+                    first_level as u8,
+                    last_level as u8,
+                    swizzle,
+                );
+            }
+            write_handle_u32(h_srv.pDrvPrivate, handle);
+            return;
+        }
     }
+    write_handle_u32(h_srv.pDrvPrivate, 0);
 }
 
 unsafe extern "system" fn umd_destroy_shader_resource_view(
@@ -3303,15 +3784,31 @@ unsafe extern "system" fn umd_create_element_layout(
         return;
     };
     let desc = &*args;
-    let mut elements = Vec::with_capacity(desc.NumElements as usize);
-    if !desc.pVertexElements.is_null() {
+    let mut elements = Vec::new();
+    if !desc.pVertexElements.is_null() && desc.NumElements > 0 {
+        let mut max_reg = 0usize;
+        for i in 0..(desc.NumElements as usize) {
+            let el = &*desc.pVertexElements.add(i);
+            max_reg = max_reg.max((el.InputRegister as usize).min(31));
+        }
+        let slot_count = (max_reg + 1).max(desc.NumElements as usize).min(32);
+        elements.resize(
+            slot_count,
+            VirglVertexElement {
+                src_offset: 0,
+                instance_divisor: 0,
+                vertex_buffer_index: 0,
+                src_format: PipeFormat::R32G32B32A32Float,
+            },
+        );
         for i in 0..(desc.NumElements as usize) {
             let el = &*desc.pVertexElements.add(i);
             let fmt = match DxgiFormat::from_u32(el.Format).to_pipe_format() {
                 PipeFormat::None => PipeFormat::R32G32B32A32Float,
                 f => f,
             };
-            elements.push(VirglVertexElement {
+            let reg_idx = (el.InputRegister as usize).min(slot_count - 1);
+            elements[reg_idx] = VirglVertexElement {
                 src_offset: el.AlignedByteOffset,
                 instance_divisor: if el.InputSlotClass == 1 {
                     el.InstanceDataStepRate
@@ -3320,7 +3817,7 @@ unsafe extern "system" fn umd_create_element_layout(
                 },
                 vertex_buffer_index: el.InputSlot,
                 src_format: fmt,
-            });
+            };
         }
     }
     let handle = dev.create_input_layout(&elements);
@@ -3871,6 +4368,7 @@ unsafe extern "system" fn umd_destroy_shader(
         if let Some(dev) = get_dev(h_dev) {
             dev.encoder.destroy_object(VirglObjectType::Shader, handle);
             dev.shaders.remove(&handle);
+            dev.shader_sampler_pairs.remove(&handle);
         }
         write_handle_u32(h_shader.pDrvPrivate, 0);
     }
@@ -3893,7 +4391,7 @@ unsafe fn set_constant_buffers_stage(
         let h = *buffers.add(i);
         let (res_id, len) = get_res(h).map_or((0, 0), |r| (r.host_res_id, r.width));
         dev.encoder
-            .set_uniform_buffer(stage, start_slot + i as u32, 0, len, res_id);
+            .set_uniform_buffer(stage, start_slot + i as u32 + 1, 0, len, res_id);
     }
 }
 
@@ -3983,6 +4481,17 @@ unsafe extern "system" fn umd_cs_set_shader_resources(
     set_shader_resources_stage(h_dev, PipeShaderType::Compute, start_slot, num_views, views);
 }
 
+fn pipe_shader_stage_idx(stage: PipeShaderType) -> usize {
+    match stage {
+        PipeShaderType::Vertex => 0,
+        PipeShaderType::Fragment => 1,
+        PipeShaderType::Geometry => 2,
+        PipeShaderType::TessCtrl => 3,
+        PipeShaderType::TessEval => 4,
+        PipeShaderType::Compute => 5,
+    }
+}
+
 unsafe fn set_samplers_stage(
     h_dev: D3D10DDI_HDEVICE,
     stage: PipeShaderType,
@@ -3996,10 +4505,17 @@ unsafe fn set_samplers_stage(
     if samplers.is_null() || num_samplers == 0 {
         return;
     }
+    let stage_idx = pipe_shader_stage_idx(stage);
     let mut handles = Vec::with_capacity(num_samplers as usize);
     for i in 0..(num_samplers as usize) {
-        handles.push(read_handle_u32((*samplers.add(i)).pDrvPrivate));
+        let h = read_handle_u32((*samplers.add(i)).pDrvPrivate);
+        handles.push(h);
+        let slot = (start_slot as usize).saturating_add(i);
+        if slot < 16 {
+            dev.bound_samplers[stage_idx][slot] = h;
+        }
     }
+    dev.samplers_dirty[stage_idx] = true;
     dev.encoder
         .bind_sampler_states(stage, start_slot, &handles);
 }
@@ -4039,53 +4555,55 @@ unsafe extern "system" fn umd_cs_set_samplers(
 
 unsafe extern "system" fn umd_vs_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D3D10DDI_HSHADER) {
     if let Some(dev) = get_dev(h_dev) {
-        dev.encoder
-            .bind_shader(read_handle_u32(h_shader.pDrvPrivate), PipeShaderType::Vertex);
+        let handle = read_handle_u32(h_shader.pDrvPrivate);
+        dev.active_shaders[0] = handle;
+        dev.samplers_dirty[0] = true;
+        dev.encoder.bind_shader(handle, PipeShaderType::Vertex);
     }
 }
 
 unsafe extern "system" fn umd_ps_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D3D10DDI_HSHADER) {
     if let Some(dev) = get_dev(h_dev) {
-        dev.encoder.bind_shader(
-            read_handle_u32(h_shader.pDrvPrivate),
-            PipeShaderType::Fragment,
-        );
+        let handle = read_handle_u32(h_shader.pDrvPrivate);
+        dev.active_shaders[1] = handle;
+        dev.samplers_dirty[1] = true;
+        dev.encoder.bind_shader(handle, PipeShaderType::Fragment);
     }
 }
 
 unsafe extern "system" fn umd_cs_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D3D10DDI_HSHADER) {
     if let Some(dev) = get_dev(h_dev) {
-        dev.encoder.bind_shader(
-            read_handle_u32(h_shader.pDrvPrivate),
-            PipeShaderType::Compute,
-        );
+        let handle = read_handle_u32(h_shader.pDrvPrivate);
+        dev.active_shaders[5] = handle;
+        dev.samplers_dirty[5] = true;
+        dev.encoder.bind_shader(handle, PipeShaderType::Compute);
     }
 }
 
 unsafe extern "system" fn umd_gs_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D3D10DDI_HSHADER) {
     if let Some(dev) = get_dev(h_dev) {
-        dev.encoder.bind_shader(
-            read_handle_u32(h_shader.pDrvPrivate),
-            PipeShaderType::Geometry,
-        );
+        let handle = read_handle_u32(h_shader.pDrvPrivate);
+        dev.active_shaders[2] = handle;
+        dev.samplers_dirty[2] = true;
+        dev.encoder.bind_shader(handle, PipeShaderType::Geometry);
     }
 }
 
 unsafe extern "system" fn umd_hs_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D3D10DDI_HSHADER) {
     if let Some(dev) = get_dev(h_dev) {
-        dev.encoder.bind_shader(
-            read_handle_u32(h_shader.pDrvPrivate),
-            PipeShaderType::TessCtrl,
-        );
+        let handle = read_handle_u32(h_shader.pDrvPrivate);
+        dev.active_shaders[3] = handle;
+        dev.samplers_dirty[3] = true;
+        dev.encoder.bind_shader(handle, PipeShaderType::TessCtrl);
     }
 }
 
 unsafe extern "system" fn umd_ds_set_shader(h_dev: D3D10DDI_HDEVICE, h_shader: D3D10DDI_HSHADER) {
     if let Some(dev) = get_dev(h_dev) {
-        dev.encoder.bind_shader(
-            read_handle_u32(h_shader.pDrvPrivate),
-            PipeShaderType::TessEval,
-        );
+        let handle = read_handle_u32(h_shader.pDrvPrivate);
+        dev.active_shaders[4] = handle;
+        dev.samplers_dirty[4] = true;
+        dev.encoder.bind_shader(handle, PipeShaderType::TessEval);
     }
 }
 
@@ -4187,6 +4705,7 @@ unsafe extern "system" fn umd_draw_indexed_instanced(
     start_inst: UINT,
 ) {
     if let Some(dev) = get_dev(h_dev) {
+        dev.sync_sampler_bindings();
         dev.encoder.draw_vbo(&VirglDrawVbo {
             start: start_idx,
             count: idx_per_inst,
@@ -4214,26 +4733,36 @@ unsafe extern "system" fn umd_ia_set_input_layout(
 
 unsafe extern "system" fn umd_ia_set_vertex_buffers(
     h_dev: D3D10DDI_HDEVICE,
-    _start_slot: UINT,
+    start_slot: UINT,
     num_buffers: UINT,
     buffers: *const D3D10DDI_HRESOURCE,
     strides: *const UINT,
     offsets: *const UINT,
 ) {
     if let Some(dev) = get_dev(h_dev) {
-        if buffers.is_null() || strides.is_null() || offsets.is_null() {
+        if buffers.is_null() || strides.is_null() || offsets.is_null() || num_buffers == 0 {
             return;
         }
-        let mut vbs = Vec::with_capacity(num_buffers as usize);
         for i in 0..(num_buffers as usize) {
-            let res_handle = get_res(*buffers.add(i)).map_or(0, |r| r.host_res_id);
-            vbs.push(VirglVertexBuffer {
-                stride: *strides.add(i),
-                offset: *offsets.add(i),
-                res_handle,
-            });
+            let slot = (start_slot as usize).saturating_add(i);
+            if slot < dev.bound_vbs.len() {
+                let res_handle = get_res(*buffers.add(i)).map_or(0, |r| r.host_res_id);
+                dev.bound_vbs[slot] = VirglVertexBuffer {
+                    stride: *strides.add(i),
+                    offset: *offsets.add(i),
+                    res_handle,
+                };
+            }
         }
-        dev.set_vertex_buffers(&vbs);
+        let end_slot = (start_slot as usize)
+            .saturating_add(num_buffers as usize)
+            .min(dev.bound_vbs.len());
+        if end_slot > dev.bound_vb_count {
+            dev.bound_vb_count = end_slot;
+        }
+        let count = dev.bound_vb_count;
+        let vbs_copy: Vec<VirglVertexBuffer> = dev.bound_vbs[..count].to_vec();
+        dev.set_vertex_buffers(&vbs_copy);
     }
 }
 
@@ -4266,7 +4795,7 @@ unsafe extern "system" fn umd_set_blend_state(
     h_dev: D3D10DDI_HDEVICE,
     h_blend: D3D10DDI_HBLENDSTATE,
     blend_factor: *const [f32; 4],
-    _sample_mask: UINT,
+    sample_mask: UINT,
 ) {
     if let Some(dev) = get_dev(h_dev) {
         dev.encoder.bind_object(
@@ -4276,6 +4805,7 @@ unsafe extern "system" fn umd_set_blend_state(
         if !blend_factor.is_null() {
             dev.encoder.set_blend_color(*blend_factor);
         }
+        dev.encoder.set_sample_mask(sample_mask);
     }
 }
 
@@ -4467,8 +4997,13 @@ unsafe fn set_constant_buffers_stage_11_1(
         } else {
             total_len.saturating_sub(byte_offset)
         };
-        dev.encoder
-            .set_uniform_buffer(stage, start_slot + i as u32, byte_offset, byte_len, res_id);
+        dev.encoder.set_uniform_buffer(
+            stage,
+            start_slot + i as u32 + 1,
+            byte_offset,
+            byte_len,
+            res_id,
+        );
     }
 }
 

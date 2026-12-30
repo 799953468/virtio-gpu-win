@@ -26,6 +26,7 @@ fn print_usage() {
     println!("  viogpu-ctl info [--emu]               Query live WDDM VirtIO-GPU 3D adapter (or emulator)");
     println!("  viogpu-ctl test-3d [--emu]            Run end-to-end 3D VirGL triangle + compute test");
     println!("  viogpu-ctl test-d3d11                 Run real Windows D3D11CreateDevice live hardware test");
+    println!("  viogpu-ctl test-render                Compile & draw real SM5 HLSL D2D/glyph pipeline on live GPU");
     println!("  viogpu-ctl bench-3d [seconds]         Sustain 64 MiB Dedicated VRAM + VirGL 3D load for Task Manager");
     println!("  viogpu-ctl dxbc-to-tgsi [file|sample] Translate DXBC SM4/SM5 bytecode to Gallium TGSI");
     println!("  viogpu-ctl disasm-virgl               Encode and disassemble a sample VirGL 3D stream");
@@ -292,6 +293,7 @@ fn main() -> ExitCode {
         "info" => cmd_info(use_emu),
         "test-3d" => cmd_test_3d(use_emu),
         "test-d3d11" => d3d11_live::run_live_d3d11_test(),
+        "test-render" => d3d11_live::run_live_d3d11_render_test(),
         "bench-3d" => {
             let secs = args
                 .get(2)

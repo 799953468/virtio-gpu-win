@@ -302,6 +302,25 @@ pub fn escape_create_resource_3d(
     height: u32,
     depth: u32,
 ) -> Result<u32, ViogpuStatus> {
+    escape_create_resource_3d_ex(
+        transport, ctx_id, target, format, bind, width, height, depth, 1, 0, 0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn escape_create_resource_3d_ex(
+    transport: &mut dyn EscapeTransport,
+    ctx_id: u32,
+    target: u32,
+    format: u32,
+    bind: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_size: u32,
+    last_level: u32,
+    nr_samples: u32,
+) -> Result<u32, ViogpuStatus> {
     let mut req = ViogpuEscapeCreateResource3d {
         header: ViogpuEscapeHeader::new(
             ViogpuEscapeOpcode::CreateResource3d,
@@ -314,9 +333,9 @@ pub fn escape_create_resource_3d(
         width,
         height,
         depth,
-        array_size: 1,
-        last_level: 0,
-        nr_samples: 0,
+        array_size: array_size.max(1),
+        last_level,
+        nr_samples: if nr_samples <= 1 { 0 } else { nr_samples },
         flags: 0,
         out_res_id: 0,
     };

@@ -91,8 +91,8 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             active_scanout_height: h,
             last_completed_fence: self.last_completed_fence,
             driver_version_major: 0,
-            driver_version_minor: 6,
-            driver_version_patch: 3,
+            driver_version_minor: 7,
+            driver_version_patch: 0,
             reserved: 0,
         };
         unsafe {

@@ -88,6 +88,7 @@ if ($Install) {
     & $CtlPath info
     & $CtlPath test-3d
     & $CtlPath test-d3d11
+    & $CtlPath test-render
     exit 0
 }
 
