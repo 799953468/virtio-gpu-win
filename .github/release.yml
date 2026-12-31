@@ -1,0 +1,36 @@
+changelog:
+  exclude:
+    labels:
+      - duplicate
+      - invalid
+      - wontfix
+  categories:
+    - title: "🎮 Direct3D 12 / 11 / 9 & Shader Compiler"
+      labels:
+        - area/d3d12
+        - area/d3d11
+        - area/d3d9
+        - area/shader-tgsi
+        - area/vulkan-venus
+    - title: "🖥️ WDDM 2.0 KMD, RDP & Desktop Composition"
+      labels:
+        - area/kmd
+        - area/rdp-dwm
+        - area/virgl-proto
+    - title: "✨ Features & Compatibility / 新功能与兼容适配"
+      labels:
+        - enhancement
+        - compat
+    - title: "🐛 Bug Fixes / 问题修复"
+      labels:
+        - bug
+    - title: "📦 ABI, Packaging & CI / ABI 与构建维护"
+      labels:
+        - area/abi-packaging
+        - area/ci-build
+    - title: "📚 Documentation / 文档"
+      labels:
+        - documentation
+    - title: "🧩 Other Changes / 其他变更"
+      labels:
+        - "*"

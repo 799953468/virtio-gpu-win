@@ -1,0 +1,186 @@
+name: Release
+
+# Build, verify WDDM ABI (x64 + x86 WoW64), package test-signed driver ZIP + SHA256,
+# and publish a Stable or Beta / Pre-release to GitHub Releases.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel (beta = pre-release, stable = latest release)
+        type: choice
+        required: true
+        default: beta
+        options:
+          - beta
+          - stable
+      tag:
+        description: Tag to release (e.g. v0.8.0-beta.1 or v0.8.0)
+        type: string
+        required: true
+      notes:
+        description: Optional custom release notes (prepended above auto-generated notes)
+        type: string
+        required: false
+        default: ''
+      overwrite_existing:
+        description: Allow re-uploading assets to an already existing GitHub Release
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish Windows Driver Package
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve and validate release tag
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_OVERWRITE: ${{ inputs.overwrite_existing }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stableRe = '^v(\d+)\.(\d+)\.(\d+)$'
+          $preRe = '^v(\d+)\.(\d+)\.(\d+)-([0-9A-Za-z]+([.-][0-9A-Za-z]+)*)$'
+
+          if ($env:EVENT_NAME -eq 'push') {
+            $tag = $env:REF_NAME.Trim()
+            if ($tag -match $stableRe) {
+              $isPre = 'false'
+              $title = "virtio-gpu-win $tag"
+            } elseif ($tag -match $preRe) {
+              $isPre = 'true'
+              $title = "virtio-gpu-win $tag (Pre-release)"
+            } else {
+              throw "Invalid tag '$tag'. Expected vX.Y.Z or vX.Y.Z-<prerelease>."
+            }
+          } else {
+            $tag = $env:INPUT_TAG.Trim()
+            if ($env:INPUT_CHANNEL -eq 'stable') {
+              if ($tag -notmatch $stableRe) { throw "Invalid stable tag '$tag'." }
+              $isPre = 'false'
+              $title = "virtio-gpu-win $tag"
+            } else {
+              if ($tag -notmatch $preRe) { throw "Invalid beta tag '$tag'." }
+              $isPre = 'true'
+              $title = "virtio-gpu-win $tag (Pre-release)"
+            }
+          }
+
+          $tagExists = 'false'
+          git rev-parse -q --verify "refs/tags/$tag" *> $null
+          if ($LASTEXITCODE -eq 0) { $tagExists = 'true' }
+          $targetSha = (git rev-parse HEAD).Trim()
+
+          $releaseExists = 'false'
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $releaseExists = 'true'
+            if ($env:INPUT_OVERWRITE -ne 'true') {
+              throw "Release '$tag' already exists. Set overwrite_existing=true to update assets."
+            }
+          }
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$isPre" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "release_title=$title" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag_exists=$tagExists" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "release_exists=$releaseExists" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "target_sha=$targetSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install Rust stable (x86_64 + i686 WoW64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+            ${{ runner.os }}-cargo-
+
+      - name: Cache local WDK NuGet package
+        uses: actions/cache@v4
+        with:
+          path: .wdk
+          key: ${{ runner.os }}-wdk-10.0.26100.6584
+
+      - name: Verify WDDM ABI, run tests, build & package signed driver
+        shell: pwsh
+        run: .\scripts\package-driver.ps1
+
+      - name: Archive driver package & compute SHA256
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipName = "virtio-gpu-win-$($env:TAG).zip"
+          Compress-Archive -Path ".\dist\viogpu3d\*" -DestinationPath ".\$zipName" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 ".\$zipName").Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Encoding ascii ".\$zipName.sha256"
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRE: ${{ steps.meta.outputs.is_prerelease }}
+          TITLE: ${{ steps.meta.outputs.release_title }}
+          TAG_EXISTS: ${{ steps.meta.outputs.tag_exists }}
+          RELEASE_EXISTS: ${{ steps.meta.outputs.release_exists }}
+          TARGET_SHA: ${{ steps.meta.outputs.target_sha }}
+          CUSTOM_NOTES: ${{ inputs.notes }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipName = "virtio-gpu-win-$($env:TAG).zip"
+          $shaName = "$zipName.sha256"
+
+          if ($env:RELEASE_EXISTS -eq 'true') {
+            gh release upload $env:TAG $zipName $shaName --clobber
+            exit 0
+          }
+
+          $argsList = @($env:TAG, $zipName, $shaName, '--title', $env:TITLE, '--generate-notes')
+          if ($env:IS_PRE -eq 'true') {
+            $argsList += @('--prerelease', '--latest=false')
+          } else {
+            $argsList += @('--prerelease=false')
+          }
+          if ($env:TAG_EXISTS -eq 'true') {
+            $argsList += '--verify-tag'
+          } else {
+            $argsList += @('--target', $env:TARGET_SHA)
+          }
+          if ($env:CUSTOM_NOTES -and $env:CUSTOM_NOTES.Trim().Length -gt 0) {
+            $argsList += @('--notes', $env:CUSTOM_NOTES.Trim())
+          }
+          gh release create @argsList

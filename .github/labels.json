@@ -1,0 +1,167 @@
+[
+  {
+    "name": "bug",
+    "color": "d73a4a",
+    "description": "Something isn't working / 功能异常、渲染错误、黑屏或 BSOD/TDR"
+  },
+  {
+    "name": "enhancement",
+    "color": "a2eeef",
+    "description": "New feature or request / 新功能、DDI 扩展或性能改进"
+  },
+  {
+    "name": "compat",
+    "color": "f9d0c4",
+    "description": "App, game, QEMU/virglrenderer, or Windows build compatibility / 应用与宿主兼容"
+  },
+  {
+    "name": "documentation",
+    "color": "0075ca",
+    "description": "Improvements or additions to documentation / 文档完善"
+  },
+  {
+    "name": "question",
+    "color": "d876e3",
+    "description": "Usage question or troubleshooting / 使用咨询或排查"
+  },
+  {
+    "name": "needs-triage",
+    "color": "ededed",
+    "description": "Awaiting maintainer review and triage / 待维护者分诊"
+  },
+  {
+    "name": "needs-more-info",
+    "color": "fbca04",
+    "description": "Missing logs, viogpu-ctl info, or repro steps / 缺少诊断信息或复现步骤"
+  },
+  {
+    "name": "stale",
+    "color": "cccccc",
+    "description": "No recent activity / 长期无响应"
+  },
+  {
+    "name": "pinned",
+    "color": "0e8a16",
+    "description": "Exempt from stale auto-close / 长期跟踪，免于自动关闭"
+  },
+  {
+    "name": "duplicate",
+    "color": "cfd3d7",
+    "description": "This issue or pull request already exists / 重复提交"
+  },
+  {
+    "name": "invalid",
+    "color": "e4e669",
+    "description": "This doesn't seem right / 无效反馈"
+  },
+  {
+    "name": "wontfix",
+    "color": "ffffff",
+    "description": "This will not be worked on / 暂不计划支持或修复"
+  },
+  {
+    "name": "help wanted",
+    "color": "008672",
+    "description": "Extra attention or community PR welcome / 欢迎社区贡献"
+  },
+  {
+    "name": "good first issue",
+    "color": "7057ff",
+    "description": "Good for newcomers / 适合新手参与"
+  },
+  {
+    "name": "area/kmd",
+    "color": "b60205",
+    "description": "Ring 0 WDDM 2.0 kernel miniport driver (viogpu3d.sys) / 内核驱动"
+  },
+  {
+    "name": "area/d3d12",
+    "color": "5319e7",
+    "description": "Direct3D 12 UMD (OpenAdapter12, FL 11.1) / D3D12 用户态驱动"
+  },
+  {
+    "name": "area/d3d11",
+    "color": "1d76db",
+    "description": "Direct3D 11 / DXGI 1.4 UMD (OpenAdapter10_2) / D3D11 用户态驱动"
+  },
+  {
+    "name": "area/d3d9",
+    "color": "0052cc",
+    "description": "Direct3D 9Ex UMD & DX9-to-TGSI / D3D9 用户态驱动"
+  },
+  {
+    "name": "area/shader-tgsi",
+    "color": "d93f0b",
+    "description": "DXBC SM4/SM5/SM5.1 & DX9 to Gallium TGSI compiler / 着色器编译"
+  },
+  {
+    "name": "area/virgl-proto",
+    "color": "006b75",
+    "description": "VirtIO-GPU protocol, VirGL encoder/decoder, and emulator / 协议与仿真器"
+  },
+  {
+    "name": "area/vulkan-venus",
+    "color": "2cbe4e",
+    "description": "Vulkan Venus ICD & host-visible blob resources / Vulkan 驱动"
+  },
+  {
+    "name": "area/rdp-dwm",
+    "color": "fbca04",
+    "description": "RDP acceleration, DWM composition, IME, and failsafe guard / RDP 与桌面合成"
+  },
+  {
+    "name": "area/abi-packaging",
+    "color": "c5def5",
+    "description": "wddm-sys C-ABI parity, INF, catalog signing, and WoW64 / ABI 与打包签名"
+  },
+  {
+    "name": "area/ci-build",
+    "color": "bfd4f2",
+    "description": "GitHub Actions, helper bots, scripts, and tooling / CI 与脚本"
+  },
+  {
+    "name": "os/win11",
+    "color": "0078d4",
+    "description": "Windows 11 guest specific behavior / Windows 11 客户机"
+  },
+  {
+    "name": "os/win10",
+    "color": "38bdf8",
+    "description": "Windows 10 / Server guest specific behavior / Windows 10 客户机"
+  },
+  {
+    "name": "host/qemu-linux",
+    "color": "ff7a00",
+    "description": "Linux QEMU/KVM + virglrenderer host / Linux QEMU 宿主机"
+  },
+  {
+    "name": "host/qemu-macos",
+    "color": "8b5cf6",
+    "description": "macOS / UTM / Apple Silicon QEMU host / macOS 宿主机"
+  },
+  {
+    "name": "size/XS",
+    "color": "3cbf00",
+    "description": "Pull request with fewer than 20 changed lines"
+  },
+  {
+    "name": "size/S",
+    "color": "5d9801",
+    "description": "Pull request with 20-99 changed lines"
+  },
+  {
+    "name": "size/M",
+    "color": "7f7203",
+    "description": "Pull request with 100-399 changed lines"
+  },
+  {
+    "name": "size/L",
+    "color": "a14c05",
+    "description": "Pull request with 400-999 changed lines"
+  },
+  {
+    "name": "size/XL",
+    "color": "c32607",
+    "description": "Pull request with 1000+ changed lines"
+  }
+]

@@ -19,10 +19,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust stable (x86_64-pc-windows-msvc)
+      - name: Install Rust stable (x86_64 + i686 WoW64)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
 
       - name: Cache Cargo registry and target
         uses: actions/cache@v4
@@ -58,3 +58,20 @@ jobs:
           .\dist\viogpu3d\viogpu-ctl.exe test-3d --emu
           .\dist\viogpu3d\viogpu-ctl.exe dxbc-to-tgsi sample
           .\dist\viogpu3d\viogpu-ctl.exe disasm-virgl
+
+      - name: Run GitHub bot & label-sync unit tests
+        shell: pwsh
+        run: python -m unittest discover -s .github/scripts -p "test_*.py" -v
+
+      - name: Package test driver bundle artifact
+        shell: pwsh
+        run: |
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          Compress-Archive -Path ".\dist\viogpu3d\*" -DestinationPath ".\virtio-gpu-win-$shortSha.zip" -Force
+
+      - name: Upload driver package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtio-gpu-win-${{ github.sha }}
+          path: virtio-gpu-win-*.zip
+          retention-days: 14

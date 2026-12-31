@@ -19,6 +19,14 @@
 *.dmp
 *.tmp
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Local agent / assistant metadata
+/.agents/
+/.serena/
+
 # IDE & OS files
 /.idea/
 /.vscode/
