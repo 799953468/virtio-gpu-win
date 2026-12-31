@@ -881,3 +881,388 @@ fn test_wddm_in_flight_fence_tracking_and_preemption_detach_under_escape_traffic
         stats.dma_alloc_count, stats.dma_free_count
     );
 }
+
+#[test]
+fn test_controlq_backpressure_headroom_and_passive_backing_attach() {
+    use virtio_gpu_device::VirtioHardwareBus;
+    let bus = QemuVirtioGpuBus::new();
+    let bus_obs = bus.clone();
+    {
+        let mut gpu = VirtioGpuDevice::init(bus).expect("init device");
+
+        // Backpressure threshold must strictly reserve headroom below full queue capacity
+        // (e.g. 24 out of 32 max 2-desc commands on a 64-entry controlq) so DISPATCH_LEVEL
+        // WDDM submissions and DPC scanout flips never hit RingFull.
+        let threshold = gpu.max_in_flight_threshold();
+        assert!(threshold >= 4, "threshold too small: {threshold}");
+        assert!(
+            gpu.controlq_backpressure_fence().is_none(),
+            "idle controlq should not signal backpressure"
+        );
+
+        let ctx_id = gpu
+            .create_context(capset::VIRGL2, "passive-backing-test")
+            .expect("create_context");
+        let res_id = gpu
+            .create_resource_3d(ctx_id, 2, 1, 0x0A, 128, 128, 1, 1, 0, 0, 0)
+            .expect("create_resource_3d");
+        let needed = gpu
+            .resource_backing_needed(res_id)
+            .expect("new 3D resource should need backing");
+        assert_eq!(needed, 128 * 128 * 4);
+
+        // Simulate KMD PASSIVE_LEVEL allocation outside adapter.lock and attach via attach_prebuilt_backing.
+        let chunk = gpu.bus.alloc_dma(needed).expect("alloc chunk");
+        let unused = gpu
+            .attach_prebuilt_backing(res_id, vec![chunk])
+            .expect("attach prebuilt backing");
+        assert!(unused.is_empty());
+        assert!(gpu.resource_backing_needed(res_id).is_none());
+
+        // Second concurrent attach must cleanly return the redundant chunk for caller cleanup.
+        let dup_chunk = gpu.bus.alloc_dma(needed).expect("alloc dup chunk");
+        let returned = gpu
+            .attach_prebuilt_backing(res_id, vec![dup_chunk])
+            .expect("concurrent attach returns redundant chunks");
+        assert_eq!(returned.len(), 1);
+        for c in returned {
+            gpu.bus.free_dma(c);
+        }
+
+        // Verify FlushScanout escape completes cleanly using the async batched path.
+        let mut flush_req = viogpu_abi::ViogpuEscapeFlushScanout {
+            header: viogpu_abi::ViogpuEscapeHeader::new(
+                viogpu_abi::ViogpuEscapeOpcode::FlushScanout,
+                core::mem::size_of::<viogpu_abi::ViogpuEscapeFlushScanout>() as u32,
+            ),
+            scanout_id: 0,
+            res_id,
+            rect: virtio_gpu_proto::gpu::VirtioGpuRect {
+                x: 0,
+                y: 0,
+                width: 128,
+                height: 128,
+            },
+        };
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                (&mut flush_req as *mut viogpu_abi::ViogpuEscapeFlushScanout) as *mut u8,
+                core::mem::size_of::<viogpu_abi::ViogpuEscapeFlushScanout>(),
+            )
+        };
+        assert_eq!(gpu.handle_escape(bytes), viogpu_abi::ViogpuStatus::Ok);
+
+        gpu.destroy_resource(res_id).expect("destroy resource");
+        gpu.destroy_context(ctx_id).expect("destroy context");
+        let _ = gpu.drain_completed_queues();
+    }
+
+    let stats = bus_obs.stats();
+    assert_eq!(
+        stats.dma_alloc_count, stats.dma_free_count,
+        "DMA leak detected! alloc={} free={}",
+        stats.dma_alloc_count, stats.dma_free_count
+    );
+}
+
+#[test]
+fn test_full_e2e_d3d12_open_adapter_to_kmd_to_qemu_virgl_clear_and_readback() {
+    use core::mem::size_of;
+    use std::cell::RefCell;
+    use viogpu3d_umd::d3d12_umd::open_adapter_12;
+    use viogpu3d_umd::transport::EscapeTransport;
+    use wddm_sys::d3d12_umd::*;
+    use wddm_sys::nt::{HANDLE, HRESULT, PVOID, S_OK, UINT};
+    use wddm_sys::umd::{D3DDDICB_ESCAPE, D3DDDI_DEVICECALLBACKS, DXGI_SAMPLE_DESC};
+
+    thread_local! {
+        static EMU_ESC: RefCell<Option<EmulatedKmdTransport>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn emu_escape_cb(
+        _h_dev: HANDLE,
+        p_esc: *const D3DDDICB_ESCAPE,
+    ) -> HRESULT {
+        if p_esc.is_null() || (*p_esc).pPrivateDriverData.is_null() {
+            return -1;
+        }
+        let slice = core::slice::from_raw_parts_mut(
+            (*p_esc).pPrivateDriverData as *mut u8,
+            (*p_esc).PrivateDriverDataSize as usize,
+        );
+        EMU_ESC.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            if let Some(t) = opt.as_mut() {
+                if t.escape(slice).is_ok() {
+                    return S_OK;
+                }
+            }
+            -1
+        })
+    }
+
+    let (kmd_transport, emu_bus) = EmulatedKmdTransport::new();
+    EMU_ESC.with(|cell| *cell.borrow_mut() = Some(kmd_transport));
+
+    unsafe {
+        let mut adapter_funcs: D3D12DDI_ADAPTERFUNCS = core::mem::zeroed();
+        let mut open_args = D3D12DDIARG_OPENADAPTER {
+            hRTAdapter: D3D12DDI_HRTADAPTER {
+                handle: 0x200usize as PVOID,
+            },
+            hAdapter: D3D12DDI_HADAPTER::default(),
+            pAdapterCallbacks: core::ptr::null(),
+            pAdapterFuncs: &mut adapter_funcs,
+        };
+        assert_eq!(open_adapter_12(&mut open_args), S_OK);
+
+        let fill_tbl = adapter_funcs.pfnFillDDITable.unwrap();
+        let mut dev_funcs: D3D12DDI_DEVICE_FUNCS_CORE_0003 = core::mem::zeroed();
+        let mut cl_funcs: D3D12DDI_COMMAND_LIST_FUNCS_3D_0003 = core::mem::zeroed();
+        let mut cq_funcs: D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 = core::mem::zeroed();
+        assert_eq!(
+            fill_tbl(
+                open_args.hAdapter,
+                D3D12DDI_TABLE_TYPE_DEVICE_CORE,
+                (&mut dev_funcs as *mut _) as PVOID,
+                size_of::<D3D12DDI_DEVICE_FUNCS_CORE_0003>(),
+                0,
+                D3D12DDI_HRTTABLE::default(),
+            ),
+            S_OK
+        );
+        assert_eq!(
+            fill_tbl(
+                open_args.hAdapter,
+                D3D12DDI_TABLE_TYPE_COMMAND_LIST_3D,
+                (&mut cl_funcs as *mut _) as PVOID,
+                size_of::<D3D12DDI_COMMAND_LIST_FUNCS_3D_0003>(),
+                0,
+                D3D12DDI_HRTTABLE::default(),
+            ),
+            S_OK
+        );
+        assert_eq!(
+            fill_tbl(
+                open_args.hAdapter,
+                D3D12DDI_TABLE_TYPE_COMMAND_QUEUE_3D,
+                (&mut cq_funcs as *mut _) as PVOID,
+                size_of::<D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001>(),
+                0,
+                D3D12DDI_HRTTABLE::default(),
+            ),
+            S_OK
+        );
+
+        let mut kt_cbs: D3DDDI_DEVICECALLBACKS = core::mem::zeroed();
+        kt_cbs.pfnEscapeCb = Some(emu_escape_cb);
+        let mut dev_slot: PVOID = core::ptr::null_mut();
+        let h_dev = D3D12DDI_HDEVICE {
+            pDrvPrivate: (&mut dev_slot as *mut _) as PVOID,
+        };
+        let create_dev = D3D12DDIARG_CREATEDEVICE_0003 {
+            hRTDevice: D3D12DDI_HRTDEVICE {
+                handle: 0x100usize as PVOID,
+            },
+            Interface: D3D12DDI_INTERFACE_VERSION,
+            Version: D3D12DDI_BUILD_VERSION,
+            pKTCallbacks: &kt_cbs,
+            hDrvDevice: h_dev,
+            p12UMCallbacks: core::ptr::null(),
+            Flags: 0,
+        };
+        assert_eq!(
+            (adapter_funcs.pfnCreateDevice.unwrap())(open_args.hAdapter, &create_dev),
+            S_OK
+        );
+
+        let create_heap_res: unsafe extern "system" fn(
+            D3D12DDI_HDEVICE,
+            *const D3D12DDIARG_CREATEHEAP_0001,
+            D3D12DDI_HHEAP,
+            D3D12DDI_HRTRESOURCE,
+            *const D3D12DDIARG_CREATERESOURCE_0003,
+            *const D3D12DDI_CLEAR_VALUES,
+            D3D12DDI_HRESOURCE,
+        ) -> HRESULT = core::mem::transmute(dev_funcs.pfnCreateHeapAndResource);
+        let destroy_heap_res: unsafe extern "system" fn(
+            D3D12DDI_HDEVICE,
+            D3D12DDI_HHEAP,
+            D3D12DDI_HRESOURCE,
+        ) = core::mem::transmute(dev_funcs.pfnDestroyHeapAndResource);
+        let create_dh: unsafe extern "system" fn(
+            D3D12DDI_HDEVICE,
+            *const D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001,
+            D3D12DDI_HDESCRIPTORHEAP,
+        ) -> HRESULT = core::mem::transmute(dev_funcs.pfnCreateDescriptorHeap);
+        let destroy_dh: unsafe extern "system" fn(D3D12DDI_HDEVICE, D3D12DDI_HDESCRIPTORHEAP) =
+            core::mem::transmute(dev_funcs.pfnDestroyDescriptorHeap);
+        let get_cpu_start: unsafe extern "system" fn(
+            D3D12DDI_HDEVICE,
+            D3D12DDI_HDESCRIPTORHEAP,
+        ) -> D3D12DDI_CPU_DESCRIPTOR_HANDLE =
+            core::mem::transmute(dev_funcs.pfnGetCPUDescriptorHandleForHeapStart);
+        let create_rtv: unsafe extern "system" fn(
+            D3D12DDI_HDEVICE,
+            *const D3D12DDIARG_CREATE_RENDER_TARGET_VIEW_0002,
+            D3D12DDI_CPU_DESCRIPTOR_HANDLE,
+        ) = core::mem::transmute(dev_funcs.pfnCreateRenderTargetView);
+        let create_cq: unsafe extern "system" fn(
+            D3D12DDI_HDEVICE,
+            *const D3D12DDIARG_CREATECOMMANDQUEUE_0001,
+        ) -> HRESULT = core::mem::transmute(dev_funcs.pfnCreateCommandQueue);
+        let destroy_cq: unsafe extern "system" fn(D3D12DDI_HDEVICE, D3D12DDI_HCOMMANDQUEUE) =
+            core::mem::transmute(dev_funcs.pfnDestroyCommandQueue);
+        let create_cl: unsafe extern "system" fn(
+            D3D12DDI_HDEVICE,
+            *const D3D12DDIARG_CREATE_COMMAND_LIST_0001,
+        ) -> HRESULT = core::mem::transmute(dev_funcs.pfnCreateCommandList);
+        let destroy_cl: unsafe extern "system" fn(D3D12DDI_HDEVICE, D3D12DDI_HCOMMANDLIST) =
+            core::mem::transmute(dev_funcs.pfnDestroyCommandList);
+        let clear_rtv: unsafe extern "system" fn(
+            D3D12DDI_HCOMMANDLIST,
+            D3D12DDI_CPU_DESCRIPTOR_HANDLE,
+            *const [f32; 4],
+            UINT,
+            *const wddm_sys::nt::RECT,
+        ) = core::mem::transmute(cl_funcs.pfnClearRenderTargetView);
+        let close_cl: unsafe extern "system" fn(D3D12DDI_HCOMMANDLIST) =
+            core::mem::transmute(cl_funcs.pfnCloseCommandList);
+        let exec_cls: unsafe extern "system" fn(
+            D3D12DDI_HCOMMANDQUEUE,
+            UINT,
+            *const D3D12DDI_HCOMMANDLIST,
+        ) = core::mem::transmute(cq_funcs.pfnExecuteCommandLists);
+
+        let mut rt_heap_slot: PVOID = core::ptr::null_mut();
+        let mut rt_res_slot: PVOID = core::ptr::null_mut();
+        let h_rt_heap = D3D12DDI_HHEAP {
+            pDrvPrivate: (&mut rt_heap_slot as *mut _) as PVOID,
+        };
+        let h_rt_res = D3D12DDI_HRESOURCE {
+            pDrvPrivate: (&mut rt_res_slot as *mut _) as PVOID,
+        };
+        let heap_desc = D3D12DDIARG_CREATEHEAP_0001 {
+            ByteSize: 65536,
+            Alignment: 65536,
+            MemoryPool: D3D12DDI_MEMORY_POOL_L1,
+            CPUPageProperty: D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            Flags: 0,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+        };
+        let res_desc = D3D12DDIARG_CREATERESOURCE_0003 {
+            ReuseBufferGPUVA: D3D12DDIARG_BUFFER_PLACEMENT::default(),
+            ResourceType: D3D12DDI_RT_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DxgiFormat::R8G8B8A8Unorm as u32,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12DDI_TL_UNDEFINED,
+            Flags: D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET,
+            InitialResourceState: 0,
+            pRowMajorLayout: core::ptr::null(),
+        };
+        assert_eq!(
+            create_heap_res(
+                h_dev,
+                &heap_desc,
+                h_rt_heap,
+                D3D12DDI_HRTRESOURCE::default(),
+                &res_desc,
+                core::ptr::null(),
+                h_rt_res,
+            ),
+            S_OK
+        );
+
+        let mut dh_slot: PVOID = core::ptr::null_mut();
+        let h_dh = D3D12DDI_HDESCRIPTORHEAP {
+            pDrvPrivate: (&mut dh_slot as *mut _) as PVOID,
+        };
+        let dh_desc = D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001 {
+            Type: D3D12DDI_DESCRIPTOR_HEAP_TYPE_RTV,
+            NumDescriptors: 1,
+            Flags: 0,
+            NodeMask: 1,
+        };
+        assert_eq!(create_dh(h_dev, &dh_desc, h_dh), S_OK);
+        let rtv_h = get_cpu_start(h_dev, h_dh);
+        let rtv_desc = D3D12DDIARG_CREATE_RENDER_TARGET_VIEW_0002 {
+            hDrvResource: h_rt_res,
+            Format: DxgiFormat::R8G8B8A8Unorm as u32,
+            ResourceDimension: D3D12DDI_RD_TEXTURE2D,
+            u: D3D12DDIARG_CREATE_RENDER_TARGET_VIEW_0002_UNION {
+                Tex2D: D3D12DDIARG_TEX2D_RENDER_TARGET_VIEW_0002 {
+                    MipSlice: 0,
+                    FirstArraySlice: 0,
+                    ArraySize: 1,
+                    PlaneSlice: 0,
+                },
+            },
+        };
+        create_rtv(h_dev, &rtv_desc, rtv_h);
+
+        let mut cq_slot: PVOID = core::ptr::null_mut();
+        let h_cq = D3D12DDI_HCOMMANDQUEUE {
+            pDrvPrivate: (&mut cq_slot as *mut _) as PVOID,
+        };
+        let cq_args = D3D12DDIARG_CREATECOMMANDQUEUE_0001 {
+            hDrvCommandQueue: h_cq,
+            hRTCommandQueue: D3D12DDI_HRTCOMMANDQUEUE::default(),
+            QueueFlags: 1,
+            NodeMask: 1,
+        };
+        assert_eq!(create_cq(h_dev, &cq_args), S_OK);
+
+        let mut cl_slot: PVOID = core::ptr::null_mut();
+        let h_cl = D3D12DDI_HCOMMANDLIST {
+            pDrvPrivate: (&mut cl_slot as *mut _) as PVOID,
+        };
+        let cl_args = D3D12DDIARG_CREATE_COMMAND_LIST_0001 {
+            hDrvCommandList: h_cl,
+            hRTCommandList: D3D12DDI_HRTCOMMANDLIST::default(),
+            hDrvCommandAllocator: D3D12DDI_HCOMMANDALLOCATOR::default(),
+            Type: 0,
+            QueueFlags: 1,
+            ID: 1,
+            CommandListFlags: 0,
+            NodeMask: 1,
+        };
+        assert_eq!(create_cl(h_dev, &cl_args), S_OK);
+
+        let rgba = [0.25f32, 0.5f32, 0.75f32, 1.0f32];
+        clear_rtv(h_cl, rtv_h, &rgba, 0, core::ptr::null());
+        close_cl(h_cl);
+        let cls = [h_cl];
+        exec_cls(h_cq, 1, cls.as_ptr());
+
+        let stats = emu_bus.stats();
+        assert!(stats.contexts_created >= 1, "expected >=1 VirGL2 contexts created");
+        assert!(stats.resources_created_3d >= 1, "expected >=1 3D RT resources created");
+        assert!(stats.submit_3d_calls >= 1, "expected >=1 VirGL Submit3d calls");
+        assert!(stats.virgl_packets_decoded >= 1, "expected decoded VirGL packets");
+        assert!(
+            stats.virgl_clears.contains(&[0.25, 0.5, 0.75, 1.0]),
+            "expected decoded CLEAR color [0.25, 0.5, 0.75, 1.0], got {:?}",
+            stats.virgl_clears
+        );
+
+        destroy_cl(h_dev, h_cl);
+        destroy_cq(h_dev, h_cq);
+        destroy_dh(h_dev, h_dh);
+        destroy_heap_res(h_dev, h_rt_heap, h_rt_res);
+        (adapter_funcs.pfnDestroyDevice.unwrap())(h_dev);
+        assert_eq!((adapter_funcs.pfnCloseAdapter.unwrap())(open_args.hAdapter), S_OK);
+    }
+
+    EMU_ESC.with(|cell| *cell.borrow_mut() = None);
+    let final_stats = emu_bus.stats();
+    assert_eq!(
+        final_stats.dma_alloc_count, final_stats.dma_free_count,
+        "D3D12 E2E DMA leak detected! alloc={} free={}",
+        final_stats.dma_alloc_count, final_stats.dma_free_count
+    );
+}

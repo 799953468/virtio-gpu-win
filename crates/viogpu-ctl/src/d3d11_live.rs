@@ -244,12 +244,12 @@ pub fn run_live_d3d11_test() -> ExitCode {
         let mut context: *mut c_void = core::ptr::null_mut();
         let mut chosen_level = 0u32;
 
-        println!("\nCalling Windows D3D11CreateDevice (requesting Feature Level 11.1 / WDDM 2.0) on live VirtIO-GPU 3D adapter...");
+        println!("\nCalling Windows D3D11CreateDevice (BGRA_SUPPORT, Feature Level 11.1 / WDDM 2.0) on live VirtIO-GPU 3D adapter...");
         let hr = create_device(
             target_adapter,
             0, // D3D_DRIVER_TYPE_UNKNOWN
             core::ptr::null_mut(),
-            0,
+            0x20, // D3D11_CREATE_DEVICE_BGRA_SUPPORT (required by DWM, Direct2D, and ANGLE)
             levels.as_ptr(),
             levels.len() as u32,
             7, // D3D11_SDK_VERSION
@@ -267,6 +267,32 @@ pub fn run_live_d3d11_test() -> ExitCode {
             "PASS: D3D11CreateDevice succeeded! FeatureLevel=0x{:04X} (via viogpu3d_umd.dll -> viogpu3d.sys)",
             chosen_level
         );
+
+        // Verify mandatory FL11 4x MSAA support (required by Chromium/Edge ANGLE + Skia) via
+        // ID3D11Device::CheckFormatSupport [29] and CheckMultisampleQualityLevels [30].
+        let check_format_support: unsafe extern "system" fn(*mut c_void, u32, *mut u32) -> HRESULT =
+            core::mem::transmute(*com_vtbl(device).add(29));
+        let check_msaa_levels: unsafe extern "system" fn(*mut c_void, u32, u32, *mut u32) -> HRESULT =
+            core::mem::transmute(*com_vtbl(device).add(30));
+        const D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET: u32 = 0x0001_0000;
+        for &(fmt, label) in &[(87u32, "B8G8R8A8_UNORM"), (45u32, "D24_UNORM_S8_UINT")] {
+            let mut sup = 0u32;
+            let mut q4 = 0u32;
+            let fhr = check_format_support(device, fmt, &mut sup);
+            let qhr = check_msaa_levels(device, fmt, 4, &mut q4);
+            if fhr != S_OK || qhr != S_OK || (sup & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) == 0 || q4 == 0 {
+                eprintln!(
+                    "FAIL: MSAA4 check failed for {label} (fmt={fmt}): fhr=0x{:08X} sup=0x{:08X} qhr=0x{:08X} q4={q4}",
+                    fhr as u32, sup, qhr as u32
+                );
+                com_release(context);
+                com_release(device);
+                com_release(target_adapter);
+                com_release(factory);
+                return ExitCode::FAILURE;
+            }
+            println!("PASS: {label} CheckFormatSupport=0x{sup:08X}, MSAA4 quality_levels={q4}");
+        }
 
         // ID3D11Device vtable methods: [3] CreateBuffer, [5] CreateTexture2D, [9] CreateRenderTargetView
         let create_buffer: unsafe extern "system" fn(

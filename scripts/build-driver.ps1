@@ -82,7 +82,7 @@ try {
     }
 
     $umdExports = cmd /c "call `"$VcVars`" >nul && dumpbin /exports `"$UmdDst`"" | Out-String
-    foreach ($sym in @("OpenAdapter10_2", "OpenAdapter", "vk_icdNegotiateLoaderICDInterfaceVersion", "vk_icdGetInstanceProcAddr")) {
+    foreach ($sym in @("OpenAdapter10_2", "OpenAdapter12", "OpenAdapter", "vk_icdNegotiateLoaderICDInterfaceVersion", "vk_icdGetInstanceProcAddr")) {
         if ($umdExports -notmatch "(?m)\b$sym\b") {
             throw "viogpu3d_umd.dll missing required export: $sym"
         }
@@ -99,7 +99,7 @@ try {
     }
 
     $umd32Exports = cmd /c "call `"$VcVars`" >nul && dumpbin /exports `"$Umd32Dst`"" | Out-String
-    foreach ($sym in @("OpenAdapter10_2", "OpenAdapter", "vk_icdNegotiateLoaderICDInterfaceVersion", "vk_icdGetInstanceProcAddr")) {
+    foreach ($sym in @("OpenAdapter10_2", "OpenAdapter12", "OpenAdapter", "vk_icdNegotiateLoaderICDInterfaceVersion", "vk_icdGetInstanceProcAddr")) {
         if ($umd32Exports -notmatch "(?m)\s+$sym(\s|$)") {
             throw "viogpu3d_umd32.dll missing required undecorated x86 export: $sym"
         }

@@ -128,6 +128,17 @@ pub struct TranslatedShader {
     /// D3D11 enables clip planes per shader output rather than in `D3D11_RASTERIZER_DESC`, so
     /// `UmdDevice` reflects this mask into `VIRGL_OBJ_RS_S3_CLIP_PLANE_ENABLE`.
     pub clip_dist_mask: u8,
+    /// Compute shader thread-group shared memory (`DCL_TGSM_*`) size in bytes. Passed as
+    /// `req_local_mem` in `VIRGL_OBJECT_SHADER` so `virglrenderer` emits `shared uint values[N]`.
+    pub req_local_mem: u32,
+    /// Compute shader fixed workgroup size (`[x, y, z]`) from `DCL_THREAD_GROUP`.
+    pub cs_block_size: [u32; 3],
+    /// Declared `(register_space, shader_register, tgsi_slot)` mappings for CBVs, SRVs,
+    /// Samplers, and UAVs (populated for both SM 5.0 `space=0` and SM 5.1 multi-space shaders).
+    pub cbv_bindings: Vec<(u32, u32, u32)>,
+    pub srv_bindings: Vec<(u32, u32, u32)>,
+    pub sampler_bindings: Vec<(u32, u32, u32)>,
+    pub uav_bindings: Vec<(u32, u32, u32)>,
 }
 
 /// DXBC SM4/SM5 Program Types (`D3D10_SB_TOKENIZED_PROGRAM_TYPE`).
@@ -299,6 +310,25 @@ pub mod sm_opcode {
     pub const STORE_RAW: u32 = 166;
     pub const LD_STRUCTURED: u32 = 167;
     pub const STORE_STRUCTURED: u32 = 168;
+    pub const ATOMIC_AND: u32 = 169;
+    pub const ATOMIC_OR: u32 = 170;
+    pub const ATOMIC_XOR: u32 = 171;
+    pub const ATOMIC_CMP_STORE: u32 = 172;
+    pub const ATOMIC_IADD: u32 = 173;
+    pub const ATOMIC_IMAX: u32 = 174;
+    pub const ATOMIC_IMIN: u32 = 175;
+    pub const ATOMIC_UMAX: u32 = 176;
+    pub const ATOMIC_UMIN: u32 = 177;
+    pub const IMM_ATOMIC_IADD: u32 = 180;
+    pub const IMM_ATOMIC_AND: u32 = 181;
+    pub const IMM_ATOMIC_OR: u32 = 182;
+    pub const IMM_ATOMIC_XOR: u32 = 183;
+    pub const IMM_ATOMIC_EXCH: u32 = 184;
+    pub const IMM_ATOMIC_CMP_EXCH: u32 = 185;
+    pub const IMM_ATOMIC_IMAX: u32 = 186;
+    pub const IMM_ATOMIC_IMIN: u32 = 187;
+    pub const IMM_ATOMIC_UMAX: u32 = 188;
+    pub const IMM_ATOMIC_UMIN: u32 = 189;
 }
 
 /// Selected SM4/SM5 operand register types (`D3D10_SB_OPERAND_TYPE`).
@@ -522,6 +552,7 @@ enum ResTarget {
     Cube,
     Tex1dArray,
     Tex2dArray,
+    Tex2dMsArray,
     CubeArray,
 }
 
@@ -536,6 +567,7 @@ impl ResTarget {
             6 => Self::Cube,
             7 => Self::Tex1dArray,
             8 => Self::Tex2dArray,
+            9 => Self::Tex2dMsArray,
             10 => Self::CubeArray,
             _ => Self::Tex2d,
         }
@@ -551,6 +583,7 @@ impl ResTarget {
             Self::Cube => "CUBE",
             Self::Tex1dArray => "1D_ARRAY",
             Self::Tex2dArray => "2D_ARRAY",
+            Self::Tex2dMsArray => "2D_ARRAY_MSAA",
             Self::CubeArray => "CUBEARRAY",
         }
     }
@@ -645,10 +678,38 @@ struct TranslateCtx {
     input_cull_count: u32,
     input_clip_regs: [Option<u32>; 2],
     input_cull_regs: [Option<u32>; 2],
+    srv_strides: [u32; 32],
+    uav_strides: [u32; 32],
+    tgsm_offsets: [u32; 32],
+    tgsm_strides: [u32; 32],
+    has_shared_mem: bool,
+    req_local_mem: u32,
+    cs_block_size: [u32; 3],
+    cs_sys_temp: u32,
+    uses_global_tid: bool,
+    uses_flat_tid: bool,
+    /// True when translating SM 5.1 (`major > 5 || (major == 5 && minor >= 1)`).
+    is_sm51: bool,
+    /// True while decoding the target operand of a `DCL_*` resource/CBV/sampler/UAV instruction.
+    in_decl: bool,
+    /// SM 5.1 `(range_id, lower_reg, space, tgsi_base_slot)` range tables.
+    sm51_cbv_ranges: Vec<(u32, u32, u32, u32)>,
+    sm51_srv_ranges: Vec<(u32, u32, u32, u32)>,
+    sm51_samp_ranges: Vec<(u32, u32, u32, u32)>,
+    sm51_uav_ranges: Vec<(u32, u32, u32, u32)>,
+    used_cbv_slots: u32,
+    used_srv_slots: u32,
+    used_samp_slots: u32,
+    used_uav_slots: u32,
+    /// Recorded `(space, shader_reg, tgsi_slot)` bindings exported on `TranslatedShader`.
+    cbv_bindings: Vec<(u32, u32, u32)>,
+    srv_bindings: Vec<(u32, u32, u32)>,
+    sampler_bindings: Vec<(u32, u32, u32)>,
+    uav_bindings: Vec<(u32, u32, u32)>,
 }
 
 impl TranslateCtx {
-    fn new(stage: PipeShaderType) -> Self {
+    fn new(stage: PipeShaderType, is_sm51: bool) -> Self {
         Self {
             stage,
             immediates: Vec::new(),
@@ -695,7 +756,130 @@ impl TranslateCtx {
             input_cull_count: 0,
             input_clip_regs: [None; 2],
             input_cull_regs: [None; 2],
+            srv_strides: [0; 32],
+            uav_strides: [0; 32],
+            tgsm_offsets: [0; 32],
+            tgsm_strides: [0; 32],
+            has_shared_mem: false,
+            req_local_mem: 0,
+            cs_block_size: [1, 1, 1],
+            cs_sys_temp: 0,
+            uses_global_tid: false,
+            uses_flat_tid: false,
+            is_sm51,
+            in_decl: false,
+            sm51_cbv_ranges: Vec::new(),
+            sm51_srv_ranges: Vec::new(),
+            sm51_samp_ranges: Vec::new(),
+            sm51_uav_ranges: Vec::new(),
+            used_cbv_slots: 0,
+            used_srv_slots: 0,
+            used_samp_slots: 0,
+            used_uav_slots: 0,
+            cbv_bindings: Vec::new(),
+            srv_bindings: Vec::new(),
+            sampler_bindings: Vec::new(),
+            uav_bindings: Vec::new(),
         }
+    }
+
+    fn alloc_contiguous_slots(used_mask: &mut u32, max_slots: u32, prefer_base: u32, count: u32) -> u32 {
+        let count = count.clamp(1, max_slots);
+        let range_mask = if count >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << count) - 1
+        };
+        if prefer_base.saturating_add(count) <= max_slots {
+            let m = range_mask << prefer_base;
+            if (*used_mask & m) == 0 {
+                *used_mask |= m;
+                return prefer_base;
+            }
+        }
+        for base in 0..=max_slots.saturating_sub(count) {
+            let m = range_mask << base;
+            if (*used_mask & m) == 0 {
+                *used_mask |= m;
+                return base;
+            }
+        }
+        prefer_base.min(max_slots.saturating_sub(1))
+    }
+
+    fn record_binding(list: &mut Vec<(u32, u32, u32)>, space: u32, reg: u32, slot: u32) {
+        if !list.iter().any(|&(s, r, _)| s == space && r == reg) {
+            list.push((space, reg, slot));
+        }
+    }
+
+    fn register_sm51_cbv_range(&mut self, range_id: u32, lower: u32, upper: u32, space: u32) -> (u32, u32) {
+        let span = if upper == u32::MAX || upper < lower {
+            1u32
+        } else {
+            upper.saturating_sub(lower).saturating_add(1).min(16)
+        };
+        let prefer = if space == 0 { lower } else { u32::MAX };
+        let base = Self::alloc_contiguous_slots(&mut self.used_cbv_slots, 16, prefer, span);
+        self.sm51_cbv_ranges.push((range_id, lower, space, base));
+        for i in 0..span {
+            Self::record_binding(&mut self.cbv_bindings, space, lower + i, base + i);
+        }
+        (base, span)
+    }
+
+    fn register_sm51_srv_range(&mut self, range_id: u32, lower: u32, upper: u32, space: u32) -> (u32, u32) {
+        let span = if upper == u32::MAX || upper < lower {
+            1u32
+        } else {
+            upper.saturating_sub(lower).saturating_add(1).min(32)
+        };
+        let prefer = if space == 0 { lower } else { u32::MAX };
+        let base = Self::alloc_contiguous_slots(&mut self.used_srv_slots, 32, prefer, span);
+        self.sm51_srv_ranges.push((range_id, lower, space, base));
+        for i in 0..span {
+            Self::record_binding(&mut self.srv_bindings, space, lower + i, base + i);
+        }
+        (base, span)
+    }
+
+    fn register_sm51_samp_range(&mut self, range_id: u32, lower: u32, upper: u32, space: u32) -> (u32, u32) {
+        let span = if upper == u32::MAX || upper < lower {
+            1u32
+        } else {
+            upper.saturating_sub(lower).saturating_add(1).min(32)
+        };
+        let prefer = if space == 0 { lower } else { u32::MAX };
+        let base = Self::alloc_contiguous_slots(&mut self.used_samp_slots, 32, prefer, span);
+        self.sm51_samp_ranges.push((range_id, lower, space, base));
+        for i in 0..span {
+            Self::record_binding(&mut self.sampler_bindings, space, lower + i, base + i);
+        }
+        (base, span)
+    }
+
+    fn register_sm51_uav_range(&mut self, range_id: u32, lower: u32, upper: u32, space: u32) -> (u32, u32) {
+        let span = if upper == u32::MAX || upper < lower {
+            1u32
+        } else {
+            upper.saturating_sub(lower).saturating_add(1).min(32)
+        };
+        let prefer = if space == 0 { lower } else { u32::MAX };
+        let base = Self::alloc_contiguous_slots(&mut self.used_uav_slots, 32, prefer, span);
+        self.sm51_uav_ranges.push((range_id, lower, space, base));
+        for i in 0..span {
+            Self::record_binding(&mut self.uav_bindings, space, lower + i, base + i);
+        }
+        (base, span)
+    }
+
+    fn resolve_sm51_slot(ranges: &[(u32, u32, u32, u32)], range_id: u32, reg: u32, max_slot: u32) -> u32 {
+        for &(rid, lower, _space, base) in ranges {
+            if rid == range_id {
+                return base.saturating_add(reg.saturating_sub(lower)).min(max_slot);
+            }
+        }
+        reg.min(max_slot)
     }
 
     fn alloc_clip_out_slot(&mut self, reg_idx: u32, write_mask: u8) -> u32 {
@@ -899,6 +1083,7 @@ struct DecodedOperand {
     index_dim: u8,
     index: u32,
     secondary_index: u32,
+    tertiary_index: u32,
     rel_dim0: Option<RelIndex>,
     rel_dim1: Option<RelIndex>,
     mask: u8,
@@ -1095,8 +1280,8 @@ impl DecodedOperand {
                 format!("SV[{sv}]")
             }
             sm_reg::INPUT_THREAD_ID => {
-                let sv = ctx.alloc_sv("THREAD_ID");
-                format!("SV[{sv}]")
+                ctx.uses_global_tid = true;
+                format!("TEMP[{}]", ctx.cs_sys_temp)
             }
             sm_reg::INPUT_THREAD_GROUP_ID => {
                 let sv = ctx.alloc_sv("BLOCK_ID");
@@ -1105,6 +1290,14 @@ impl DecodedOperand {
             sm_reg::INPUT_THREAD_ID_IN_GROUP => {
                 let sv = ctx.alloc_sv("THREAD_ID");
                 format!("SV[{sv}]")
+            }
+            sm_reg::INPUT_THREAD_ID_IN_GROUP_FLATTENED => {
+                ctx.uses_flat_tid = true;
+                format!("TEMP[{}]", ctx.cs_sys_temp)
+            }
+            sm_reg::THREAD_GROUP_SHARED_MEMORY => {
+                ctx.has_shared_mem = true;
+                "MEMORY[0]".to_string()
             }
             sm_reg::UNORDERED_ACCESS_VIEW => format!("BUFFER[{}]", self.index),
             _ => format!("TEMP[{}]", ctx.scratch1),
@@ -1142,6 +1335,10 @@ impl DecodedOperand {
 
     fn fmt_src_bare(&self, ctx: &mut TranslateCtx, body: &mut String) -> String {
         let mut core = self.materialize_base(ctx, body);
+        if self.reg_type == sm_reg::INPUT_THREAD_ID_IN_GROUP_FLATTENED {
+            core.push_str(".wwww");
+            return core;
+        }
         if self.is_swizzle && self.swizzle != [0, 1, 2, 3] {
             const CH: [char; 4] = ['x', 'y', 'z', 'w'];
             core.push('.');
@@ -1218,7 +1415,8 @@ fn translate_sm_tokens(
     };
 
     let limit = declared_len.min(tokens.len());
-    let mut ctx = TranslateCtx::new(stage);
+    let is_sm51 = major > 5 || (major == 5 && minor >= 1);
+    let mut ctx = TranslateCtx::new(stage, is_sm51);
 
     let mut tcs_vertices_out = 1u32;
     let mut tes_prim_mode = 4u32; // PIPE_PRIM_TRIANGLES
@@ -1365,6 +1563,10 @@ fn translate_sm_tokens(
         ctx.fork_inst_temp = next_temp;
         next_temp += 1;
     }
+    if stage == PipeShaderType::Compute {
+        ctx.cs_sys_temp = next_temp;
+        next_temp += 1;
+    }
     let switch_base_temp = next_temp;
     next_temp += max_switch_depth;
     let total_plain_temps = next_temp;
@@ -1479,9 +1681,7 @@ fn translate_sm_tokens(
             | sm_opcode::DCL_TESS_PARTITIONING
             | sm_opcode::DCL_TESS_OUTPUT_PRIMITIVE
             | sm_opcode::DCL_HS_MAX_TESSFACTOR
-            | sm_opcode::DCL_TGSM_RAW
-            | sm_opcode::DCL_TGSM_STRUCTURED
-            | sm_opcode::SYNC => {}
+            => {}
 
             sm_opcode::HS_DECLS => {
                 ctx.hs_phase = HsPhase::Decls;
@@ -1827,16 +2027,55 @@ fn translate_sm_tokens(
                 }
             }
             sm_opcode::DCL_CONSTANT_BUFFER => {
-                if let Some((op, _)) = decode_operand(inst, op_idx, &mut ctx, false) {
-                    let count = op.secondary_index.max(1);
-                    ctx.record_cb_access(op.index, count - 1);
+                ctx.in_decl = true;
+                let decoded = decode_operand(inst, op_idx, &mut ctx, false);
+                ctx.in_decl = false;
+                if let Some((op, next_idx)) = decoded {
+                    if ctx.is_sm51 && op.index_dim >= 3 {
+                        let cb_size = inst.get(next_idx).copied().unwrap_or(1).max(1);
+                        let space = inst.get(next_idx + 1).copied().unwrap_or(0);
+                        let (base, span) = ctx.register_sm51_cbv_range(
+                            op.index,
+                            op.secondary_index,
+                            op.tertiary_index,
+                            space,
+                        );
+                        for i in 0..span {
+                            ctx.record_cb_access(base + i, cb_size - 1);
+                        }
+                    } else {
+                        let count = op.secondary_index.max(1);
+                        if op.index < 16 {
+                            ctx.used_cbv_slots |= 1u32 << op.index;
+                            TranslateCtx::record_binding(&mut ctx.cbv_bindings, 0, op.index, op.index);
+                        }
+                        ctx.record_cb_access(op.index, count - 1);
+                    }
                 }
             }
             sm_opcode::DCL_SAMPLER => {
                 // Samplers are declared per sampled texture unit in `declared_samps` so
-                // VirGL combined texture-sampler units match D3D11 `tN` slots cleanly.
-                if let Some((op, _)) = decode_operand(inst, op_idx, &mut ctx, false) {
-                    if op.index < 32 {
+                // VirGL combined texture-sampler units match D3D11/D3D12 `tN` slots cleanly.
+                ctx.in_decl = true;
+                let decoded = decode_operand(inst, op_idx, &mut ctx, false);
+                ctx.in_decl = false;
+                if let Some((op, next_idx)) = decoded {
+                    if ctx.is_sm51 && op.index_dim >= 3 {
+                        let space = inst.get(next_idx).copied().unwrap_or(0);
+                        let (base, span) = ctx.register_sm51_samp_range(
+                            op.index,
+                            op.secondary_index,
+                            op.tertiary_index,
+                            space,
+                        );
+                        for i in 0..span {
+                            if base + i < 32 {
+                                ctx.declared_samps |= 1u32 << (base + i);
+                            }
+                        }
+                    } else if op.index < 32 {
+                        ctx.used_samp_slots |= 1u32 << op.index;
+                        TranslateCtx::record_binding(&mut ctx.sampler_bindings, 0, op.index, op.index);
                         ctx.declared_samps |= 1u32 << op.index;
                     }
                 }
@@ -1844,7 +2083,10 @@ fn translate_sm_tokens(
             sm_opcode::DCL_RESOURCE => {
                 let dim = (op_tok >> 11) & 0x1f;
                 let target = ResTarget::from_d3d_dim(dim);
-                if let Some((op, next_idx)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                ctx.in_decl = true;
+                let decoded = decode_operand(inst, op_idx, &mut ctx, false);
+                ctx.in_decl = false;
+                if let Some((op, next_idx)) = decoded {
                     let ret_tok = inst.get(next_idx).copied().unwrap_or(0);
                     let ret_kind = ret_tok & 0xf;
                     let ret_str = match ret_kind {
@@ -1852,44 +2094,163 @@ fn translate_sm_tokens(
                         4 => "UINT",
                         _ => "FLOAT",
                     };
-                    let slot = op.index as usize;
-                    if slot < 32 {
-                        ctx.res_targets[slot] = target;
-                        ctx.res_ret_types[slot] = ret_str;
-                        ctx.declared_sviews |= 1u32 << slot;
-                        ctx.declared_samps |= 1u32 << slot;
+                    if ctx.is_sm51 && op.index_dim >= 3 {
+                        let space = inst.get(next_idx + 1).copied().unwrap_or(0);
+                        let (base, span) = ctx.register_sm51_srv_range(
+                            op.index,
+                            op.secondary_index,
+                            op.tertiary_index,
+                            space,
+                        );
+                        for i in 0..span {
+                            let slot = (base + i) as usize;
+                            if slot < 32 {
+                                ctx.res_targets[slot] = target;
+                                ctx.res_ret_types[slot] = ret_str;
+                                ctx.declared_sviews |= 1u32 << slot;
+                                ctx.declared_samps |= 1u32 << slot;
+                            }
+                        }
+                    } else {
+                        let slot = op.index as usize;
+                        if slot < 32 {
+                            ctx.used_srv_slots |= 1u32 << slot;
+                            TranslateCtx::record_binding(&mut ctx.srv_bindings, 0, op.index, op.index);
+                            ctx.res_targets[slot] = target;
+                            ctx.res_ret_types[slot] = ret_str;
+                            ctx.declared_sviews |= 1u32 << slot;
+                            ctx.declared_samps |= 1u32 << slot;
+                        }
                     }
                 }
             }
             sm_opcode::DCL_RESOURCE_RAW | sm_opcode::DCL_RESOURCE_STRUCTURED => {
-                if let Some((op, _)) = decode_operand(inst, op_idx, &mut ctx, false) {
-                    let slot = op.index as usize;
-                    if slot < 32 {
-                        ctx.res_targets[slot] = ResTarget::Buffer;
-                        ctx.res_ret_types[slot] = "UINT";
-                        ctx.declared_sviews |= 1u32 << slot;
-                        ctx.declared_samps |= 1u32 << slot;
+                ctx.in_decl = true;
+                let decoded = decode_operand(inst, op_idx, &mut ctx, false);
+                ctx.in_decl = false;
+                if let Some((op, next_idx)) = decoded {
+                    let (stride, space_idx) = if opcode == sm_opcode::DCL_RESOURCE_STRUCTURED {
+                        (inst.get(next_idx).copied().unwrap_or(0), next_idx + 1)
+                    } else {
+                        (0u32, next_idx)
+                    };
+                    if ctx.is_sm51 && op.index_dim >= 3 {
+                        let space = inst.get(space_idx).copied().unwrap_or(0);
+                        let (base, span) = ctx.register_sm51_srv_range(
+                            op.index,
+                            op.secondary_index,
+                            op.tertiary_index,
+                            space,
+                        );
+                        for i in 0..span {
+                            let slot = (base + i) as usize;
+                            if slot < 32 {
+                                ctx.res_targets[slot] = ResTarget::Buffer;
+                                ctx.res_ret_types[slot] = "UINT";
+                                ctx.declared_sviews |= 1u32 << slot;
+                                ctx.declared_samps |= 1u32 << slot;
+                                ctx.srv_strides[slot] = stride;
+                            }
+                        }
+                    } else {
+                        let slot = op.index as usize;
+                        if slot < 32 {
+                            ctx.used_srv_slots |= 1u32 << slot;
+                            TranslateCtx::record_binding(&mut ctx.srv_bindings, 0, op.index, op.index);
+                            ctx.res_targets[slot] = ResTarget::Buffer;
+                            ctx.res_ret_types[slot] = "UINT";
+                            ctx.declared_sviews |= 1u32 << slot;
+                            ctx.declared_samps |= 1u32 << slot;
+                            ctx.srv_strides[slot] = stride;
+                        }
                     }
                 }
             }
             sm_opcode::DCL_THREAD_GROUP => {
                 if op_idx + 2 < inst.len() {
+                    let bx = inst[op_idx].max(1);
+                    let by = inst[op_idx + 1].max(1);
+                    let bz = inst[op_idx + 2].max(1);
+                    ctx.cs_block_size = [bx, by, bz];
                     writeln!(
                         &mut io_decls,
-                        "PROPERTY CS_FIXED_BLOCK_WIDTH {}\nPROPERTY CS_FIXED_BLOCK_HEIGHT {}\nPROPERTY CS_FIXED_BLOCK_DEPTH {}",
-                        inst[op_idx],
-                        inst[op_idx + 1],
-                        inst[op_idx + 2]
+                        "PROPERTY CS_FIXED_BLOCK_WIDTH {bx}\nPROPERTY CS_FIXED_BLOCK_HEIGHT {by}\nPROPERTY CS_FIXED_BLOCK_DEPTH {bz}"
                     )
                     .ok();
                 }
             }
             sm_opcode::DCL_UAV_TYPED | sm_opcode::DCL_UAV_RAW | sm_opcode::DCL_UAV_STRUCTURED => {
-                if let Some((op, _)) = decode_operand(inst, op_idx, &mut ctx, false) {
-                    if op.index < 32 && (ctx.declared_buf_mask & (1u32 << op.index)) == 0 {
-                        ctx.declared_buf_mask |= 1u32 << op.index;
-                        writeln!(&mut io_decls, "DCL BUFFER[{}]", op.index).ok();
+                ctx.in_decl = true;
+                let decoded = decode_operand(inst, op_idx, &mut ctx, false);
+                ctx.in_decl = false;
+                if let Some((op, next_idx)) = decoded {
+                    let (stride, space_idx) = match opcode {
+                        sm_opcode::DCL_UAV_STRUCTURED => {
+                            (inst.get(next_idx).copied().unwrap_or(0), next_idx + 1)
+                        }
+                        sm_opcode::DCL_UAV_TYPED => (0u32, next_idx + 1),
+                        _ => (0u32, next_idx),
+                    };
+                    if ctx.is_sm51 && op.index_dim >= 3 {
+                        let space = inst.get(space_idx).copied().unwrap_or(0);
+                        let (base, span) = ctx.register_sm51_uav_range(
+                            op.index,
+                            op.secondary_index,
+                            op.tertiary_index,
+                            space,
+                        );
+                        for i in 0..span {
+                            let slot = (base + i) as usize;
+                            if slot < 32 {
+                                if (ctx.declared_buf_mask & (1u32 << slot)) == 0 {
+                                    ctx.declared_buf_mask |= 1u32 << slot;
+                                    writeln!(&mut io_decls, "DCL BUFFER[{slot}]").ok();
+                                }
+                                ctx.uav_strides[slot] = stride;
+                            }
+                        }
+                    } else {
+                        let slot = op.index as usize;
+                        if slot < 32 {
+                            ctx.used_uav_slots |= 1u32 << slot;
+                            TranslateCtx::record_binding(&mut ctx.uav_bindings, 0, op.index, op.index);
+                            if (ctx.declared_buf_mask & (1u32 << slot)) == 0 {
+                                ctx.declared_buf_mask |= 1u32 << slot;
+                                writeln!(&mut io_decls, "DCL BUFFER[{slot}]").ok();
+                            }
+                            ctx.uav_strides[slot] = stride;
+                        }
                     }
+                }
+            }
+            sm_opcode::DCL_TGSM_RAW => {
+                if let Some((op, next_idx)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    let slot = op.index as usize;
+                    let byte_count = inst.get(next_idx).copied().unwrap_or(4).max(4);
+                    let aligned_base = (ctx.req_local_mem.saturating_add(3)) & !3;
+                    let aligned_size = (byte_count.saturating_add(3)) & !3;
+                    if slot < 32 {
+                        ctx.tgsm_offsets[slot] = aligned_base;
+                        ctx.tgsm_strides[slot] = 0;
+                    }
+                    ctx.req_local_mem = aligned_base.saturating_add(aligned_size);
+                    ctx.has_shared_mem = true;
+                }
+            }
+            sm_opcode::DCL_TGSM_STRUCTURED => {
+                if let Some((op, next_idx)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    let slot = op.index as usize;
+                    let stride = inst.get(next_idx).copied().unwrap_or(4).max(4);
+                    let count = inst.get(next_idx + 1).copied().unwrap_or(1).max(1);
+                    let byte_count = stride.saturating_mul(count).max(4);
+                    let aligned_base = (ctx.req_local_mem.saturating_add(3)) & !3;
+                    let aligned_size = (byte_count.saturating_add(3)) & !3;
+                    if slot < 32 {
+                        ctx.tgsm_offsets[slot] = aligned_base;
+                        ctx.tgsm_strides[slot] = stride;
+                    }
+                    ctx.req_local_mem = aligned_base.saturating_add(aligned_size);
+                    ctx.has_shared_mem = true;
                 }
             }
 
@@ -2230,13 +2591,35 @@ fn translate_sm_tokens(
                 emit_ternary("UCMP", inst, op_idx, &mut ctx, &mut body, false);
                 emitted_ops += 1;
             }
-            sm_opcode::UBFE => {
-                emit_ternary("UBFE", inst, op_idx, &mut ctx, &mut body, true);
-                emitted_ops += 1;
-            }
-            sm_opcode::IBFE => {
-                emit_ternary("IBFE", inst, op_idx, &mut ctx, &mut body, true);
-                emitted_ops += 1;
+            sm_opcode::UBFE | sm_opcode::IBFE => {
+                // DXBC `ubfe`/`ibfe` operands are `(dst, width, offset, value)`.
+                // Gallium TGSI `UBFE`/`IBFE` (`vrend_shader.c` `bitfieldExtract(srcs[0], srcs[1], srcs[2])`)
+                // expects `(dst, value, offset, width)`.
+                let tgsi_op = if opcode == sm_opcode::UBFE {
+                    "UBFE"
+                } else {
+                    "IBFE"
+                };
+                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    if let Some((width, n2)) = decode_operand(inst, n1, &mut ctx, true) {
+                        if let Some((offset, n3)) = decode_operand(inst, n2, &mut ctx, true) {
+                            if let Some((val, _)) = decode_operand(inst, n3, &mut ctx, true) {
+                                if !dst.is_null() {
+                                    let d = dst.fmt_dst(&mut ctx, &mut body);
+                                    let s0 = ctx.scratch0;
+                                    let s1 = ctx.scratch1;
+                                    let s2 = ctx.scratch2;
+                                    let v = val.fmt_int_src(&mut ctx, &mut body, s0);
+                                    let off = offset.fmt_int_src(&mut ctx, &mut body, s1);
+                                    let wid = width.fmt_int_src(&mut ctx, &mut body, s2);
+                                    writeln!(&mut body, "  0: {tgsi_op} {d}, {v}, {off}, {wid}")
+                                        .ok();
+                                    emitted_ops += 1;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             sm_opcode::BFI => {
                 if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, true) {
@@ -2244,15 +2627,23 @@ fn translate_sm_tokens(
                         if let Some((offset, n3)) = decode_operand(inst, n2, &mut ctx, true) {
                             if let Some((src2, n4)) = decode_operand(inst, n3, &mut ctx, true) {
                                 if let Some((src3, _)) = decode_operand(inst, n4, &mut ctx, true) {
-                                    let d = dst.fmt_dst(&mut ctx, &mut body);
-                                    let s3 = src3.fmt_src(&mut ctx, &mut body);
-                                    let s2 = src2.fmt_src(&mut ctx, &mut body);
-                                    let off = offset.fmt_src(&mut ctx, &mut body);
-                                    let wid = width.fmt_src(&mut ctx, &mut body);
-                                    // TGSI BFI dst, base(src3), insert(src2), offset, bits(width)
-                                    writeln!(&mut body, "  0: BFI {d}, {s3}, {s2}, {off}, {wid}")
+                                    if !dst.is_null() {
+                                        let d = dst.fmt_dst(&mut ctx, &mut body);
+                                        let s0 = ctx.scratch0;
+                                        let s1 = ctx.scratch1;
+                                        let s2 = ctx.scratch2;
+                                        let s3 = src3.fmt_int_src(&mut ctx, &mut body, s0);
+                                        let s2v = src2.fmt_int_src(&mut ctx, &mut body, s1);
+                                        let off = offset.fmt_int_src(&mut ctx, &mut body, s2);
+                                        let wid = width.fmt_int_src(&mut ctx, &mut body, s2);
+                                        // TGSI BFI dst, base(src3), insert(src2), offset, bits(width)
+                                        writeln!(
+                                            &mut body,
+                                            "  0: BFI {d}, {s3}, {s2v}, {off}, {wid}"
+                                        )
                                         .ok();
-                                    emitted_ops += 1;
+                                        emitted_ops += 1;
+                                    }
                                 }
                             }
                         }
@@ -2465,7 +2856,7 @@ fn translate_sm_tokens(
                     }
                 }
             }
-            sm_opcode::LD | sm_opcode::LD_MS => {
+            sm_opcode::LD => {
                 if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, false) {
                     if let Some((coord, n2)) = decode_operand(inst, n1, &mut ctx, true) {
                         if let Some((res, _)) = decode_operand(inst, n2, &mut ctx, false) {
@@ -2480,6 +2871,46 @@ fn translate_sm_tokens(
                                 "TXF",
                                 &d,
                                 &c,
+                                res_slot,
+                                tgt,
+                                &res,
+                                ctx.scratch1,
+                                &mut emitted_ops,
+                            );
+                        }
+                    }
+                }
+            }
+            sm_opcode::LD_MS => {
+                if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, false) {
+                    if let Some((coord, n2)) = decode_operand(inst, n1, &mut ctx, true) {
+                        if let Some((res, n3)) = decode_operand(inst, n2, &mut ctx, false) {
+                            let res_slot = res.index.min(31);
+                            ctx.declared_samps |= 1u32 << res_slot;
+                            ctx.declared_sviews |= 1u32 << res_slot;
+                            let tgt = match ctx.res_targets[res_slot as usize] {
+                                ResTarget::Tex2dMsArray => "2D_ARRAY_MSAA",
+                                _ => "2D_MSAA",
+                            };
+                            let d = dst.fmt_dst(&mut ctx, &mut body);
+                            let c = coord.fmt_src(&mut ctx, &mut body);
+                            let coord_arg = if let Some((samp_idx, _)) =
+                                decode_operand(inst, n3, &mut ctx, true)
+                            {
+                                let s0 = ctx.scratch0;
+                                let si = samp_idx.fmt_src(&mut ctx, &mut body);
+                                writeln!(&mut body, "  0: MOV TEMP[{s0}].xyz, {c}").ok();
+                                writeln!(&mut body, "  0: MOV TEMP[{s0}].w, {si}").ok();
+                                emitted_ops += 2;
+                                format!("TEMP[{s0}]")
+                            } else {
+                                c
+                            };
+                            emit_tex_op_swizzled(
+                                &mut body,
+                                "TXF",
+                                &d,
+                                &coord_arg,
                                 res_slot,
                                 tgt,
                                 &res,
@@ -2507,59 +2938,97 @@ fn translate_sm_tokens(
                 }
             }
 
-            // --- Raw / Structured / Typed UAV buffer load & store (Direct2D compute & geometry) ---
+            // --- Raw / Structured / Typed UAV & TGSM buffer load, store & atomics ---
             sm_opcode::LD_RAW | sm_opcode::LD_UAV_TYPED => {
                 if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, true) {
                     if let Some((addr, n2)) = decode_operand(inst, n1, &mut ctx, true) {
                         if let Some((src_buf, _)) = decode_operand(inst, n2, &mut ctx, true) {
                             if !dst.is_null() {
                                 let d = dst.fmt_dst(&mut ctx, &mut body);
-                                let a = addr.fmt_src(&mut ctx, &mut body);
-                                if src_buf.reg_type == sm_reg::UNORDERED_ACCESS_VIEW {
+                                let s0 = ctx.scratch0;
+                                let s1 = ctx.scratch1;
+                                let a = addr.fmt_int_src(&mut ctx, &mut body, s1);
+                                if src_buf.reg_type == sm_reg::THREAD_GROUP_SHARED_MEMORY {
+                                    ctx.has_shared_mem = true;
+                                    let slot = (src_buf.index as usize).min(31);
+                                    let base = ctx.tgsm_offsets[slot];
+                                    if base != 0 {
+                                        let base_imm = ctx.add_imm_raw([base, base, base, base], true);
+                                        writeln!(&mut body, "  0: UADD TEMP[{s0}].x, {a}, IMM[{base_imm}].xxxx").ok();
+                                        writeln!(&mut body, "  0: LOAD {d}, MEMORY[0], TEMP[{s0}].xxxx").ok();
+                                        emitted_ops += 2;
+                                    } else {
+                                        writeln!(&mut body, "  0: LOAD {d}, MEMORY[0], {a}").ok();
+                                        emitted_ops += 1;
+                                    }
+                                } else if src_buf.reg_type == sm_reg::UNORDERED_ACCESS_VIEW {
                                     let b = src_buf.index;
                                     writeln!(&mut body, "  0: LOAD {d}, BUFFER[{b}], {a}").ok();
+                                    emitted_ops += 1;
                                 } else {
                                     let slot = src_buf.index.min(31);
                                     ctx.declared_samps |= 1u32 << slot;
                                     ctx.declared_sviews |= 1u32 << slot;
-                                    writeln!(&mut body, "  0: TXF {d}, {a}, SAMP[{slot}], BUFFER")
-                                        .ok();
+                                    if opcode == sm_opcode::LD_RAW {
+                                        // `ld_raw` address is in bytes while R32_UINT TBO `TXF` indexes dwords.
+                                        let two_imm = ctx.add_imm_raw([2, 2, 2, 2], true);
+                                        writeln!(&mut body, "  0: USHR TEMP[{s0}].x, {a}, IMM[{two_imm}].xxxx").ok();
+                                        emit_buffer_dword_txf(&dst, slot, s0, &mut ctx, &mut body);
+                                        emitted_ops += 2;
+                                    } else {
+                                        writeln!(&mut body, "  0: TXF {d}, {a}, SAMP[{slot}], BUFFER").ok();
+                                        emitted_ops += 1;
+                                    }
                                 }
-                                emitted_ops += 1;
                             }
                         }
                     }
                 }
             }
             sm_opcode::LD_STRUCTURED => {
-                // ld_structured dst, struct_idx, byte_offset, src_buf_or_uav
+                // ld_structured dst, struct_idx, byte_offset, src_buf_or_uav_or_tgsm
                 if let Some((dst, n1)) = decode_operand(inst, op_idx, &mut ctx, true) {
                     if let Some((idx_op, n2)) = decode_operand(inst, n1, &mut ctx, true) {
                         if let Some((off_op, n3)) = decode_operand(inst, n2, &mut ctx, true) {
                             if let Some((src_buf, _)) = decode_operand(inst, n3, &mut ctx, true) {
                                 if !dst.is_null() {
-                                    let d = dst.fmt_dst(&mut ctx, &mut body);
-                                    let s_idx = idx_op.fmt_src(&mut ctx, &mut body);
-                                    let s_off = off_op.fmt_src(&mut ctx, &mut body);
                                     let s0 = ctx.scratch0;
-                                    writeln!(&mut body, "  0: UADD TEMP[{s0}].x, {s_idx}, {s_off}")
-                                        .ok();
-                                    if src_buf.reg_type == sm_reg::UNORDERED_ACCESS_VIEW {
-                                        let b = src_buf.index;
-                                        writeln!(
-                                            &mut body,
-                                            "  0: LOAD {d}, BUFFER[{b}], TEMP[{s0}].xxxx"
-                                        )
-                                        .ok();
+                                    let s1 = ctx.scratch1;
+                                    let s2 = ctx.scratch2;
+                                    let s_idx = idx_op.fmt_int_src(&mut ctx, &mut body, s1);
+                                    let s_off = off_op.fmt_int_src(&mut ctx, &mut body, s2);
+                                    let slot = (src_buf.index as usize).min(31);
+                                    let stride = match src_buf.reg_type {
+                                        sm_reg::THREAD_GROUP_SHARED_MEMORY => ctx.tgsm_strides[slot],
+                                        sm_reg::UNORDERED_ACCESS_VIEW => ctx.uav_strides[slot],
+                                        _ => ctx.srv_strides[slot],
+                                    };
+                                    if stride > 1 {
+                                        let st_imm = ctx.add_imm_raw([stride, stride, stride, stride], true);
+                                        writeln!(&mut body, "  0: UMAD TEMP[{s0}].x, {s_idx}, IMM[{st_imm}].xxxx, {s_off}").ok();
                                     } else {
-                                        let slot = src_buf.index.min(31);
-                                        ctx.declared_samps |= 1u32 << slot;
-                                        ctx.declared_sviews |= 1u32 << slot;
-                                        writeln!(
-                                            &mut body,
-                                            "  0: TXF {d}, TEMP[{s0}].xxxx, SAMP[{slot}], BUFFER"
-                                        )
-                                        .ok();
+                                        writeln!(&mut body, "  0: UADD TEMP[{s0}].x, {s_idx}, {s_off}").ok();
+                                    }
+                                    if src_buf.reg_type == sm_reg::THREAD_GROUP_SHARED_MEMORY {
+                                        ctx.has_shared_mem = true;
+                                        let base = ctx.tgsm_offsets[slot];
+                                        if base != 0 {
+                                            let base_imm = ctx.add_imm_raw([base, base, base, base], true);
+                                            writeln!(&mut body, "  0: UADD TEMP[{s0}].x, TEMP[{s0}].xxxx, IMM[{base_imm}].xxxx").ok();
+                                        }
+                                        let d = dst.fmt_dst(&mut ctx, &mut body);
+                                        writeln!(&mut body, "  0: LOAD {d}, MEMORY[0], TEMP[{s0}].xxxx").ok();
+                                    } else if src_buf.reg_type == sm_reg::UNORDERED_ACCESS_VIEW {
+                                        let d = dst.fmt_dst(&mut ctx, &mut body);
+                                        let b = src_buf.index;
+                                        writeln!(&mut body, "  0: LOAD {d}, BUFFER[{b}], TEMP[{s0}].xxxx").ok();
+                                    } else {
+                                        let srv_slot = src_buf.index.min(31);
+                                        ctx.declared_samps |= 1u32 << srv_slot;
+                                        ctx.declared_sviews |= 1u32 << srv_slot;
+                                        let two_imm = ctx.add_imm_raw([2, 2, 2, 2], true);
+                                        writeln!(&mut body, "  0: USHR TEMP[{s0}].x, TEMP[{s0}].xxxx, IMM[{two_imm}].xxxx").ok();
+                                        emit_buffer_dword_txf(&dst, srv_slot, s0, &mut ctx, &mut body);
                                     }
                                     emitted_ops += 2;
                                 }
@@ -2572,33 +3041,189 @@ fn translate_sm_tokens(
                 if let Some((dst_uav, n1)) = decode_operand(inst, op_idx, &mut ctx, true) {
                     if let Some((addr, n2)) = decode_operand(inst, n1, &mut ctx, true) {
                         if let Some((val, _)) = decode_operand(inst, n2, &mut ctx, true) {
-                            let d = dst_uav.fmt_dst(&mut ctx, &mut body);
-                            let a = addr.fmt_src(&mut ctx, &mut body);
+                            let s0 = ctx.scratch0;
+                            let s1 = ctx.scratch1;
+                            let a = addr.fmt_int_src(&mut ctx, &mut body, s1);
                             let v = val.fmt_src(&mut ctx, &mut body);
-                            writeln!(&mut body, "  0: STORE {d}, {a}, {v}").ok();
-                            emitted_ops += 1;
+                            let d = dst_uav.fmt_dst(&mut ctx, &mut body);
+                            if dst_uav.reg_type == sm_reg::THREAD_GROUP_SHARED_MEMORY {
+                                ctx.has_shared_mem = true;
+                                let slot = (dst_uav.index as usize).min(31);
+                                let base = ctx.tgsm_offsets[slot];
+                                if base != 0 {
+                                    let base_imm = ctx.add_imm_raw([base, base, base, base], true);
+                                    writeln!(&mut body, "  0: UADD TEMP[{s0}].x, {a}, IMM[{base_imm}].xxxx").ok();
+                                    writeln!(&mut body, "  0: STORE {d}, TEMP[{s0}].xxxx, {v}").ok();
+                                    emitted_ops += 2;
+                                } else {
+                                    writeln!(&mut body, "  0: STORE {d}, {a}, {v}").ok();
+                                    emitted_ops += 1;
+                                }
+                            } else {
+                                writeln!(&mut body, "  0: STORE {d}, {a}, {v}").ok();
+                                emitted_ops += 1;
+                            }
                         }
                     }
                 }
             }
             sm_opcode::STORE_STRUCTURED => {
-                // store_structured dst_uav, struct_idx, byte_offset, val
+                // store_structured dst_uav_or_tgsm, struct_idx, byte_offset, val
                 if let Some((dst_uav, n1)) = decode_operand(inst, op_idx, &mut ctx, true) {
                     if let Some((idx_op, n2)) = decode_operand(inst, n1, &mut ctx, true) {
                         if let Some((off_op, n3)) = decode_operand(inst, n2, &mut ctx, true) {
                             if let Some((val, _)) = decode_operand(inst, n3, &mut ctx, true) {
-                                let d = dst_uav.fmt_dst(&mut ctx, &mut body);
-                                let s_idx = idx_op.fmt_src(&mut ctx, &mut body);
-                                let s_off = off_op.fmt_src(&mut ctx, &mut body);
-                                let v = val.fmt_src(&mut ctx, &mut body);
                                 let s0 = ctx.scratch0;
-                                writeln!(&mut body, "  0: UADD TEMP[{s0}].x, {s_idx}, {s_off}")
-                                    .ok();
+                                let s1 = ctx.scratch1;
+                                let s2 = ctx.scratch2;
+                                let s_idx = idx_op.fmt_int_src(&mut ctx, &mut body, s1);
+                                let s_off = off_op.fmt_int_src(&mut ctx, &mut body, s2);
+                                let slot = (dst_uav.index as usize).min(31);
+                                let stride = if dst_uav.reg_type == sm_reg::THREAD_GROUP_SHARED_MEMORY {
+                                    ctx.has_shared_mem = true;
+                                    ctx.tgsm_strides[slot]
+                                } else {
+                                    ctx.uav_strides[slot]
+                                };
+                                if stride > 1 {
+                                    let st_imm = ctx.add_imm_raw([stride, stride, stride, stride], true);
+                                    writeln!(&mut body, "  0: UMAD TEMP[{s0}].x, {s_idx}, IMM[{st_imm}].xxxx, {s_off}").ok();
+                                } else {
+                                    writeln!(&mut body, "  0: UADD TEMP[{s0}].x, {s_idx}, {s_off}").ok();
+                                }
+                                if dst_uav.reg_type == sm_reg::THREAD_GROUP_SHARED_MEMORY {
+                                    let base = ctx.tgsm_offsets[slot];
+                                    if base != 0 {
+                                        let base_imm = ctx.add_imm_raw([base, base, base, base], true);
+                                        writeln!(&mut body, "  0: UADD TEMP[{s0}].x, TEMP[{s0}].xxxx, IMM[{base_imm}].xxxx").ok();
+                                    }
+                                }
+                                let d = dst_uav.fmt_dst(&mut ctx, &mut body);
+                                let v = val.fmt_src(&mut ctx, &mut body);
                                 writeln!(&mut body, "  0: STORE {d}, TEMP[{s0}].xxxx, {v}").ok();
                                 emitted_ops += 2;
                             }
                         }
                     }
+                }
+            }
+            sm_opcode::ATOMIC_AND
+            | sm_opcode::ATOMIC_OR
+            | sm_opcode::ATOMIC_XOR
+            | sm_opcode::ATOMIC_IADD
+            | sm_opcode::ATOMIC_IMAX
+            | sm_opcode::ATOMIC_IMIN
+            | sm_opcode::ATOMIC_UMAX
+            | sm_opcode::ATOMIC_UMIN
+            | sm_opcode::ATOMIC_CMP_STORE => {
+                // atomic_* dst_uav_or_tgsm, dst_addr, src0 [, src1]
+                let tgsi_op = match opcode {
+                    sm_opcode::ATOMIC_AND => "ATOMAND",
+                    sm_opcode::ATOMIC_OR => "ATOMOR",
+                    sm_opcode::ATOMIC_XOR => "ATOMXOR",
+                    sm_opcode::ATOMIC_IADD => "ATOMUADD",
+                    sm_opcode::ATOMIC_IMAX => "ATOMIMAX",
+                    sm_opcode::ATOMIC_IMIN => "ATOMIMIN",
+                    sm_opcode::ATOMIC_UMAX => "ATOMUMAX",
+                    sm_opcode::ATOMIC_UMIN => "ATOMUMIN",
+                    _ => "ATOMCAS",
+                };
+                if let Some((dst_mem, n1)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    if let Some((addr_op, n2)) = decode_operand(inst, n1, &mut ctx, true) {
+                        if let Some((src0_op, n3)) = decode_operand(inst, n2, &mut ctx, true) {
+                            let s0 = ctx.scratch0;
+                            let s1 = ctx.scratch1;
+                            let s2 = ctx.scratch2;
+                            let mem_ref = emit_atomic_addr(&dst_mem, &addr_op, s0, s1, &mut ctx, &mut body);
+                            let v0 = src0_op.fmt_int_src(&mut ctx, &mut body, s1);
+                            if opcode == sm_opcode::ATOMIC_CMP_STORE {
+                                if let Some((src1_op, _)) = decode_operand(inst, n3, &mut ctx, true) {
+                                    let v1 = src1_op.fmt_int_src(&mut ctx, &mut body, s2);
+                                    writeln!(&mut body, "  0: {tgsi_op} TEMP[{s2}].x, {mem_ref}, TEMP[{s0}].xxxx, {v0}, {v1}").ok();
+                                    emitted_ops += 2;
+                                }
+                            } else {
+                                writeln!(&mut body, "  0: {tgsi_op} TEMP[{s2}].x, {mem_ref}, TEMP[{s0}].xxxx, {v0}").ok();
+                                emitted_ops += 2;
+                            }
+                        }
+                    }
+                }
+            }
+            sm_opcode::IMM_ATOMIC_IADD
+            | sm_opcode::IMM_ATOMIC_AND
+            | sm_opcode::IMM_ATOMIC_OR
+            | sm_opcode::IMM_ATOMIC_XOR
+            | sm_opcode::IMM_ATOMIC_EXCH
+            | sm_opcode::IMM_ATOMIC_IMAX
+            | sm_opcode::IMM_ATOMIC_IMIN
+            | sm_opcode::IMM_ATOMIC_UMAX
+            | sm_opcode::IMM_ATOMIC_UMIN
+            | sm_opcode::IMM_ATOMIC_CMP_EXCH => {
+                // imm_atomic_* dst_orig, dst_uav_or_tgsm, dst_addr, src0 [, src1]
+                let tgsi_op = match opcode {
+                    sm_opcode::IMM_ATOMIC_IADD => "ATOMUADD",
+                    sm_opcode::IMM_ATOMIC_AND => "ATOMAND",
+                    sm_opcode::IMM_ATOMIC_OR => "ATOMOR",
+                    sm_opcode::IMM_ATOMIC_XOR => "ATOMXOR",
+                    sm_opcode::IMM_ATOMIC_EXCH => "ATOMXCHG",
+                    sm_opcode::IMM_ATOMIC_IMAX => "ATOMIMAX",
+                    sm_opcode::IMM_ATOMIC_IMIN => "ATOMIMIN",
+                    sm_opcode::IMM_ATOMIC_UMAX => "ATOMUMAX",
+                    sm_opcode::IMM_ATOMIC_UMIN => "ATOMUMIN",
+                    _ => "ATOMCAS",
+                };
+                if let Some((orig_dst, n1)) = decode_operand(inst, op_idx, &mut ctx, true) {
+                    if let Some((dst_mem, n2)) = decode_operand(inst, n1, &mut ctx, true) {
+                        if let Some((addr_op, n3)) = decode_operand(inst, n2, &mut ctx, true) {
+                            if let Some((src0_op, n4)) = decode_operand(inst, n3, &mut ctx, true) {
+                                let s0 = ctx.scratch0;
+                                let s1 = ctx.scratch1;
+                                let s2 = ctx.scratch2;
+                                let mem_ref = emit_atomic_addr(&dst_mem, &addr_op, s0, s1, &mut ctx, &mut body);
+                                let d = if orig_dst.is_null() {
+                                    format!("TEMP[{s2}].x")
+                                } else {
+                                    orig_dst.fmt_dst(&mut ctx, &mut body)
+                                };
+                                let v0 = src0_op.fmt_int_src(&mut ctx, &mut body, s1);
+                                if opcode == sm_opcode::IMM_ATOMIC_CMP_EXCH {
+                                    if let Some((src1_op, _)) = decode_operand(inst, n4, &mut ctx, true) {
+                                        let v1 = src1_op.fmt_int_src(&mut ctx, &mut body, s2);
+                                        writeln!(&mut body, "  0: {tgsi_op} {d}, {mem_ref}, TEMP[{s0}].xxxx, {v0}, {v1}").ok();
+                                        emitted_ops += 2;
+                                    }
+                                } else {
+                                    writeln!(&mut body, "  0: {tgsi_op} {d}, {mem_ref}, TEMP[{s0}].xxxx, {v0}").ok();
+                                    emitted_ops += 2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            sm_opcode::SYNC => {
+                // D3D11_SB_SYNC_FLAGS (bits 11..14 of op_tok):
+                //   bit 11 = threads in group (`_t`), bit 12 = TGSM (`_g`),
+                //   bit 13 = UAV group (`_ugroup`), bit 14 = UAV global (`_uglobal`).
+                let sync_threads = (op_tok & (1 << 11)) != 0;
+                let sync_tgsm = (op_tok & (1 << 12)) != 0;
+                let sync_uav = (op_tok & ((1 << 13) | (1 << 14))) != 0;
+                let mut membar_mask = 0u32;
+                if sync_tgsm {
+                    membar_mask |= 8; // TGSI_MEMBAR_SHARED
+                }
+                if sync_uav {
+                    membar_mask |= 1 | 16; // TGSI_MEMBAR_SHADER_BUFFER | TGSI_MEMBAR_SHADER_IMAGE
+                }
+                if membar_mask != 0 {
+                    let m_imm = ctx.add_imm_raw([membar_mask, membar_mask, membar_mask, membar_mask], true);
+                    writeln!(&mut body, "  0: MEMBAR IMM[{m_imm}].xxxx").ok();
+                    emitted_ops += 1;
+                }
+                if sync_threads {
+                    writeln!(&mut body, "  0: BARRIER").ok();
+                    emitted_ops += 1;
                 }
             }
 
@@ -2861,6 +3486,40 @@ fn translate_sm_tokens(
         writeln!(&mut body, "  0: END").ok();
     }
 
+    // If this compute shader reads `vThreadID` (global invocation ID) or
+    // `vThreadIDInGroupFlattened` (local invocation index), initialize `TEMP[cs_sys_temp]`
+    // once at shader entry from `SV[BLOCK_ID]` and `SV[THREAD_ID]`.
+    let mut cs_prologue = String::new();
+    if stage == PipeShaderType::Compute && (ctx.uses_global_tid || ctx.uses_flat_tid) {
+        let [bx, by, bz] = ctx.cs_block_size;
+        let tid_sv = ctx.alloc_sv("THREAD_ID");
+        let sys_t = ctx.cs_sys_temp;
+        if ctx.uses_global_tid {
+            let bid_sv = ctx.alloc_sv("BLOCK_ID");
+            let bs_imm = ctx.add_imm_raw([bx, by, bz, 0], true);
+            writeln!(
+                &mut cs_prologue,
+                "  0: UMAD TEMP[{sys_t}].x, SV[{bid_sv}].xxxx, IMM[{bs_imm}].xxxx, SV[{tid_sv}].xxxx\n  0: UMAD TEMP[{sys_t}].y, SV[{bid_sv}].yyyy, IMM[{bs_imm}].yyyy, SV[{tid_sv}].yyyy\n  0: UMAD TEMP[{sys_t}].z, SV[{bid_sv}].zzzz, IMM[{bs_imm}].zzzz, SV[{tid_sv}].zzzz"
+            )
+            .ok();
+        }
+        if ctx.uses_flat_tid {
+            let bx_imm = ctx.add_imm_raw([bx, bx, bx, bx], true);
+            let bxy = bx.saturating_mul(by);
+            let bxy_imm = ctx.add_imm_raw([bxy, bxy, bxy, bxy], true);
+            writeln!(
+                &mut cs_prologue,
+                "  0: UMAD TEMP[{sys_t}].w, SV[{tid_sv}].yyyy, IMM[{bx_imm}].xxxx, SV[{tid_sv}].xxxx"
+            )
+            .ok();
+            writeln!(
+                &mut cs_prologue,
+                "  0: UMAD TEMP[{sys_t}].w, SV[{tid_sv}].zzzz, IMM[{bxy_imm}].xxxx, TEMP[{sys_t}].wwww"
+            )
+            .ok();
+        }
+    }
+
     // Assemble complete declaration block in canonical TGSI order:
     //   Header + Properties -> IN/OUT/SV -> SAMP/SVIEW -> CONST -> TEMP/ARRAY -> ADDR -> IMM -> Body
     if ctx.num_clipdist_enabled > 0 {
@@ -2880,6 +3539,9 @@ fn translate_sm_tokens(
         .ok();
     }
     decls.push_str(&io_decls);
+    if ctx.has_shared_mem {
+        writeln!(&mut decls, "DCL MEMORY[0], SHARED").ok();
+    }
     if let Some(d_idx) = ctx.depth_out_idx {
         // In Gallium TGSI fragment shaders, `gl_FragDepth` uses semantic `POSITION` (`.z`).
         writeln!(&mut decls, "DCL OUT[{d_idx}], POSITION").ok();
@@ -2985,6 +3647,9 @@ fn translate_sm_tokens(
         }
     }
 
+    if !cs_prologue.is_empty() {
+        decls.push_str(&cs_prologue);
+    }
     decls.push_str(&body);
 
     // Compute a guaranteed-safe binary `struct tgsi_token` budget for `virglrenderer`'s
@@ -3002,7 +3667,115 @@ fn translate_sm_tokens(
         num_tokens: safe_num_tokens,
         sampler_pairs: ctx.sampler_pairs,
         clip_dist_mask: ctx.clip_dist_mask,
+        req_local_mem: if ctx.has_shared_mem {
+            ctx.req_local_mem.max(4)
+        } else {
+            0
+        },
+        cs_block_size: ctx.cs_block_size,
+        cbv_bindings: ctx.cbv_bindings,
+        srv_bindings: ctx.srv_bindings,
+        sampler_bindings: ctx.sampler_bindings,
+        uav_bindings: ctx.uav_bindings,
     })
+}
+
+/// Emits 1..4 `TXF` loads from an `R32_UINT` TBO (`SAMP[slot], BUFFER`) starting at dword index
+/// `TEMP[addr_tmp].x`, populating each component enabled by `dst.mask`.
+fn emit_buffer_dword_txf(
+    dst: &DecodedOperand,
+    slot: u32,
+    addr_tmp: u32,
+    ctx: &mut TranslateCtx,
+    body: &mut String,
+) {
+    let eff_mask = if dst.mask == 0 { 0x0f } else { dst.mask & 0x0f };
+    if eff_mask == 1 {
+        let d = dst.fmt_dst(ctx, body);
+        writeln!(
+            body,
+            "  0: TXF {d}, TEMP[{addr_tmp}].xxxx, SAMP[{slot}], BUFFER"
+        )
+        .ok();
+        return;
+    }
+    let dst_base = dst.materialize_base(ctx, body);
+    let one_imm = ctx.add_imm_raw([1, 1, 1, 1], true);
+    let tmp_val = ctx.scratch2;
+    const COMP_CH: [char; 4] = ['x', 'y', 'z', 'w'];
+    let mut emitted_any = false;
+    for comp in 0..4u32 {
+        if (eff_mask & (1u8 << comp)) != 0 {
+            if emitted_any {
+                writeln!(
+                    body,
+                    "  0: UADD TEMP[{addr_tmp}].x, TEMP[{addr_tmp}].xxxx, IMM[{one_imm}].xxxx"
+                )
+                .ok();
+            }
+            writeln!(
+                body,
+                "  0: TXF TEMP[{tmp_val}].x, TEMP[{addr_tmp}].xxxx, SAMP[{slot}], BUFFER"
+            )
+            .ok();
+            writeln!(
+                body,
+                "  0: MOV {dst_base}.{}, TEMP[{tmp_val}].xxxx",
+                COMP_CH[comp as usize]
+            )
+            .ok();
+            emitted_any = true;
+        }
+    }
+}
+
+/// Computes the byte address for `atomic_*` / `imm_atomic_*` on a UAV (`BUFFER[n]`) or TGSM
+/// (`MEMORY[0]`) into `TEMP[addr_out_tmp].x` and returns the TGSI memory target name.
+fn emit_atomic_addr(
+    dst_mem: &DecodedOperand,
+    addr_op: &DecodedOperand,
+    addr_out_tmp: u32,
+    scratch_tmp: u32,
+    ctx: &mut TranslateCtx,
+    body: &mut String,
+) -> String {
+    let slot = (dst_mem.index as usize).min(31);
+    let (mem_ref, stride, tgsm_base) = if dst_mem.reg_type == sm_reg::THREAD_GROUP_SHARED_MEMORY {
+        ctx.has_shared_mem = true;
+        ("MEMORY[0]".to_string(), ctx.tgsm_strides[slot], ctx.tgsm_offsets[slot])
+    } else {
+        (format!("BUFFER[{}]", dst_mem.index), ctx.uav_strides[slot], 0u32)
+    };
+    let a = addr_op.fmt_src(ctx, body);
+    if stride > 0 {
+        // Structured atomic address packs `(struct_idx, byte_offset)` in `.xy`.
+        writeln!(body, "  0: MOV TEMP[{scratch_tmp}], {a}").ok();
+        if stride > 1 {
+            let st_imm = ctx.add_imm_raw([stride, stride, stride, stride], true);
+            writeln!(
+                body,
+                "  0: UMAD TEMP[{addr_out_tmp}].x, TEMP[{scratch_tmp}].xxxx, IMM[{st_imm}].xxxx, TEMP[{scratch_tmp}].yyyy"
+            )
+            .ok();
+        } else {
+            writeln!(
+                body,
+                "  0: UADD TEMP[{addr_out_tmp}].x, TEMP[{scratch_tmp}].xxxx, TEMP[{scratch_tmp}].yyyy"
+            )
+            .ok();
+        }
+    } else {
+        writeln!(body, "  0: MOV TEMP[{addr_out_tmp}].x, {a}").ok();
+    }
+    if tgsm_base != 0 {
+        let base_imm = ctx.add_imm_raw([tgsm_base, tgsm_base, tgsm_base, tgsm_base], true);
+        writeln!(
+            body,
+            "  0: UADD TEMP[{addr_out_tmp}].x, TEMP[{addr_out_tmp}].xxxx, IMM[{base_imm}].xxxx"
+        )
+        .ok();
+    }
+    mem_ref
 }
 
 fn decode_index_dim(
@@ -3146,6 +3919,7 @@ fn decode_operand(
                 index_dim: 0,
                 index: imm_idx,
                 secondary_index: 0,
+                tertiary_index: 0,
                 rel_dim0: None,
                 rel_dim1: None,
                 mask: 0x0f,
@@ -3168,6 +3942,7 @@ fn decode_operand(
                 index_dim: 0,
                 index: z,
                 secondary_index: 0,
+                tertiary_index: 0,
                 rel_dim0: None,
                 rel_dim1: None,
                 mask: 0x0f,
@@ -3182,8 +3957,10 @@ fn decode_operand(
 
     let mut index = 0u32;
     let mut secondary_index = 0u32;
+    let mut tertiary_index = 0u32;
     let mut rel_dim0 = None;
     let mut rel_dim1 = None;
+    let mut rel_dim2 = None;
 
     if index_dim >= 1 {
         let (v, rel, next) = decode_index_dim(inst, idx, rep0, ctx)?;
@@ -3198,16 +3975,79 @@ fn decode_operand(
         idx = next;
     }
     if index_dim >= 3 {
-        let (_, _, next) = decode_index_dim(inst, idx, rep2, ctx)?;
+        let (v, rel, next) = decode_index_dim(inst, idx, rep2, ctx)?;
+        tertiary_index = v;
+        rel_dim2 = rel;
         idx = next;
+    }
+
+    let mut out_dim = index_dim as u8;
+    // Normalize SM 5.1 instruction operands (`CB[range][reg][elem]`, `T[range][reg]`,
+    // `S[range][reg]`, `U[range][reg]`) to flat SM 5.0 TGSI slots so every instruction
+    // emitter handles SM 5.1 and multi-space bindings uniformly.
+    if ctx.is_sm51 && !ctx.in_decl {
+        match reg_type {
+            sm_reg::CONSTANT_BUFFER if out_dim >= 3 => {
+                let slot = TranslateCtx::resolve_sm51_slot(
+                    &ctx.sm51_cbv_ranges,
+                    index,
+                    secondary_index,
+                    15,
+                );
+                index = slot;
+                secondary_index = tertiary_index;
+                tertiary_index = 0;
+                rel_dim0 = None;
+                rel_dim1 = rel_dim2;
+                out_dim = 2;
+            }
+            sm_reg::RESOURCE if out_dim >= 2 => {
+                index = TranslateCtx::resolve_sm51_slot(
+                    &ctx.sm51_srv_ranges,
+                    index,
+                    secondary_index,
+                    31,
+                );
+                secondary_index = 0;
+                rel_dim0 = None;
+                rel_dim1 = None;
+                out_dim = 1;
+            }
+            sm_reg::SAMPLER if out_dim >= 2 => {
+                index = TranslateCtx::resolve_sm51_slot(
+                    &ctx.sm51_samp_ranges,
+                    index,
+                    secondary_index,
+                    31,
+                );
+                secondary_index = 0;
+                rel_dim0 = None;
+                rel_dim1 = None;
+                out_dim = 1;
+            }
+            sm_reg::UNORDERED_ACCESS_VIEW if out_dim >= 2 => {
+                index = TranslateCtx::resolve_sm51_slot(
+                    &ctx.sm51_uav_ranges,
+                    index,
+                    secondary_index,
+                    31,
+                );
+                secondary_index = 0;
+                rel_dim0 = None;
+                rel_dim1 = None;
+                out_dim = 1;
+            }
+            _ => {}
+        }
     }
 
     Some((
         DecodedOperand {
             reg_type,
-            index_dim: index_dim as u8,
+            index_dim: out_dim,
             index,
             secondary_index,
+            tertiary_index,
             rel_dim0,
             rel_dim1,
             mask,
@@ -3791,5 +4631,249 @@ mod tess_and_coverage_tests {
             "{}",
             tr.tgsi_text
         );
+    }
+
+    #[test]
+    fn compute_tgsm_structured_atomics_and_sync_emit_valid_memory_shared_tgsi() {
+        let op = |code: u32, len: u32| -> u32 { (code & 0x7ff) | ((len & 0x7f) << 24) };
+        let dst_reg = |reg_type: u32, mask: u32| -> u32 {
+            2 | (0 << 2) | ((mask & 0xf) << 4) | ((reg_type & 0xff) << 12) | (1 << 20)
+        };
+        let src_reg = |reg_type: u32| -> u32 {
+            2 | (1 << 2) | (0xE4 << 4) | ((reg_type & 0xff) << 12) | (1 << 20)
+        };
+        let src_0d = |reg_type: u32| -> u32 {
+            2 | (1 << 2) | (0xE4 << 4) | ((reg_type & 0xff) << 12)
+        };
+        let imm_u32 = |v: u32| -> [u32; 2] {
+            [1 | ((sm_reg::IMMEDIATE32 & 0xff) << 12), v]
+        };
+
+        let i0 = imm_u32(0);
+        let i1 = imm_u32(1);
+        let mut toks = vec![
+            ((PROG_COMPUTE as u32) << 16) | (5 << 4),
+            0,
+            op(sm_opcode::DCL_TEMPS, 2),
+            2,
+            op(sm_opcode::DCL_THREAD_GROUP, 4),
+            1,
+            64,
+            1,
+            op(sm_opcode::DCL_UAV_STRUCTURED, 4),
+            dst_reg(sm_reg::UNORDERED_ACCESS_VIEW, 0xf),
+            0,
+            12, // stride = 12
+            op(sm_opcode::DCL_TGSM_STRUCTURED, 5),
+            dst_reg(sm_reg::THREAD_GROUP_SHARED_MEMORY, 0xf),
+            0,
+            4,  // stride = 4
+            64, // count = 64 -> 256 bytes
+            // mov r0.x, vThreadIDInGroupFlattened
+            op(sm_opcode::MOV, 4),
+            dst_reg(sm_reg::TEMP, 0x1),
+            0,
+            src_0d(sm_reg::INPUT_THREAD_ID_IN_GROUP_FLATTENED),
+            // store_structured g0.x, r0.x, l(0), l(1)
+            op(sm_opcode::STORE_STRUCTURED, 9),
+            dst_reg(sm_reg::THREAD_GROUP_SHARED_MEMORY, 0x1),
+            0,
+            src_reg(sm_reg::TEMP),
+            0,
+            i0[0],
+            i0[1],
+            i1[0],
+            i1[1],
+            // sync_g_t (bit 11 = threads, bit 12 = tgsm)
+            op(sm_opcode::SYNC, 1) | (1 << 11) | (1 << 12),
+            // atomic_iadd g0, r0.xyxx, l(1)
+            op(sm_opcode::ATOMIC_IADD, 7),
+            dst_reg(sm_reg::THREAD_GROUP_SHARED_MEMORY, 0xf),
+            0,
+            src_reg(sm_reg::TEMP),
+            0,
+            i1[0],
+            i1[1],
+            // ld_structured r1.x, r0.x, l(0), g0.xxxx
+            op(sm_opcode::LD_STRUCTURED, 9),
+            dst_reg(sm_reg::TEMP, 0x1),
+            1,
+            src_reg(sm_reg::TEMP),
+            0,
+            i0[0],
+            i0[1],
+            src_reg(sm_reg::THREAD_GROUP_SHARED_MEMORY),
+            0,
+            // store_structured u0.x, r0.x, l(0), r1.x
+            op(sm_opcode::STORE_STRUCTURED, 9),
+            dst_reg(sm_reg::UNORDERED_ACCESS_VIEW, 0x1),
+            0,
+            src_reg(sm_reg::TEMP),
+            0,
+            i0[0],
+            i0[1],
+            src_reg(sm_reg::TEMP),
+            1,
+            op(sm_opcode::RET, 1),
+        ];
+        toks[1] = toks.len() as u32;
+        let dxbc = wrap_sm_tokens_in_dxbc(&toks);
+        let tr = translate_dxbc_to_tgsi(&dxbc).expect("translate compute TGSM shader");
+
+        assert_eq!(tr.req_local_mem, 256);
+        assert_eq!(tr.cs_block_size, [1, 64, 1]);
+        assert!(tr.tgsi_text.contains("DCL MEMORY[0], SHARED"), "{}", tr.tgsi_text);
+        assert!(tr.tgsi_text.contains("STORE MEMORY[0].x"), "{}", tr.tgsi_text);
+        assert!(tr.tgsi_text.contains("LOAD TEMP[1].x, MEMORY[0]"), "{}", tr.tgsi_text);
+        assert!(tr.tgsi_text.contains("ATOMUADD "), "{}", tr.tgsi_text);
+        assert!(tr.tgsi_text.contains("MEMBAR "), "{}", tr.tgsi_text);
+        assert!(tr.tgsi_text.contains("BARRIER\n"), "{}", tr.tgsi_text);
+        assert!(
+            !tr.tgsi_text.contains("STORE TEMP["),
+            "TGSM store must target MEMORY[0], not TEMP:\n{}",
+            tr.tgsi_text
+        );
+    }
+
+    #[test]
+    fn ubfe_and_ibfe_reverse_dxbc_operand_order_for_tgsi() {
+        let op = |code: u32, len: u32| -> u32 { (code & 0x7ff) | ((len & 0x7f) << 24) };
+        let dst_reg = |reg_type: u32, mask: u32| -> u32 {
+            2 | (0 << 2) | ((mask & 0xf) << 4) | ((reg_type & 0xff) << 12) | (1 << 20)
+        };
+        let src_reg = |reg_type: u32| -> u32 {
+            2 | (1 << 2) | (0xE4 << 4) | ((reg_type & 0xff) << 12) | (1 << 20)
+        };
+
+        // ubfe r0, r1(width), r2(offset), r3(value) -> TGSI: UBFE TEMP[0], TEMP[3], TEMP[2], TEMP[1]
+        let mut toks = vec![
+            ((PROG_PIXEL as u32) << 16) | (5 << 4),
+            0,
+            op(sm_opcode::DCL_TEMPS, 2),
+            4,
+            op(sm_opcode::UBFE, 9),
+            dst_reg(sm_reg::TEMP, 0xf),
+            0,
+            src_reg(sm_reg::TEMP),
+            1, // width
+            src_reg(sm_reg::TEMP),
+            2, // offset
+            src_reg(sm_reg::TEMP),
+            3, // value
+            op(sm_opcode::IBFE, 9),
+            dst_reg(sm_reg::TEMP, 0xf),
+            0,
+            src_reg(sm_reg::TEMP),
+            1,
+            src_reg(sm_reg::TEMP),
+            2,
+            src_reg(sm_reg::TEMP),
+            3,
+            op(sm_opcode::RET, 1),
+        ];
+        toks[1] = toks.len() as u32;
+        let dxbc = wrap_sm_tokens_in_dxbc(&toks);
+        let tr = translate_dxbc_to_tgsi(&dxbc).expect("translate UBFE/IBFE");
+        assert!(
+            tr.tgsi_text.contains("UBFE TEMP[0], TEMP[3], TEMP[2], TEMP[1]"),
+            "{}",
+            tr.tgsi_text
+        );
+        assert!(
+            tr.tgsi_text.contains("IBFE TEMP[0], TEMP[3], TEMP[2], TEMP[1]"),
+            "{}",
+            tr.tgsi_text
+        );
+    }
+
+    #[test]
+    fn ld_ms_packs_fourth_sample_index_operand_into_w_and_handles_msaa_array() {
+        let op = |code: u32, len: u32| -> u32 { (code & 0x7ff) | ((len & 0x7f) << 24) };
+        let dcl_res = |dim: u32, len: u32| -> u32 {
+            (sm_opcode::DCL_RESOURCE & 0x7ff) | ((dim & 0x1f) << 11) | ((len & 0x7f) << 24)
+        };
+        let dst_reg = |reg_type: u32, mask: u32| -> u32 {
+            2 | (0 << 2) | ((mask & 0xf) << 4) | ((reg_type & 0xff) << 12) | (1 << 20)
+        };
+        let src_reg = |reg_type: u32| -> u32 {
+            2 | (1 << 2) | (0xE4 << 4) | ((reg_type & 0xff) << 12) | (1 << 20)
+        };
+        let src_sel1 = |reg_type: u32, ch: u32| -> u32 {
+            2 | (2 << 2) | ((ch & 3) << 4) | ((reg_type & 0xff) << 12) | (1 << 20)
+        };
+
+        // dcl_resource_texture2dmsarray t0 (dim=9), ldms r0, r1, t0, r2.y
+        let mut toks = vec![
+            ((PROG_PIXEL as u32) << 16) | (5 << 4),
+            0,
+            op(sm_opcode::DCL_TEMPS, 2),
+            3,
+            dcl_res(9, 4),
+            src_reg(sm_reg::RESOURCE),
+            0,
+            0x5555, // FLOAT4 return type
+            op(sm_opcode::LD_MS, 9),
+            dst_reg(sm_reg::TEMP, 0xf),
+            0,
+            src_reg(sm_reg::TEMP),
+            1, // coord
+            src_reg(sm_reg::RESOURCE),
+            0, // t0
+            src_sel1(sm_reg::TEMP, 1),
+            2, // sample_idx = r2.y
+            op(sm_opcode::RET, 1),
+        ];
+        toks[1] = toks.len() as u32;
+        let dxbc = wrap_sm_tokens_in_dxbc(&toks);
+        let tr = translate_dxbc_to_tgsi(&dxbc).expect("translate LD_MS");
+        assert!(
+            tr.tgsi_text.contains("DCL SVIEW[0], 2D_ARRAY_MSAA"),
+            "{}",
+            tr.tgsi_text
+        );
+        assert!(
+            tr.tgsi_text.contains("MOV TEMP[3].xyz, TEMP[1]")
+                && tr.tgsi_text.contains("MOV TEMP[3].w, TEMP[2].yyyy")
+                && tr.tgsi_text.contains("TXF TEMP[0], TEMP[3], SAMP[0], 2D_ARRAY_MSAA"),
+            "{}",
+            tr.tgsi_text
+        );
+    }
+
+    #[test]
+    fn translates_sm51_multi_space_cbv_srv_sampler_and_uav_without_slot_collision() {
+        // Real Microsoft d3dcompiler_47 `ps_5_1` SHEX token stream:
+        //   CB0[0:0][1] space=0, CB1[0:0][1] space=1, S0[0:0] space=0,
+        //   T0[0:0] space=0, T1[1:1] space=2, sample + mad + add + ret.
+        let ps51_toks: [u32; 88] = [
+            0x0000_0051, 88, 0x0100_086a,
+            0x0700_0059, 0x0030_8e46, 0, 0, 0, 1, 0, // dcl_constantbuffer CB0[0:0][1], space=0
+            0x0700_0059, 0x0030_8e46, 1, 0, 0, 1, 1, // dcl_constantbuffer CB1[0:0][1], space=1
+            0x0600_005a, 0x0030_6e46, 0, 0, 0, 0,    // dcl_sampler S0[0:0], space=0
+            0x0700_1858, 0x0030_7e46, 0, 0, 0, 0x5555, 0, // dcl_resource_texture2d T0[0:0], space=0
+            0x0700_1858, 0x0030_7e46, 1, 1, 1, 0x5555, 2, // dcl_resource_texture2d T1[1:1], space=2
+            0x0300_1062, 0x0010_1032, 0, // dcl_input_ps linear v0.xy
+            0x0300_0065, 0x0010_20f2, 0, // dcl_output o0.xyzw
+            0x0200_0068, 2,              // dcl_temps 2
+            0x0b00_0045, 0x0010_00f2, 0, 0x0010_1046, 0, 0x0020_7e46, 0, 0, 0x0020_6000, 0, 0,
+            0x0b00_0045, 0x0010_00f2, 1, 0x0010_1046, 0, 0x0020_7e46, 1, 1, 0x0020_6000, 0, 0,
+            0x0b00_0032, 0x0010_00f2, 0, 0x0010_0e46, 0, 0x0030_8e46, 0, 0, 0, 0x0010_0e46, 1,
+            0x0900_0000, 0x0010_20f2, 0, 0x0010_0e46, 0, 0x0030_8e46, 1, 0, 0,
+            0x0100_003e, // ret
+        ];
+        let dxbc = wrap_sm_tokens_in_dxbc(&ps51_toks);
+        let tr = translate_dxbc_to_tgsi(&dxbc).expect("translate ps_5_1");
+        assert_eq!(tr.major_version, 5);
+        assert_eq!(tr.minor_version, 1);
+        // Space 0 b0 -> D3D slot 0 -> VirGL CONST[1]; space 1 b0 -> D3D slot 1 -> VirGL CONST[2] (no collision!).
+        assert!(tr.cbv_bindings.contains(&(0, 0, 0)), "{:?}", tr.cbv_bindings);
+        assert!(tr.cbv_bindings.contains(&(1, 0, 1)), "{:?}", tr.cbv_bindings);
+        assert!(tr.srv_bindings.contains(&(0, 0, 0)), "{:?}", tr.srv_bindings);
+        assert!(tr.srv_bindings.contains(&(2, 1, 1)), "{:?}", tr.srv_bindings);
+        assert!(tr.sampler_bindings.contains(&(0, 0, 0)), "{:?}", tr.sampler_bindings);
+        assert!(tr.tgsi_text.contains("CONST[1][0]"), "{}", tr.tgsi_text);
+        assert!(tr.tgsi_text.contains("CONST[2][0]"), "{}", tr.tgsi_text);
+        assert!(tr.tgsi_text.contains("SAMP[0], 2D"), "{}", tr.tgsi_text);
+        assert!(tr.tgsi_text.contains("SAMP[1], 2D"), "{}", tr.tgsi_text);
     }
 }

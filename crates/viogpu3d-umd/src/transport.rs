@@ -38,9 +38,9 @@ fn trim_tls_scratch(buf: &mut Vec<u8>) {
 
 use viogpu_abi::{
     ViogpuEscapeAdapterCaps, ViogpuEscapeCreateContext, ViogpuEscapeCreateResource3d,
-    ViogpuEscapeDestroyContext, ViogpuEscapeFence, ViogpuEscapeFlushScanout, ViogpuEscapeHeader,
-    ViogpuEscapeOpcode, ViogpuEscapeResourceOp, ViogpuEscapeSubmit3d, ViogpuEscapeTransfer3d,
-    ViogpuEscapeUmdDiag, ViogpuEscapeUmdLog, ViogpuStatus,
+    ViogpuEscapeDestroyContext, ViogpuEscapeFence, ViogpuEscapeFlushScanout, ViogpuEscapeGetCapset,
+    ViogpuEscapeHeader, ViogpuEscapeOpcode, ViogpuEscapeResourceOp, ViogpuEscapeSubmit3d,
+    ViogpuEscapeTransfer3d, ViogpuEscapeUmdDiag, ViogpuEscapeUmdLog, ViogpuStatus,
 };
 use virtio_gpu_proto::gpu::{VirtioGpuBox, VirtioGpuRect};
 use wddm_sys::nt::{HANDLE, HRESULT, LUID, NTSTATUS, PVOID, STATUS_SUCCESS, S_OK};
@@ -97,10 +97,15 @@ impl EscapeTransport for WddmCallbackTransport {
                     hContext: core::ptr::null_mut(),
                 };
                 // Per WDK d3dumddi.h: PFND3DDDI_ESCAPECB takes `hAdapter` (NOT `hDevice`) as parameter 1.
+                // Never fall back to `D3dkmtTransport::open_first_viogpu()` when `pfnEscapeCb` is
+                // wired up: if KMD already returned an error/timeout/device-removed status,
+                // re-opening a fresh `hDevice=0` adapter handle would duplicate commands, leak
+                // device-owned resources, and stall AppContainer processes enumerating adapters.
                 let hr: HRESULT = unsafe { esc_fn(self.h_rt_adapter, &args) };
                 if hr == S_OK {
                     return check_escape_header_status(data);
                 }
+                return Err(read_escape_header_error(data));
             }
         }
         if self.fallback.is_none() {
@@ -252,6 +257,22 @@ impl EscapeTransport for D3dkmtTransport {
     }
 }
 
+fn map_raw_escape_status(raw: i32) -> ViogpuStatus {
+    match raw {
+        0 => ViogpuStatus::Ok,
+        -1 => ViogpuStatus::InvalidMagic,
+        -2 => ViogpuStatus::UnsupportedVersion,
+        -3 => ViogpuStatus::InvalidOpcode,
+        -4 => ViogpuStatus::InvalidParameter,
+        -5 => ViogpuStatus::BufferTooSmall,
+        -6 => ViogpuStatus::NotSupported,
+        -7 => ViogpuStatus::OutOfMemory,
+        -8 => ViogpuStatus::NotFound,
+        -9 => ViogpuStatus::Timeout,
+        _ => ViogpuStatus::DeviceError,
+    }
+}
+
 fn check_escape_header_status(data: &[u8]) -> Result<(), ViogpuStatus> {
     if data.len() < size_of::<ViogpuEscapeHeader>() {
         return Err(ViogpuStatus::BufferTooSmall);
@@ -260,7 +281,19 @@ fn check_escape_header_status(data: &[u8]) -> Result<(), ViogpuStatus> {
     if hdr.status == ViogpuStatus::Ok as i32 {
         Ok(())
     } else {
-        Err(ViogpuStatus::DeviceError)
+        Err(map_raw_escape_status(hdr.status))
+    }
+}
+
+fn read_escape_header_error(data: &[u8]) -> ViogpuStatus {
+    if data.len() < size_of::<ViogpuEscapeHeader>() {
+        return ViogpuStatus::DeviceError;
+    }
+    let hdr = unsafe { core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeHeader) };
+    if hdr.status != ViogpuStatus::Ok as i32 {
+        map_raw_escape_status(hdr.status)
+    } else {
+        ViogpuStatus::DeviceError
     }
 }
 
@@ -292,6 +325,47 @@ pub fn query_adapter_caps(
         return Err(ViogpuStatus::NotSupported);
     }
     Ok(req)
+}
+
+/// Queries the host VirGL capset (`VIRGL` / `VIRGL2`) for `virgl_caps_v1.max_samples`
+/// (byte offset 284 in the capset payload) and clamps it to the largest supported power of two
+/// in `{1, 2, 4, 8}`. Falls back to `4` (mandatory D3D11 FL11 MSAA) when the capset is unavailable.
+pub fn escape_query_virgl_max_samples(transport: &mut dyn EscapeTransport) -> u32 {
+    const VIRGL_CAPS_V1_MAX_SAMPLES_OFF: usize = 284;
+    let hdr_sz = size_of::<ViogpuEscapeGetCapset>();
+    let mut buf = vec![0u8; hdr_sz + 512];
+    for idx in 0..4u32 {
+        let mut req = ViogpuEscapeGetCapset {
+            header: ViogpuEscapeHeader::new(ViogpuEscapeOpcode::GetCapset, buf.len() as u32),
+            capset_index: idx,
+            capset_id: 0,
+            capset_version: 0,
+            capset_size: 512,
+        };
+        req.header.status = ViogpuStatus::NotSupported as i32;
+        unsafe {
+            core::ptr::write_unaligned(buf.as_mut_ptr() as *mut ViogpuEscapeGetCapset, req);
+        }
+        if transport.escape(&mut buf).is_err() {
+            continue;
+        }
+        let resp =
+            unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const ViogpuEscapeGetCapset) };
+        if (resp.capset_id == 1 || resp.capset_id == 2)
+            && (resp.capset_size as usize) >= VIRGL_CAPS_V1_MAX_SAMPLES_OFF + 4
+        {
+            let off = hdr_sz + VIRGL_CAPS_V1_MAX_SAMPLES_OFF;
+            let raw = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            return match raw {
+                8.. => 8,
+                4..=7 => 4,
+                2..=3 => 2,
+                1 => 1,
+                0 => 4,
+            };
+        }
+    }
+    4
 }
 
 pub fn escape_create_context(
@@ -537,8 +611,36 @@ pub fn escape_wait_fence(
             size_of::<ViogpuEscapeFence>(),
         )
     };
+    match transport.escape(slice) {
+        Ok(()) => Ok(req.signaled != 0),
+        Err(ViogpuStatus::Timeout) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Non-blocking fence completion poll (`PollFence`) returning `(signaled, last_completed_fence)`.
+pub fn escape_poll_fence(
+    transport: &mut dyn EscapeTransport,
+    fence_id: u64,
+) -> Result<(bool, u64), ViogpuStatus> {
+    let mut req = ViogpuEscapeFence {
+        header: ViogpuEscapeHeader::new(
+            ViogpuEscapeOpcode::PollFence,
+            size_of::<ViogpuEscapeFence>() as u32,
+        ),
+        fence_id,
+        timeout_ms: 0,
+        signaled: 0,
+        last_completed_fence: 0,
+    };
+    let slice = unsafe {
+        core::slice::from_raw_parts_mut(
+            (&mut req as *mut ViogpuEscapeFence) as *mut u8,
+            size_of::<ViogpuEscapeFence>(),
+        )
+    };
     transport.escape(slice)?;
-    Ok(req.signaled != 0)
+    Ok((req.signaled != 0, req.last_completed_fence))
 }
 
 /// Uploads guest pixel/buffer bytes into a host 3D VirGL resource via `TransferToHost3d`.

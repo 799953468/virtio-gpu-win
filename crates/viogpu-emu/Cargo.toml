@@ -13,3 +13,6 @@ virtio-gpu-proto = { workspace = true, features = ["std"] }
 viogpu-abi = { workspace = true, features = ["std"] }
 virtio-gpu-device = { workspace = true, features = ["std"] }
 viogpu3d-umd = { path = "../viogpu3d-umd" }
+
+[dev-dependencies]
+wddm-sys = { workspace = true, features = ["std"] }

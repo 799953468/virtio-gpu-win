@@ -67,10 +67,12 @@ use crate::dxbc_to_tgsi::{translate_dxbc_to_tgsi_with_sigs, ShaderTranslateError
 use crate::transport::{
     escape_attach_resource, escape_create_context, escape_create_resource_3d,
     escape_create_resource_3d_ex, escape_destroy_context, escape_destroy_resource,
-    escape_detach_resource, escape_flush_scanout, escape_report_umd_diag, escape_report_umd_log,
-    escape_submit_3d_dwords, escape_transfer_from_host_3d, escape_transfer_from_host_3d_inplace,
-    escape_transfer_to_host_3d, escape_transfer_to_host_3d_inplace, escape_wait_fence,
-    D3dkmtTransport, EscapeTransport, WddmCallbackTransport,
+    escape_detach_resource, escape_flush_scanout, escape_poll_fence,
+    escape_query_virgl_max_samples, escape_report_umd_diag, escape_report_umd_log,
+    escape_submit_3d_dwords, escape_transfer_from_host_3d,
+    escape_transfer_from_host_3d_inplace, escape_transfer_to_host_3d,
+    escape_transfer_to_host_3d_inplace, escape_wait_fence, D3dkmtTransport, EscapeTransport,
+    WddmCallbackTransport,
 };
 
 /// UMD Adapter state created in `OpenAdapter10_2`.
@@ -201,6 +203,7 @@ pub struct UmdResource {
     pub depth: u32,
     pub mip_levels: u32,
     pub array_size: u32,
+    pub nr_samples: u32,
     pub num_rows: u32,
     pub row_pitch: u32,
     pub depth_pitch: u32,
@@ -217,14 +220,33 @@ pub struct UmdResource {
     /// Enables fast `u64` dirty-range diffing on `Unmap` so updating 256 bytes inside a
     /// 64 KiB-512 KiB dynamic VB/CB/TBO uploads only the modified span instead of the whole buffer.
     pub uploaded_snapshot: Vec<u8>,
-    /// First `(PipeFormat, first_elem, last_elem)` Buffer SRV bound directly to `host_res_id`.
+    /// Structure byte stride for `D3D11_RESOURCE_MISC_BUFFER_STRUCTURED` buffers (0 otherwise).
+    pub byte_stride: u32,
+    /// First `(PipeFormat, first_elem, last_elem)` Buffer SRV bound directly to `host_res_id`
+    /// (only when `first_elem == 0`, so `glTexBufferRange` always receives byte offset `0`).
     pub primary_tbo_key: Option<(PipeFormat, u32, u32)>,
     /// Mirror host `PIPE_BUFFER` aliases for additional Buffer SRVs on this same buffer with a
-    /// different format or element range. Upstream `virglrenderer` stores a single `tbo_tex_id`
-    /// per `vrend_resource` rather than per `vrend_sampler_view`, so binding two different-format
-    /// views (e.g. Direct2D's `R16_SINT` + `R16G16_UINT` on one 512 KiB vector glyph buffer)
-    /// would otherwise overwrite the first view's `GL_TEXTURE_BUFFER` internalformat.
-    pub tbo_alias_res: Vec<((PipeFormat, u32, u32), u32)>,
+    /// different format or any non-zero `FirstElement`.
+    /// 1) Upstream `virglrenderer` stores a single `tbo_tex_id` per `vrend_resource` rather than
+    ///    per `vrend_sampler_view`, so binding two different-format views on one buffer would
+    ///    overwrite the first view's `GL_TEXTURE_BUFFER` internalformat.
+    /// 2) OpenGL `glTexBufferRange` requires `offset` to be aligned to
+    ///    `GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT` (4..256 B depending on host GPU); passing an
+    ///    unaligned `first_elem * bpe` (e.g. `R8_UINT` `FirstElement=1..3`, `R16_SINT` `FirstElement=1`)
+    ///    causes `virglrenderer` to set `ctx->in_error = true` and permanently freeze the context.
+    ///    Range-slicing any `first_elem > 0` view into an alias starting at byte offset `0` keeps
+    ///    `glTexBufferRange`'s host offset unconditionally `0`.
+    pub tbo_alias_res: Vec<TboAlias>,
+}
+
+/// Host `PIPE_BUFFER` mirror backing a Buffer SRV starting at `src_byte_offset` of length `byte_len`.
+#[derive(Debug, Clone, Copy)]
+pub struct TboAlias {
+    pub key: (PipeFormat, u32, u32),
+    pub host_res_id: u32,
+    pub src_byte_offset: u32,
+    pub byte_len: u32,
+    pub ref_count: u32,
 }
 
 /// Metadata retained for each RenderTargetView so `RotateResourceIdentities` can cleanly
@@ -238,12 +260,25 @@ pub struct RtvMeta {
     pub last_layer: u16,
 }
 
-/// Metadata retained for each ShaderResourceView to support GPU `GenerateMips` and
-/// `RotateResourceIdentities` rebinding.
+/// Metadata retained for each DepthStencilView so `ClearView` clamps rects accurately and
+/// `RotateResourceIdentities` / `DestroyResource` can rebind/unbind cleanly.
+#[derive(Debug, Clone, Copy)]
+pub struct DsvMeta {
+    pub res_ptr: *mut UmdResource,
+    pub pipe_format: PipeFormat,
+    pub level: u32,
+    pub first_layer: u16,
+    pub last_layer: u16,
+}
+
+/// Metadata retained for each ShaderResourceView to support GPU `GenerateMips`,
+/// `RotateResourceIdentities` rebinding, and `TboAlias` refcounted destruction.
 #[derive(Debug, Clone, Copy)]
 pub struct SrvMeta {
     pub res_ptr: *mut UmdResource,
     pub host_res_id: u32,
+    /// Non-zero when this SRV holds a reference on a `TboAlias` host buffer in `res_ptr`.
+    pub tbo_alias_res_id: u32,
     pub target: PipeTextureTarget,
     pub pipe_format: PipeFormat,
     pub width: u32,
@@ -259,6 +294,7 @@ pub struct SrvMeta {
 /// Metadata retained for each UnorderedAccessView (Buffer SSBO or Texture Image UAV).
 #[derive(Debug, Clone, Copy)]
 pub struct UavMeta {
+    pub res_ptr: *mut UmdResource,
     pub host_res_id: u32,
     pub pipe_format: PipeFormat,
     pub is_buffer: bool,
@@ -270,6 +306,15 @@ pub struct UavMeta {
     pub last_layer: u32,
     pub first_byte: u32,
     pub byte_len: u32,
+}
+
+/// Metadata retained for each D3D11 Query object (`Event`, `Occlusion`, `Timestamp`, etc.)
+/// so `QueryGetData` polls non-blockingly via `PollFence` and respects `DO_NOT_FLUSH`.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryMeta {
+    pub query_type: u32,
+    pub submitted_fence: u64,
+    pub needs_flush: bool,
 }
 
 impl UmdResource {
@@ -463,18 +508,26 @@ pub struct UmdDevice {
     pub interface_version: u32,
     pub build_version: u32,
     pub h_rt_device: HANDLE,
+    pub h_rt_core_layer: D3D10DDI_HRTCORELAYER,
+    pub pfn_set_error_cb: Option<unsafe extern "system" fn(D3D10DDI_HRTCORELAYER, HRESULT)>,
     pub kt_callbacks: *const D3DDDI_DEVICECALLBACKS,
     pub dxgi_callbacks: *const DXGI_DDI_BASE_CALLBACKS,
     pub h_kmt_context: HANDLE,
     pub h_paging_queue: D3DKMT_HANDLE,
     pub h_paging_sync_object: D3DKMT_HANDLE,
     pub paging_fence_va: *const u64,
+    /// Highest `PagingFenceValue` returned by `pfnMapGpuVirtualAddressCb` / `pfnMakeResidentCb` /
+    /// `pfnReclaimAllocations2Cb` that `h_kmt_context` must wait on before `pfnSubmitCommandCb`.
+    pub pending_paging_fence: u64,
+    pub waited_paging_fence: u64,
     /// Dedicated 4 KiB WDDM 2.0 command buffer allocation mapped into GPU VA space so
     /// `pfnSubmitCommandCb` submits real non-zero GPU virtual command packets to `VidSch`.
     pub cmd_buf_alloc: D3DKMT_HANDLE,
     pub cmd_buf_gpu_va: u64,
     pub ctx_id: u32,
     pub sub_ctx_id: u32,
+    /// Host VirGL `max_samples` cap (`1`, `2`, `4`, or `8`), queried once at device creation.
+    pub host_max_samples: u32,
     pub encoder: VirglEncoder,
     /// Reusable DWORD buffer swapped with `encoder` in `flush()` for zero-copy submission.
     pub flush_scratch: Vec<u32>,
@@ -535,17 +588,25 @@ pub struct UmdDevice {
     pub shader_sampler_pairs: FastU32Map<Vec<(u32, u32)>>,
     /// Bitmask of enabled `SV_ClipDistance` planes (`0..8`) per pre-rasterizer shader handle.
     pub shader_clip_masks: FastU32Map<u8>,
+    /// Compute shader fixed workgroup size (`[x, y, z]`) per compute shader handle.
+    pub shader_cs_block_sizes: FastU32Map<[u32; 3]>,
     pub marker_mode: u32,
     pub hw_protection_enabled: bool,
     pub shaders: FastU32Map<PipeShaderType>,
     pub surfaces: FastU32Map<u32>, // surface_handle -> host_res_id
     pub rtv_resources: FastU32Map<*mut UmdResource>, // rtv_handle -> UmdResource
     pub rtv_metas: FastU32Map<RtvMeta>, // rtv_handle -> RtvMeta (for RotateResourceIdentities)
+    pub dsv_metas: FastU32Map<DsvMeta>, // dsv_handle -> DsvMeta
     /// Shared/present Aperture resources rendered or copied to since the last Aperture sync
     /// so `Flush` (`IDXGIKeyedMutex::ReleaseSync` / DComp / WARP / RDP) sees live VirGL pixels.
     pub dirty_aperture_resources: Vec<*mut UmdResource>,
     pub srv_metas: FastU32Map<SrvMeta>,
     pub uav_metas: FastU32Map<UavMeta>,
+    /// Currently bound host UAV buffer/image resource IDs per stage (slots 0..16) so unbinds
+    /// and resource destruction always emit explicit host unbinds.
+    pub bound_uav_bufs: [[u32; 16]; 6],
+    pub bound_uav_imgs: [[u32; 16]; 6],
+    pub queries: FastU32Map<QueryMeta>,
     pub resources: Vec<u32>,
     pub last_submitted_fence: u64,
     /// Throttled telemetry bitmask already sent to KMD for this device (zero hot-path overhead).
@@ -579,6 +640,7 @@ impl UmdDevice {
     /// Creates a new D3D11-over-VirGL UMD device backed by any `EscapeTransport`.
     pub fn new(mut transport: Box<dyn EscapeTransport>) -> Result<Self, viogpu_abi::ViogpuStatus> {
         let ctx_id = escape_create_context(transport.as_mut(), capset::VIRGL2, "viogpu3d-d3d11")?;
+        let host_max_samples = escape_query_virgl_max_samples(transport.as_mut());
         let mut encoder = VirglEncoder::with_capacity(1024);
         encoder.create_sub_ctx(1);
         encoder.set_sub_ctx(1);
@@ -613,16 +675,23 @@ impl UmdDevice {
             interface_version: D3D11_0_DDI_INTERFACE_VERSION,
             build_version: D3D11_0_DDI_BUILD_VERSION,
             h_rt_device: core::ptr::null_mut(),
+            h_rt_core_layer: D3D10DDI_HRTCORELAYER {
+                handle: core::ptr::null_mut(),
+            },
+            pfn_set_error_cb: None,
             kt_callbacks: core::ptr::null(),
             dxgi_callbacks: core::ptr::null(),
             h_kmt_context: core::ptr::null_mut(),
             h_paging_queue: 0,
             h_paging_sync_object: 0,
             paging_fence_va: core::ptr::null(),
+            pending_paging_fence: 0,
+            waited_paging_fence: 0,
             cmd_buf_alloc: 0,
             cmd_buf_gpu_va: 0,
             ctx_id,
             sub_ctx_id: 1,
+            host_max_samples,
             encoder,
             flush_scratch: Vec::with_capacity(1024),
             pack_scratch: Vec::new(),
@@ -687,15 +756,20 @@ impl UmdDevice {
             samplers_dirty: [false; 6],
             shader_sampler_pairs: FastU32Map::default(),
             shader_clip_masks: FastU32Map::default(),
+            shader_cs_block_sizes: FastU32Map::default(),
             marker_mode: 0,
             hw_protection_enabled: false,
             shaders: FastU32Map::default(),
             surfaces: FastU32Map::default(),
             rtv_resources: FastU32Map::default(),
             rtv_metas: FastU32Map::default(),
+            dsv_metas: FastU32Map::default(),
             dirty_aperture_resources: Vec::new(),
             srv_metas: FastU32Map::default(),
             uav_metas: FastU32Map::default(),
+            bound_uav_bufs: [[0; 16]; 6],
+            bound_uav_imgs: [[0; 16]; 6],
+            queries: FastU32Map::default(),
             resources: Vec::new(),
             last_submitted_fence: 0,
             reported_diag_flags: 0,
@@ -886,11 +960,12 @@ impl UmdDevice {
     ) -> Result<u32, ShaderTranslateError> {
         let translated = translate_dxbc_to_tgsi_with_sigs(dxbc, input_sys_values)?;
         let handle = self.alloc_handle();
-        self.encoder.create_shader(
+        self.encoder.create_shader_with_local_mem(
             handle,
             translated.stage,
             &translated.tgsi_text,
             translated.num_tokens,
+            translated.req_local_mem,
         );
         self.shaders.insert(handle, translated.stage);
         if !translated.sampler_pairs.is_empty() {
@@ -900,6 +975,10 @@ impl UmdDevice {
         if translated.clip_dist_mask != 0 {
             self.shader_clip_masks
                 .insert(handle, translated.clip_dist_mask);
+        }
+        if translated.stage == PipeShaderType::Compute {
+            self.shader_cs_block_sizes
+                .insert(handle, translated.cs_block_size);
         }
         self.maybe_auto_flush();
         Ok(handle)
@@ -1428,9 +1507,18 @@ impl UmdDevice {
     }
 
     pub fn dispatch(&mut self, groups_x: u32, groups_y: u32, groups_z: u32) {
+        if groups_x == 0 || groups_y == 0 || groups_z == 0 {
+            return;
+        }
+        let cs_handle = self.active_shaders[PipeShaderType::Compute as usize];
+        let block = self
+            .shader_cs_block_sizes
+            .get(&cs_handle)
+            .copied()
+            .unwrap_or([1, 1, 1]);
         self.sync_sampler_bindings();
         self.encoder
-            .launch_grid([1, 1, 1], [groups_x, groups_y, groups_z]);
+            .launch_grid(block, [groups_x, groups_y, groups_z]);
     }
 
     /// Flushes the encoded VirGL 3D command stream to `viogpu3d.sys` and returns the VirtIO fence ID.
@@ -1518,6 +1606,16 @@ impl UmdDevice {
             self.flush_scratch.shrink_to(16 * 1024);
         }
         self.active_rtvs_dirty_marked = false;
+        // Stamp any pending queries ended before this flush with `last_fence` so `QueryGetData`
+        // can poll non-blockingly without re-flushing.
+        if !self.queries.is_empty() {
+            for q in self.queries.values_mut() {
+                if q.needs_flush {
+                    q.submitted_fence = last_fence;
+                    q.needs_flush = false;
+                }
+            }
+        }
         if let Some(st) = submit_err {
             return Err(st);
         }
@@ -1529,6 +1627,10 @@ impl UmdDevice {
             && !self.h_rt_device.is_null()
         {
             unsafe {
+                // WDDM 2.0 contract: wait on any outstanding `PagingFenceValue` from
+                // `pfnMapGpuVirtualAddressCb` / `pfnMakeResidentCb` / `pfnReclaimAllocations2Cb`
+                // before submitting work referencing those GPU VAs on `h_kmt_context`.
+                self.sync_paging_fence_for_gpu();
                 if let Some(submit_cb) = (*self.kt_callbacks).pfnSubmitCommandCb {
                     let mut submit_priv = viogpu_abi::ViogpuSubmitPrivateData::new(
                         self.ctx_id,
@@ -1556,6 +1658,63 @@ impl UmdDevice {
         }
 
         Ok(last_fence)
+    }
+
+    /// Reports a WDK-allowed error/status HRESULT back to the D3D11 core runtime via
+    /// `pfnSetErrorCb`. Never call with `S_OK`.
+    #[inline]
+    pub fn set_error(&self, hr: HRESULT) {
+        if hr == S_OK {
+            return;
+        }
+        if let Some(cb) = self.pfn_set_error_cb {
+            if !self.h_rt_core_layer.handle.is_null() {
+                unsafe {
+                    cb(self.h_rt_core_layer, hr);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn note_paging_fence(&mut self, fence: u64) {
+        if fence > self.pending_paging_fence {
+            self.pending_paging_fence = fence;
+        }
+    }
+
+    /// Inserts a GPU wait on the WDDM 2.0 paging monitored fence whenever newly mapped/made-resident
+    /// allocations have a pending `PagingFenceValue` not yet observed on `paging_fence_va`.
+    pub unsafe fn sync_paging_fence_for_gpu(&mut self) {
+        let target = self.pending_paging_fence;
+        if target == 0
+            || target <= self.waited_paging_fence
+            || self.h_paging_sync_object == 0
+            || self.h_kmt_context.is_null()
+            || self.kt_callbacks.is_null()
+            || self.h_rt_device.is_null()
+        {
+            return;
+        }
+        if !self.paging_fence_va.is_null() {
+            let cur = core::ptr::read_volatile(self.paging_fence_va);
+            if cur >= target {
+                self.waited_paging_fence = target;
+                return;
+            }
+        }
+        if let Some(wait_gpu_cb) = (*self.kt_callbacks).pfnWaitForSynchronizationObjectFromGpuCb {
+            let handles = [self.h_paging_sync_object];
+            let fence_vals = [target];
+            let mut req: D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU = core::mem::zeroed();
+            req.hContext = self.h_kmt_context;
+            req.ObjectCount = 1;
+            req.ObjectHandleArray = handles.as_ptr();
+            req.u.MonitoredFenceValueArray = fence_vals.as_ptr();
+            if wait_gpu_cb(self.h_rt_device, &req) == S_OK {
+                self.waited_paging_fence = target;
+            }
+        }
     }
 
     /// Flushes and waits for GPU completion of the submitted VirtIO fence.
@@ -2225,8 +2384,16 @@ fn upload_buffer_synchronized(
             dev.upload_ring_cursor = 0;
             let wait_f = dev.upload_ring_fences[next];
             if wait_f != 0 {
-                let _ = escape_wait_fence(dev.transport.as_mut(), wait_f, 2000);
-                dev.upload_ring_fences[next] = 0;
+                let ready = matches!(
+                    escape_wait_fence(dev.transport.as_mut(), wait_f, 2000),
+                    Ok(true)
+                ) || matches!(
+                    escape_wait_fence(dev.transport.as_mut(), wait_f, 2000),
+                    Ok(true)
+                );
+                if ready {
+                    dev.upload_ring_fences[next] = 0;
+                }
             }
             cur = next;
         }
@@ -2355,31 +2522,42 @@ fn upload_buffer_synchronized(
 }
 
 /// Mirrors a GPU-side byte range `[dst_off .. dst_off + len)` from `res.host_res_id` into any
-/// multi-format `GL_TEXTURE_BUFFER` alias buffers created for `res`.
+/// multi-format or range-sliced `GL_TEXTURE_BUFFER` alias buffers created for `res`.
 fn mirror_buffer_tbo_aliases(dev: &mut UmdDevice, res: &UmdResource, dst_off: u32, len: u32) {
     if res.host_res_id == 0 || len == 0 || res.tbo_alias_res.is_empty() {
         return;
     }
-    for &(_, alias_res_id) in &res.tbo_alias_res {
-        if alias_res_id != 0 {
+    let upd_end = dst_off.saturating_add(len);
+    let mut mirrored = false;
+    for alias in &res.tbo_alias_res {
+        if alias.host_res_id == 0 || alias.byte_len == 0 {
+            continue;
+        }
+        let alias_end = alias.src_byte_offset.saturating_add(alias.byte_len);
+        let ov_start = dst_off.max(alias.src_byte_offset);
+        let ov_end = upd_end.min(alias_end);
+        if ov_end > ov_start {
             dev.encoder.resource_copy_region(
-                alias_res_id,
+                alias.host_res_id,
                 0,
-                dst_off,
+                ov_start - alias.src_byte_offset,
                 0,
                 0,
                 res.host_res_id,
                 0,
-                dst_off,
+                ov_start,
                 0,
                 0,
-                len,
+                ov_end - ov_start,
                 1,
                 1,
             );
+            mirrored = true;
         }
     }
-    dev.maybe_auto_flush();
+    if mirrored {
+        dev.maybe_auto_flush();
+    }
 }
 
 fn upload_resource_to_host(dev: &mut UmdDevice, res: &mut UmdResource) {
@@ -2629,9 +2807,15 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
         return;
     }
 
-    // Skip transfer altogether if this resource has already been downloaded and no GPU write
-    // or copy has touched it since the previous `Map(READ)`.
-    if res.has_downloaded_once && !res.dirty_read_full && res.dirty_read_box.is_none() {
+    // Skip transfer only for process-private resources that have already been downloaded and
+    // have no local GPU write/copy since the previous `Map(READ)`. Shared/opened resources
+    // (`dwm.exe` -> `RdpIdd.dll`) can be updated by another process at any time.
+    if !res.is_opened
+        && !res.is_shared
+        && res.has_downloaded_once
+        && !res.dirty_read_full
+        && res.dirty_read_box.is_none()
+    {
         return;
     }
 
@@ -2721,7 +2905,10 @@ fn download_resource_from_host(dev: &mut UmdDevice, res: &mut UmdResource) {
     // Fast path for partial dirty sub-rect readback (e.g., `RdpIdd.dll` `CopySubresourceRegion`
     // updating a cursor, text caret, button, or dragged window inside a persistent 4K staging
     // texture): read ONLY the dirty bounding box instead of all 33.2 MiB!
-    if res.has_downloaded_once
+    // Never use the partial shortcut on shared/opened surfaces directly mutated by another process.
+    if !res.is_opened
+        && !res.is_shared
+        && res.has_downloaded_once
         && !res.dirty_read_full
         && res.target == PipeTextureTarget::Texture2d
         && !res.pipe_format.is_block_compressed()
@@ -3750,16 +3937,23 @@ unsafe extern "system" fn umd_create_device(
                 interface_version: iface,
                 build_version: build,
                 h_rt_device: core::ptr::null_mut(),
+                h_rt_core_layer: D3D10DDI_HRTCORELAYER {
+                    handle: core::ptr::null_mut(),
+                },
+                pfn_set_error_cb: None,
                 kt_callbacks: core::ptr::null(),
                 dxgi_callbacks: core::ptr::null(),
                 h_kmt_context: core::ptr::null_mut(),
                 h_paging_queue: 0,
                 h_paging_sync_object: 0,
                 paging_fence_va: core::ptr::null(),
+                pending_paging_fence: 0,
+                waited_paging_fence: 0,
                 cmd_buf_alloc: 0,
                 cmd_buf_gpu_va: 0,
                 ctx_id: 0,
                 sub_ctx_id: 1,
+                host_max_samples: 4,
                 encoder: VirglEncoder::new(),
                 flush_scratch: Vec::new(),
                 pack_scratch: Vec::new(),
@@ -3824,15 +4018,20 @@ unsafe extern "system" fn umd_create_device(
                 samplers_dirty: [false; 6],
                 shader_sampler_pairs: FastU32Map::default(),
                 shader_clip_masks: FastU32Map::default(),
+                shader_cs_block_sizes: FastU32Map::default(),
                 marker_mode: 0,
                 hw_protection_enabled: false,
                 shaders: FastU32Map::default(),
                 surfaces: FastU32Map::default(),
                 rtv_resources: FastU32Map::default(),
                 rtv_metas: FastU32Map::default(),
+                dsv_metas: FastU32Map::default(),
                 dirty_aperture_resources: Vec::new(),
                 srv_metas: FastU32Map::default(),
                 uav_metas: FastU32Map::default(),
+                bound_uav_bufs: [[0; 16]; 6],
+                bound_uav_imgs: [[0; 16]; 6],
+                queries: FastU32Map::default(),
                 resources: Vec::new(),
                 last_submitted_fence: 0,
                 reported_diag_flags: 0,
@@ -3857,6 +4056,14 @@ unsafe extern "system" fn umd_create_device(
     dev.interface_version = iface;
     dev.build_version = build;
     dev.h_rt_device = (*args).hRTDevice.handle;
+    dev.h_rt_core_layer = (*args).hRTCoreLayer;
+    if !(*args).p11UMCallbacks.is_null() {
+        // Offset 0 of `D3D10DDI_CORELAYER_DEVICECALLBACKS` (and all D3D11 versions) is `pfnSetErrorCb`.
+        dev.pfn_set_error_cb = core::ptr::read_unaligned(
+            (*args).p11UMCallbacks
+                as *const Option<unsafe extern "system" fn(D3D10DDI_HRTCORELAYER, HRESULT)>,
+        );
+    }
     dev.kt_callbacks = (*args).pKTCallbacks;
     dev.dxgi_callbacks = (*args).DXGIBaseDDI.pDXGIBaseCallbacks;
 
@@ -3976,6 +4183,9 @@ unsafe extern "system" fn umd_create_device(
                                 && map_req.VirtualAddress != 0
                             {
                                 dev.cmd_buf_gpu_va = map_req.VirtualAddress;
+                                if mhr != S_OK && map_req.PagingFenceValue != 0 {
+                                    dev.note_paging_fence(map_req.PagingFenceValue);
+                                }
                             }
                         }
                         if let Some(make_res) = kt.pfnMakeResidentCb {
@@ -3989,7 +4199,12 @@ unsafe extern "system" fn umd_create_device(
                                 PagingFenceValue: 0,
                                 NumBytesToTrim: 0,
                             };
-                            let _ = make_res(dev.h_rt_device, &mut mr);
+                            let rhr = make_res(dev.h_rt_device, &mut mr);
+                            if (rhr == 0x0000_0103 || rhr == (0x8000_000Au32 as i32))
+                                && mr.PagingFenceValue != 0
+                            {
+                                dev.note_paging_fence(mr.PagingFenceValue);
+                            }
                         }
                     }
                 }
@@ -4144,6 +4359,8 @@ unsafe extern "system" fn umd_create_device(
     f.pfnResourceUpdateSubresourceUP = umd_resource_update_subresource_up as PVOID;
     f.pfnSetViewports = Some(umd_set_viewports);
     f.pfnSetScissorRects = Some(umd_set_scissor_rects);
+    f.pfnQueryEnd = umd_query_end as PVOID;
+    f.pfnQueryBegin = umd_query_begin as PVOID;
     f.pfnClearRenderTargetView = Some(umd_clear_rtv);
     f.pfnClearDepthStencilView = Some(umd_clear_dsv);
     f.pfnQueryGetData = umd_query_get_data as PVOID;
@@ -4323,6 +4540,7 @@ unsafe extern "system" fn dxgi_present(args: *mut DXGI_DDI_ARG_PRESENT) -> HRESU
                     d.width,
                     d.height,
                     d.is_scanout_primary,
+                    d.mip_levels.max(1),
                 )
             })
         } else {
@@ -4333,27 +4551,44 @@ unsafe extern "system" fn dxgi_present(args: *mut DXGI_DDI_ARG_PRESENT) -> HRESU
         // Blt Present: when DXGI specifies a distinct `hDstResource` (DWM redirection surface,
         // windowed swapchain, or RDP indirect capture surface), copy `src -> dst` in VirGL
         // BEFORE flushing and calling `pfnPresentCb` so the destination never stays solid black.
+        let mut copied_to_dst = false;
         if p.hSurfaceToPresent != 0 && p.hDstResource != 0 && p.hSurfaceToPresent != p.hDstResource {
-            if let (Some(src), Some((_, dst_host_id, dst_w, dst_h, _))) = (get_res(h_src), dst_info) {
+            if let (Some(src), Some((_, dst_host_id, dst_w, dst_h, _, dst_mips))) =
+                (get_res(h_src), dst_info)
+            {
                 if src.host_res_id != 0 && dst_host_id != 0 {
-                    let w = src.width.min(dst_w).max(1);
-                    let h = src.height.min(dst_h).max(1);
+                    let src_mips = src.mip_levels.max(1);
+                    let src_level = p.SrcSubResourceIndex % src_mips;
+                    let src_layer = p.SrcSubResourceIndex / src_mips;
+                    let dst_level = p.DstSubResourceIndex % dst_mips;
+                    let dst_layer = p.DstSubResourceIndex / dst_mips;
+                    let w = ((src.width >> src_level).max(1))
+                        .min((dst_w >> dst_level).max(1));
+                    let h = ((src.height >> src_level).max(1))
+                        .min((dst_h >> dst_level).max(1));
                     dev.encoder.resource_copy_region(
                         dst_host_id,
-                        p.DstSubResourceIndex,
+                        dst_level,
                         0,
                         0,
-                        0,
+                        dst_layer,
                         src.host_res_id,
-                        p.SrcSubResourceIndex,
+                        src_level,
                         0,
                         0,
-                        0,
+                        src_layer,
                         w,
                         h,
                         1,
                     );
+                    copied_to_dst = true;
                 }
+            }
+        }
+        if copied_to_dst {
+            if let Some(dst) = get_res(h_dst) {
+                dst.mark_dirty_read_full();
+                dst.mark_dirty_aperture_full();
             }
         }
 
@@ -4391,11 +4626,18 @@ unsafe extern "system" fn dxgi_present(args: *mut DXGI_DDI_ARG_PRESENT) -> HRESU
                                 hr as u32, src.km_alloc_handle, dst_km_alloc, dev.h_kmt_context
                             );
                         }
+                        if hr == D3DDDIERR_DEVICEREMOVED
+                            || hr == DXGI_ERROR_DEVICE_REMOVED
+                            || hr == DXGI_ERROR_DEVICE_RESET
+                            || hr == DXGI_DDI_ERR_WASSTILLDRAWING
+                        {
+                            return hr;
+                        }
                     }
                 }
             }
             let (flush_id, flush_w, flush_h, should_flush) = match dst_info {
-                Some((_, dst_host_id, dst_w, dst_h, true)) if dst_host_id != 0 => {
+                Some((_, dst_host_id, dst_w, dst_h, true, _)) if dst_host_id != 0 => {
                     (dst_host_id, dst_w.max(1), dst_h.max(1), true)
                 }
                 _ => (
@@ -4447,22 +4689,29 @@ unsafe extern "system" fn dxgi_blt(args: *mut DXGI_DDI_ARG_BLT) -> HRESULT {
                 .min(dst.height.saturating_sub(b.DstTop))
                 .max(1);
             if dst.host_res_id != 0 && src.host_res_id != 0 {
+                let dst_mips = dst.mip_levels.max(1);
+                let src_mips = src.mip_levels.max(1);
+                let dst_level = b.DstSubresource % dst_mips;
+                let dst_layer = b.DstSubresource / dst_mips;
+                let src_level = b.SrcSubresource % src_mips;
+                let src_layer = b.SrcSubresource / src_mips;
                 dev.encoder.resource_copy_region(
                     dst.host_res_id,
-                    b.DstSubresource,
+                    dst_level,
                     b.DstLeft,
                     b.DstTop,
-                    0,
+                    dst_layer,
                     src.host_res_id,
-                    b.SrcSubresource,
+                    src_level,
                     0,
                     0,
-                    0,
+                    src_layer,
                     w,
                     h,
                     1,
                 );
                 dst.mark_dirty_read_rect(b.DstLeft, b.DstTop, w, h);
+                dst.mark_dirty_aperture_rect(b.DstLeft, b.DstTop, w, h);
             }
         }
     } else {
@@ -4629,6 +4878,39 @@ unsafe extern "system" fn dxgi_rotate_resource_identities(
             }
         }
     }
+    let dsv_updates: Vec<(u32, DsvMeta, u32)> = dev
+        .dsv_metas
+        .iter()
+        .filter_map(|(&h, &meta)| {
+            if ptrs.contains(&meta.res_ptr) {
+                let new_id = (*meta.res_ptr).host_res_id;
+                Some((h, meta, new_id))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (handle, meta, new_id) in dsv_updates {
+        if new_id != 0 {
+            dev.encoder.destroy_object(VirglObjectType::Surface, handle);
+            dev.encoder.create_surface(
+                handle,
+                new_id,
+                meta.pipe_format,
+                meta.level,
+                meta.first_layer,
+                meta.last_layer,
+            );
+            if dev.active_dsv_handle == handle {
+                need_rebind_fb = true;
+            }
+        }
+    }
+    for meta in dev.uav_metas.values_mut() {
+        if ptrs.contains(&meta.res_ptr) {
+            meta.host_res_id = (*meta.res_ptr).host_res_id;
+        }
+    }
     if need_rebind_fb {
         let active_rtvs = dev.active_rtv_handles.clone();
         let active_dsv = dev.active_dsv_handle;
@@ -4771,6 +5053,7 @@ unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRE
                     d.width,
                     d.height,
                     d.is_scanout_primary,
+                    d.mip_levels.max(1),
                 )
             })
         } else {
@@ -4780,55 +5063,76 @@ unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRE
 
         // Blt Present1: copy `src -> dst` in VirGL (honoring `pDirtyRects` if supplied) before
         // flushing and calling `pfnPresentCb` so windowed / DWM / RDP surfaces receive rendered pixels.
+        let mut copied_to_dst = false;
         if src_h != 0 && p.hDstResource != 0 && src_h != p.hDstResource {
-            if let (Some(src), Some((_, dst_host_id, dst_w, dst_h, _))) = (get_res(h_src), dst_info) {
+            if let (Some(src), Some((_, dst_host_id, dst_w, dst_h, _, dst_mips))) =
+                (get_res(h_src), dst_info)
+            {
                 if src.host_res_id != 0 && dst_host_id != 0 {
-                    let max_w = src.width.min(dst_w).max(1);
-                    let max_h = src.height.min(dst_h).max(1);
+                    let src_mips = src.mip_levels.max(1);
+                    let src_level = src_subres % src_mips;
+                    let src_layer = src_subres / src_mips;
+                    let dst_level = p.DstSubResourceIndex % dst_mips;
+                    let dst_layer = p.DstSubResourceIndex / dst_mips;
+                    let max_w = ((src.width >> src_level).max(1))
+                        .min((dst_w >> dst_level).max(1));
+                    let max_h = ((src.height >> src_level).max(1))
+                        .min((dst_h >> dst_level).max(1));
                     if !p.pDirtyRects.is_null() && p.DirtyRects > 0 {
                         let rect_count = (p.DirtyRects as usize).min(256);
                         for i in 0..rect_count {
                             let r = *p.pDirtyRects.add(i);
+                            if r.right <= r.left || r.bottom <= r.top || r.right <= 0 || r.bottom <= 0 {
+                                continue;
+                            }
                             let x0 = (r.left.max(0) as u32).min(max_w);
                             let y0 = (r.top.max(0) as u32).min(max_h);
-                            let x1 = (r.right.max(r.left) as u32).min(max_w);
-                            let y1 = (r.bottom.max(r.top) as u32).min(max_h);
+                            let x1 = (r.right.max(0) as u32).min(max_w);
+                            let y1 = (r.bottom.max(0) as u32).min(max_h);
                             if x1 > x0 && y1 > y0 {
                                 dev.encoder.resource_copy_region(
                                     dst_host_id,
-                                    p.DstSubResourceIndex,
+                                    dst_level,
                                     x0,
                                     y0,
-                                    0,
+                                    dst_layer,
                                     src.host_res_id,
-                                    src_subres,
+                                    src_level,
                                     x0,
                                     y0,
-                                    0,
+                                    src_layer,
                                     x1 - x0,
                                     y1 - y0,
                                     1,
                                 );
+                                copied_to_dst = true;
                             }
                         }
                     } else {
                         dev.encoder.resource_copy_region(
                             dst_host_id,
-                            p.DstSubResourceIndex,
+                            dst_level,
                             0,
                             0,
-                            0,
+                            dst_layer,
                             src.host_res_id,
-                            src_subres,
+                            src_level,
                             0,
                             0,
-                            0,
+                            src_layer,
                             max_w,
                             max_h,
                             1,
                         );
+                        copied_to_dst = true;
                     }
                 }
+            }
+        }
+        if copied_to_dst {
+            if let Some(dst) = get_res(h_dst) {
+                dst.mark_dirty_read_full();
+                dst.mark_dirty_aperture_full();
             }
         }
 
@@ -4903,10 +5207,17 @@ unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRE
                         );
                         dev.log_trace(&line);
                     }
+                    if hr == D3DDDIERR_DEVICEREMOVED
+                        || hr == DXGI_ERROR_DEVICE_REMOVED
+                        || hr == DXGI_ERROR_DEVICE_RESET
+                        || hr == DXGI_DDI_ERR_WASSTILLDRAWING
+                    {
+                        return hr;
+                    }
                 }
             }
             let (flush_id, flush_w, flush_h, should_flush) = match dst_info {
-                Some((_, dst_host_id, dst_w, dst_h, true)) if dst_host_id != 0 => {
+                Some((_, dst_host_id, dst_w, dst_h, true, _)) if dst_host_id != 0 => {
                     (dst_host_id, dst_w.max(1), dst_h.max(1), true)
                 }
                 _ => (
@@ -4978,21 +5289,29 @@ unsafe extern "system" fn dxgi_blt1(args: *mut DXGI_DDI_ARG_BLT1) -> HRESULT {
             .min(dst.height.saturating_sub(b.DstTop))
             .max(1);
         if dst.host_res_id != 0 && src.host_res_id != 0 {
+            let dst_mips = dst.mip_levels.max(1);
+            let src_mips = src.mip_levels.max(1);
+            let dst_level = b.DstSubresource % dst_mips;
+            let dst_layer = b.DstSubresource / dst_mips;
+            let src_level = b.SrcSubresource % src_mips;
+            let src_layer = b.SrcSubresource / src_mips;
             dev.encoder.resource_copy_region(
                 dst.host_res_id,
-                b.DstSubresource,
+                dst_level,
                 b.DstLeft,
                 b.DstTop,
-                0,
+                dst_layer,
                 src.host_res_id,
-                b.SrcSubresource,
+                src_level,
                 sx,
                 sy,
-                0,
+                src_layer,
                 w,
                 h,
                 1,
             );
+            dst.mark_dirty_read_rect(b.DstLeft, b.DstTop, w, h);
+            dst.mark_dirty_aperture_rect(b.DstLeft, b.DstTop, w, h);
         }
         let _ = dev.flush();
         sync_virgl_to_aperture_via_lock2(dev, dst, Some((b.DstTop, b.DstTop.saturating_add(h))));
@@ -5090,7 +5409,12 @@ unsafe extern "system" fn dxgi_reclaim_resources(
                             pDiscarded: discarded.as_mut_ptr(),
                             PagingFenceValue: 0,
                         };
-                        let _ = reclaim2(dev.h_rt_device, &mut req);
+                        let rhr = reclaim2(dev.h_rt_device, &mut req);
+                        if (rhr == 0x0000_0103 || rhr == (0x8000_000Au32 as i32))
+                            && req.PagingFenceValue != 0
+                        {
+                            dev.note_paging_fence(req.PagingFenceValue);
+                        }
                     }
                 } else if let Some(reclaim1) = kt.pfnReclaimAllocationsCb {
                     let req = D3DDDICB_RECLAIMALLOCATIONS {
@@ -5196,7 +5520,7 @@ unsafe extern "system" fn dxgi_present_multiplane_overlay1(_args: PVOID) -> HRES
 
 /// Maps a WDDM 2.0 KMD allocation into GPU virtual address space and makes it resident
 /// via `pfnMapGpuVirtualAddressCb` and `pfnMakeResidentCb`.
-unsafe fn wddm2_bind_gpuva_and_residency(dev: &UmdDevice, res: &mut UmdResource) {
+unsafe fn wddm2_bind_gpuva_and_residency(dev: &mut UmdDevice, res: &mut UmdResource) {
     if dev.interface_version < D3DWDDM2_0_DDI_INTERFACE_VERSION
         || res.km_alloc_handle == 0
         || dev.kt_callbacks.is_null()
@@ -5229,6 +5553,9 @@ unsafe fn wddm2_bind_gpuva_and_residency(dev: &UmdDevice, res: &mut UmdResource)
         {
             res.gpu_va = req.VirtualAddress;
             res.gpu_va_size = pages * 4096;
+            if hr != S_OK && req.PagingFenceValue != 0 {
+                dev.note_paging_fence(req.PagingFenceValue);
+            }
         }
     }
     if dev.h_paging_queue != 0 {
@@ -5246,6 +5573,9 @@ unsafe fn wddm2_bind_gpuva_and_residency(dev: &UmdDevice, res: &mut UmdResource)
             let hr = make_res(dev.h_rt_device, &mut req);
             if hr == S_OK || hr == 0x0000_0103 || hr == (0x8000_000Au32 as i32) {
                 res.is_resident = true;
+                if hr != S_OK && req.PagingFenceValue != 0 {
+                    dev.note_paging_fence(req.PagingFenceValue);
+                }
             }
         }
     }
@@ -5371,6 +5701,7 @@ unsafe extern "system" fn umd_create_resource(
         0
     };
 
+    let mut eff_nr_samples = nr_samples;
     let mut host_res_id = if dev.ctx_id != 0 {
         match escape_create_resource_3d_ex(
             dev.transport.as_mut(),
@@ -5387,36 +5718,69 @@ unsafe extern "system" fn umd_create_resource(
         ) {
             Ok(id) if id != 0 => id,
             _ => {
-                // Retry with conservative VirGL bind flags (without SCANOUT/DISPLAY_TARGET/SHADER_BUFFER)
-                // so a host renderer rejecting auxiliary bind bits never degrades a 3D RT into a 2D surface.
+                // Retry with conservative VirGL bind flags (preserving `nr_samples` first, then
+                // falling back to single-sample only if the host rejects MSAA for this format).
+                let is_depth = matches!(
+                    pipe_fmt,
+                    PipeFormat::Z16Unorm
+                        | PipeFormat::Z32Float
+                        | PipeFormat::S8UintZ24Unorm
+                        | PipeFormat::Z24UnormS8Uint
+                        | PipeFormat::Z32FloatS8X24Uint
+                );
                 let fallback_bind = if target == PipeTextureTarget::Buffer {
                     PipeBindFlags::VERTEX_BUFFER
+                } else if is_depth {
+                    PipeBindFlags::DEPTH_STENCIL | PipeBindFlags::SAMPLER_VIEW
                 } else {
                     PipeBindFlags::RENDER_TARGET | PipeBindFlags::SAMPLER_VIEW
                 };
-                match escape_create_resource_3d_ex(
-                    dev.transport.as_mut(),
-                    dev.ctx_id,
-                    target as u32,
-                    pipe_fmt as u32,
-                    fallback_bind,
-                    width,
-                    height,
-                    depth,
-                    array_size,
-                    last_level,
-                    0,
-                ) {
+                let retry_msaa = if nr_samples > 1 {
+                    escape_create_resource_3d_ex(
+                        dev.transport.as_mut(),
+                        dev.ctx_id,
+                        target as u32,
+                        pipe_fmt as u32,
+                        fallback_bind,
+                        width,
+                        height,
+                        depth,
+                        array_size,
+                        last_level,
+                        nr_samples,
+                    )
+                } else {
+                    Err(viogpu_abi::ViogpuStatus::NotSupported)
+                };
+                match retry_msaa {
                     Ok(id) if id != 0 => id,
-                    Err(st) => {
-                        dev.report_diag(
-                            viogpu_abi::umd_diag_flags::CREATE_RES3D_FAIL,
-                            ((pipe_fmt as u32) << 16) | (((st as i32) as u32) & 0xFFFF),
+                    _ => {
+                        eff_nr_samples = 0;
+                        match escape_create_resource_3d_ex(
+                            dev.transport.as_mut(),
+                            dev.ctx_id,
+                            target as u32,
+                            pipe_fmt as u32,
+                            fallback_bind,
+                            width,
+                            height,
+                            depth,
+                            array_size,
+                            last_level,
                             0,
-                        );
-                        0
+                        ) {
+                            Ok(id) if id != 0 => id,
+                            Err(st) => {
+                                dev.report_diag(
+                                    viogpu_abi::umd_diag_flags::CREATE_RES3D_FAIL,
+                                    ((pipe_fmt as u32) << 16) | (((st as i32) as u32) & 0xFFFF),
+                                    0,
+                                );
+                                0
+                            }
+                            Ok(_) => 0,
+                        }
                     }
-                    Ok(_) => 0,
                 }
             }
         }
@@ -5476,7 +5840,7 @@ unsafe extern "system" fn umd_create_resource(
                 depth,
                 array_size: desc.ArraySize.max(1),
                 mip_levels: desc.MipLevels.max(1),
-                sample_count: desc.SampleDesc.Count,
+                sample_count: eff_nr_samples,
                 pitch: row_pitch,
                 is_primary: u32::from(mandatory_scanout),
                 is_3d: 1,
@@ -5665,6 +6029,7 @@ unsafe extern "system" fn umd_create_resource(
         depth,
         mip_levels,
         array_size,
+        nr_samples: eff_nr_samples,
         num_rows,
         row_pitch,
         depth_pitch,
@@ -5678,6 +6043,7 @@ unsafe extern "system" fn umd_create_resource(
         subres_mip_w: 0,
         subres_mip_h: 0,
         uploaded_snapshot: Vec::new(),
+        byte_stride: desc.ByteStride,
         primary_tbo_key: None,
         tbo_alias_res: Vec::new(),
     });
@@ -5843,6 +6209,7 @@ unsafe extern "system" fn umd_open_resource(
     let mut depth = 1u32;
     let mut mip_levels = 1u32;
     let mut array_size = 1u32;
+    let mut nr_samples = 0u32;
     let mut num_rows = 256u32;
     let mut row_pitch = width * 4;
     let mut depth_pitch = row_pitch * height;
@@ -5884,6 +6251,11 @@ unsafe extern "system" fn umd_open_resource(
                     depth = priv_data.depth.max(1);
                     mip_levels = priv_data.mip_levels.max(1);
                     array_size = priv_data.array_size.max(1);
+                    nr_samples = if priv_data.sample_count > 1 {
+                        priv_data.sample_count
+                    } else {
+                        0
+                    };
                     let bpp = if is_emulated_a8 {
                         1u32
                     } else {
@@ -5998,6 +6370,7 @@ unsafe extern "system" fn umd_open_resource(
         depth,
         mip_levels,
         array_size,
+        nr_samples,
         num_rows,
         row_pitch,
         depth_pitch,
@@ -6011,6 +6384,7 @@ unsafe extern "system" fn umd_open_resource(
         subres_mip_w: 0,
         subres_mip_h: 0,
         uploaded_snapshot: Vec::new(),
+        byte_stride: 0,
         primary_tbo_key: None,
         tbo_alias_res: Vec::new(),
     });
@@ -6051,41 +6425,123 @@ unsafe extern "system" fn umd_destroy_resource(
         let res = Box::from_raw(ptr);
         *slot = core::ptr::null_mut();
         if let Some(dev) = get_dev(h_dev) {
+            const ALL_STAGES: [PipeShaderType; 6] = [
+                PipeShaderType::Vertex,
+                PipeShaderType::Fragment,
+                PipeShaderType::Geometry,
+                PipeShaderType::TessCtrl,
+                PipeShaderType::TessEval,
+                PipeShaderType::Compute,
+            ];
             dev.dirty_aperture_resources.retain(|&p| p != ptr);
-            // Scrub any SRV handles referencing the destroyed resource before removing `srv_metas`.
-            let mut dead_srvs = [0u32; 16];
-            let mut dead_srv_cnt = 0usize;
-            for (&srv_h, meta) in &dev.srv_metas {
-                if meta.res_ptr == ptr && dead_srv_cnt < dead_srvs.len() {
-                    dead_srvs[dead_srv_cnt] = srv_h;
-                    dead_srv_cnt += 1;
-                }
-            }
-            for &srv_h in &dead_srvs[..dead_srv_cnt] {
+            // Scrub ALL SRV handles referencing the destroyed resource AND emit host unbinds
+            // before destroying/detaching the resource so virglrenderer never references freed textures.
+            let dead_srvs: Vec<u32> = dev
+                .srv_metas
+                .iter()
+                .filter_map(|(&srv_h, meta)| if meta.res_ptr == ptr { Some(srv_h) } else { None })
+                .collect();
+            let mut srv_stages_dirty = [false; 6];
+            for &srv_h in &dead_srvs {
                 for stage_idx in 0..6 {
                     for slot in dev.bound_srvs[stage_idx].iter_mut() {
                         if *slot == srv_h {
                             *slot = 0;
+                            srv_stages_dirty[stage_idx] = true;
                         }
                     }
                     if dev.emitted_srvs[stage_idx].contains(&srv_h) {
-                        dev.emitted_srvs[stage_idx].fill(0);
-                        dev.emitted_srv_counts[stage_idx] = 0;
+                        srv_stages_dirty[stage_idx] = true;
                     }
                 }
             }
+            for (stage_idx, &stage) in ALL_STAGES.iter().enumerate() {
+                if srv_stages_dirty[stage_idx] {
+                    dev.emit_sampler_views_if_changed(stage_idx, stage);
+                }
+            }
+            // Unbind any active RTVs or DSV referencing the destroyed resource on the host BEFORE
+            // flushing and destroying/detaching the host resource.
+            let mut fb_scrubbed = false;
+            for slot in &mut dev.active_rtv_handles {
+                if *slot != 0
+                    && dev.rtv_metas.get(slot).map_or(false, |m| m.res_ptr == ptr)
+                {
+                    *slot = 0;
+                    fb_scrubbed = true;
+                }
+            }
+            while dev.active_rtv_handles.last() == Some(&0) {
+                dev.active_rtv_handles.pop();
+            }
+            if dev.active_dsv_handle != 0
+                && dev
+                    .dsv_metas
+                    .get(&dev.active_dsv_handle)
+                    .map_or(false, |m| m.res_ptr == ptr)
+            {
+                dev.active_dsv_handle = 0;
+                fb_scrubbed = true;
+            }
             dev.rtv_resources.retain(|_, &mut p| p != ptr);
             dev.rtv_metas.retain(|_, m| m.res_ptr != ptr);
+            dev.dsv_metas.retain(|_, m| m.res_ptr != ptr);
             dev.srv_metas.retain(|_, m| m.res_ptr != ptr);
-            for slot in &mut dev.active_rtv_ptrs[..dev.active_rtv_ptr_count] {
-                if *slot == ptr {
-                    *slot = core::ptr::null_mut();
-                    dev.fb_state_bound = false;
-                    dev.active_rtvs_dirty_marked = false;
+            if fb_scrubbed {
+                let mut ptr_count = 0usize;
+                for &h in &dev.active_rtv_handles {
+                    if let Some(&p) = dev.rtv_resources.get(&h) {
+                        dev.active_rtv_ptrs[ptr_count] = p;
+                        ptr_count += 1;
+                    }
+                }
+                dev.active_rtv_ptr_count = ptr_count;
+                dev.active_rtvs_dirty_marked = false;
+                let active_rtvs = dev.active_rtv_handles.clone();
+                let active_dsv = dev.active_dsv_handle;
+                dev.encoder.set_framebuffer_state(active_dsv, &active_rtvs);
+                dev.fb_state_bound = true;
+            } else {
+                for slot in &mut dev.active_rtv_ptrs[..dev.active_rtv_ptr_count] {
+                    if *slot == ptr {
+                        *slot = core::ptr::null_mut();
+                        dev.fb_state_bound = false;
+                        dev.active_rtvs_dirty_marked = false;
+                    }
                 }
             }
             if res.host_res_id != 0 {
-                dev.uav_metas.retain(|_, m| m.host_res_id != res.host_res_id);
+                dev.uav_metas.retain(|_, m| m.host_res_id != res.host_res_id && m.res_ptr != ptr);
+                for (stage_idx, &stage) in ALL_STAGES.iter().enumerate() {
+                    let mut buf_hit = false;
+                    for slot in &mut dev.bound_uav_bufs[stage_idx] {
+                        if *slot == res.host_res_id {
+                            *slot = 0;
+                            buf_hit = true;
+                        }
+                    }
+                    if buf_hit {
+                        let empty = [VirglShaderBuffer::default(); 16];
+                        dev.encoder.set_shader_buffers(stage, 0, &empty);
+                    }
+                    let mut img_hit = false;
+                    for slot in &mut dev.bound_uav_imgs[stage_idx] {
+                        if *slot == res.host_res_id {
+                            *slot = 0;
+                            img_hit = true;
+                        }
+                    }
+                    if img_hit {
+                        let empty = [VirglShaderImage {
+                            format: PipeFormat::None,
+                            access: 0,
+                            layer_offset: 0,
+                            level_size: 0,
+                            res_handle: 0,
+                        }; 16];
+                        dev.encoder.set_shader_images(stage, 0, &empty);
+                    }
+                }
                 // Scrub destroyed buffer handle from cached IA and UBO bindings AND emit host
                 // unbinds before destroying `res.host_res_id` so virglrenderer never logs
                 // `vrend_set_single_vbo: Illegal resource` or `vrend_set_uniform_buffer`.
@@ -6129,14 +6585,6 @@ unsafe extern "system" fn umd_destroy_resource(
                     dev.ib_bound_once = false;
                     dev.encoder.set_index_buffer(0, dev.current_index_size, 0);
                 }
-                const ALL_STAGES: [PipeShaderType; 6] = [
-                    PipeShaderType::Vertex,
-                    PipeShaderType::Fragment,
-                    PipeShaderType::Geometry,
-                    PipeShaderType::TessCtrl,
-                    PipeShaderType::TessEval,
-                    PipeShaderType::Compute,
-                ];
                 for (stage_idx, stage_ubs) in dev.bound_ubs.iter_mut().enumerate() {
                     let stage = ALL_STAGES[stage_idx];
                     for (ubo_idx, slot) in stage_ubs.iter_mut().enumerate() {
@@ -6147,12 +6595,12 @@ unsafe extern "system" fn umd_destroy_resource(
                     }
                 }
                 let _ = dev.flush();
-                for &(_, alias_res_id) in &res.tbo_alias_res {
-                    if alias_res_id != 0 {
+                for alias in &res.tbo_alias_res {
+                    if alias.host_res_id != 0 {
                         let _ = escape_destroy_resource(
                             dev.transport.as_mut(),
                             dev.ctx_id,
-                            alias_res_id,
+                            alias.host_res_id,
                         );
                     }
                 }
@@ -6258,7 +6706,7 @@ unsafe extern "system" fn umd_resource_map(
     h_res: D3D10DDI_HRESOURCE,
     subresource: UINT,
     map_type: UINT,
-    _map_flags: UINT,
+    map_flags: UINT,
     mapped: *mut D3D10DDI_MAPPED_SUBRESOURCE,
 ) {
     if mapped.is_null() {
@@ -6273,6 +6721,36 @@ unsafe extern "system" fn umd_resource_map(
 
     let wants_read = map_type == D3D10_DDI_MAP_READ || map_type == D3D10_DDI_MAP_READWRITE;
     let wants_write = map_type != D3D10_DDI_MAP_READ;
+
+    // Respect `D3D10_DDI_MAP_FLAG_DONOTWAIT` on CPU-readback `Map` calls so polling loops
+    // (`dwm.exe` / `RdpIdd.dll` / capture apps) never stall synchronously while GPU work is pending.
+    if wants_read && (map_flags & D3D10_DDI_MAP_FLAG_DONOTWAIT) != 0 && res.host_res_id != 0 {
+        if let Some(dev) = get_dev(h_dev) {
+            let needs_sync = res.is_opened
+                || res.is_shared
+                || !res.has_downloaded_once
+                || res.dirty_read_full
+                || res.dirty_read_box.is_some();
+            if needs_sync && dev.ctx_id != 0 {
+                if !dev.encoder.is_empty() {
+                    let _ = dev.flush();
+                }
+                let busy = dev.last_submitted_fence != 0
+                    && matches!(
+                        escape_poll_fence(dev.transport.as_mut(), dev.last_submitted_fence),
+                        Ok((false, _))
+                    );
+                if busy {
+                    (*mapped).pData = core::ptr::null_mut();
+                    (*mapped).RowPitch = 0;
+                    (*mapped).DepthPitch = 0;
+                    dev.set_error(DXGI_DDI_ERR_WASSTILLDRAWING);
+                    return;
+                }
+            }
+        }
+    }
+
     res.mapped_for_write = wants_write;
     res.mapped_subresource = subresource;
 
@@ -6493,9 +6971,29 @@ unsafe extern "system" fn umd_resource_unmap(
 }
 
 unsafe extern "system" fn umd_resource_is_staging_busy(
-    _h_dev: D3D10DDI_HDEVICE,
-    _h_res: D3D10DDI_HRESOURCE,
+    h_dev: D3D10DDI_HDEVICE,
+    h_res: D3D10DDI_HRESOURCE,
 ) -> BOOL {
+    let (Some(dev), Some(res)) = (get_dev(h_dev), get_res(h_res)) else {
+        return 0;
+    };
+    if dev.ctx_id == 0 || res.host_res_id == 0 {
+        return 0;
+    }
+    if !(res.is_opened || res.is_shared || res.dirty_read_full || res.dirty_read_box.is_some()) {
+        return 0;
+    }
+    if !dev.encoder.is_empty() {
+        return 1;
+    }
+    if dev.last_submitted_fence != 0
+        && matches!(
+            escape_poll_fence(dev.transport.as_mut(), dev.last_submitted_fence),
+            Ok((false, _))
+        )
+    {
+        return 1;
+    }
     0
 }
 
@@ -6524,9 +7022,13 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
         let buf_limit = res.width as usize;
         let (start, len) = if !dst_box.is_null() {
             let b = &*dst_box;
-            let s = (b.left.max(0) as usize).min(buf_limit);
-            let e = (b.right.max(b.left) as usize).min(buf_limit);
-            (s, e.saturating_sub(s))
+            if b.right <= 0 || b.right <= b.left {
+                (0, 0)
+            } else {
+                let s = (b.left.max(0) as usize).min(buf_limit);
+                let e = (b.right as usize).min(buf_limit);
+                (s, e.saturating_sub(s))
+            }
         } else {
             (0, buf_limit)
         };
@@ -6577,16 +7079,22 @@ unsafe extern "system" fn umd_resource_update_subresource_up(
 
     let (x0, x1, y0, y1) = if !dst_box.is_null() {
         let b = &*dst_box;
+        if b.right <= 0 || b.right <= b.left {
+            return;
+        }
         let x0 = (b.left.max(0) as usize).min(mip_w as usize);
-        let x1 = (b.right.max(b.left) as usize).min(mip_w as usize);
+        let x1 = (b.right as usize).min(mip_w as usize);
         let (y0, y1) = if res.target == PipeTextureTarget::Texture1d
             || res.target == PipeTextureTarget::Texture1dArray
         {
             (0usize, 1usize)
         } else {
+            if b.bottom <= 0 || b.bottom <= b.top {
+                return;
+            }
             (
                 (b.top.max(0) as usize).min(mip_h as usize),
-                (b.bottom.max(b.top) as usize).min(mip_h as usize),
+                (b.bottom as usize).min(mip_h as usize),
             )
         };
         (x0, x1, y0, y1)
@@ -6978,9 +7486,16 @@ unsafe extern "system" fn umd_resource_resolve_subresource(
         PipeFormat::None => dst.pipe_format,
         f => f,
     };
+    let mask = match fmt {
+        PipeFormat::Z16Unorm | PipeFormat::Z32Float => 0x10, // PIPE_MASK_Z
+        PipeFormat::S8UintZ24Unorm
+        | PipeFormat::Z24UnormS8Uint
+        | PipeFormat::Z32FloatS8X24Uint => 0x30, // PIPE_MASK_ZS
+        _ => 0x0F, // PIPE_MASK_RGBA
+    };
     dev.encoder.blit(&VirglBlitInfo {
-        mask: 0x0F,
-        filter: PipeTexFilter::Linear,
+        mask,
+        filter: PipeTexFilter::Nearest,
         scissor_enable: false,
         alpha_blend: false,
         scissor: VirglScissor {
@@ -7388,13 +7903,20 @@ unsafe extern "system" fn umd_destroy_render_target_view(
     let handle = read_handle_u32(h_rtv.pDrvPrivate);
     if handle != 0 {
         if let Some(dev) = get_dev(h_dev) {
+            let mut was_active = false;
             for slot in &mut dev.active_rtv_handles {
                 if *slot == handle {
                     *slot = 0;
+                    was_active = true;
                 }
             }
             while dev.active_rtv_handles.last() == Some(&0) {
                 dev.active_rtv_handles.pop();
+            }
+            if was_active {
+                let active_rtvs = dev.active_rtv_handles.clone();
+                let active_dsv = dev.active_dsv_handle;
+                dev.encoder.set_framebuffer_state(active_dsv, &active_rtvs);
             }
             dev.encoder.destroy_object(VirglObjectType::Surface, handle);
             dev.surfaces.remove(&handle);
@@ -7409,7 +7931,7 @@ unsafe extern "system" fn umd_destroy_render_target_view(
             }
             dev.active_rtv_ptr_count = ptr_count;
             dev.active_rtvs_dirty_marked = false;
-            dev.fb_state_bound = false;
+            dev.fb_state_bound = was_active;
         }
         write_handle_u32(h_rtv.pDrvPrivate, 0);
     }
@@ -7455,6 +7977,16 @@ unsafe extern "system" fn umd_create_depth_stencil_view(
                 first_layer as u16,
                 last_layer as u16,
             );
+            dev.dsv_metas.insert(
+                handle,
+                DsvMeta {
+                    res_ptr: res as *mut UmdResource,
+                    pipe_format: fmt,
+                    level,
+                    first_layer: first_layer as u16,
+                    last_layer: last_layer as u16,
+                },
+            );
             write_handle_u32(h_dsv.pDrvPrivate, handle);
             return;
         }
@@ -7471,8 +8003,11 @@ unsafe extern "system" fn umd_destroy_depth_stencil_view(
         if let Some(dev) = get_dev(h_dev) {
             if dev.active_dsv_handle == handle {
                 dev.active_dsv_handle = 0;
-                dev.fb_state_bound = false;
+                let active_rtvs = dev.active_rtv_handles.clone();
+                dev.encoder.set_framebuffer_state(0, &active_rtvs);
+                dev.fb_state_bound = true;
             }
+            dev.dsv_metas.remove(&handle);
             dev.encoder.destroy_object(VirglObjectType::Surface, handle);
         }
         write_handle_u32(h_dsv.pDrvPrivate, 0);
@@ -7499,43 +8034,83 @@ unsafe extern "system" fn umd_create_shader_resource_view(
             if desc.ResourceDimension == D3D10DDIRESOURCE_BUFFER
                 || desc.ResourceDimension == D3D11DDIRESOURCE_BUFFEREX
             {
-                // Upstream `virglrenderer`'s `vrend_set_single_sampler_view` multiplies
-                // `first_element` and `(last_element - first_element + 1)` by
-                // `util_format_get_blocksize(view->format)` before calling `glTexBufferRange`.
-                // Pass clamped element indices (matching Mesa's `virgl_encode_sampler_view`),
-                // NOT byte offsets, so `glTexBufferRange` never fails with `GL_INVALID_VALUE`.
-                let bpe = fmt.bytes_per_pixel().max(1);
-                let max_elems = (res.width / bpe).max(1);
-                let first_elem = desc.Data[0].min(max_elems.saturating_sub(1));
-                let num_elems = desc.Data[1].max(1);
-                let last_elem = first_elem
-                    .saturating_add(num_elems.saturating_sub(1))
-                    .min(max_elems.saturating_sub(1));
-                // Upstream `virglrenderer` stores a single `tbo_tex_id` per `vrend_resource`.
-                // When an app (notably Direct2D's 512 KiB vector glyph outline buffer) creates
-                // multiple Buffer SRVs with different formats (`R8_UINT`, `R16_SINT`, `R16G16_UINT`,
-                // `R32G32_FLOAT`) on the SAME `PIPE_BUFFER` and binds them simultaneously, the second
-                // view's `glTexBufferRange` would overwrite the first view's internalformat.
-                // Give each distinct `(fmt, first_elem, last_elem)` view its own GPU-mirrored alias
-                // buffer so every bound `GL_TEXTURE_BUFFER` keeps its own independent `tbo_tex_id`.
-                let tbo_key = (fmt, first_elem, last_elem);
-                let tbo_res_id = if res.primary_tbo_key.is_none()
-                    || res.primary_tbo_key == Some(tbo_key)
+                // StructuredBuffer (`Format == UNKNOWN`, `byte_stride > 0`) and ByteAddressBuffer
+                // (`BUFFEREX` with `D3D11_BUFFEREX_SRV_FLAG_RAW = 1`) are declared as `UINT`
+                // `BUFFER` views in TGSI and indexed in 32-bit dwords.
+                let is_raw = desc.ResourceDimension == D3D11DDIRESOURCE_BUFFEREX
+                    && (desc.Data[2] & 1) != 0;
+                let is_structured = desc.Format == 0 && res.byte_stride > 0;
+                let (view_fmt, view_swizzle, first_elem, last_elem) = if is_structured {
+                    let stride = res.byte_stride.max(4);
+                    let max_dwords = (res.width / 4).max(1);
+                    let first_byte = desc.Data[0].saturating_mul(stride);
+                    let num_bytes = desc.Data[1].max(1).saturating_mul(stride);
+                    let fe = (first_byte / 4).min(max_dwords.saturating_sub(1));
+                    let le = fe
+                        .saturating_add(num_bytes.div_ceil(4).saturating_sub(1))
+                        .min(max_dwords.saturating_sub(1));
+                    (PipeFormat::R32Uint, [0u8, 1, 2, 3], fe, le)
+                } else if is_raw {
+                    let max_dwords = (res.width / 4).max(1);
+                    let fe = desc.Data[0].min(max_dwords.saturating_sub(1));
+                    let num = desc.Data[1].max(1);
+                    let le = fe
+                        .saturating_add(num.saturating_sub(1))
+                        .min(max_dwords.saturating_sub(1));
+                    (PipeFormat::R32Uint, [0u8, 1, 2, 3], fe, le)
+                } else {
+                    let bpe = fmt.bytes_per_pixel().max(1);
+                    let max_elems = (res.width / bpe).max(1);
+                    let fe = desc.Data[0].min(max_elems.saturating_sub(1));
+                    let num = desc.Data[1].max(1);
+                    let le = fe
+                        .saturating_add(num.saturating_sub(1))
+                        .min(max_elems.saturating_sub(1));
+                    (fmt, swizzle, fe, le)
+                };
+                let bpe = view_fmt.bytes_per_pixel().max(1);
+                let first_byte = first_elem.saturating_mul(bpe);
+                let elem_count = last_elem.saturating_sub(first_elem).saturating_add(1);
+                let view_byte_len = elem_count.saturating_mul(bpe).max(1);
+                let tbo_key = (view_fmt, first_elem, last_elem);
+                // Bind directly to `res.host_res_id` ONLY when `first_elem == 0` (offset 0 is
+                // unconditionally aligned on every OpenGL driver) and no conflicting primary view
+                // exists. For any non-zero `first_elem` (e.g. `R8_UINT` `FirstElement=1..3` or
+                // `R16_SINT` `FirstElement=1`, which violates `GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT`
+                // and causes `virglrenderer` to permanently poison `ctx->in_error = true`!) or
+                // secondary format on the same buffer, back the view with a range-sliced alias
+                // buffer starting at byte offset `0`.
+                let mut tbo_alias_res_id = 0u32;
+                let (tbo_res_id, host_first_elem, host_last_elem) = if first_elem == 0
+                    && (res.primary_tbo_key.is_none() || res.primary_tbo_key == Some(tbo_key))
                 {
                     res.primary_tbo_key = Some(tbo_key);
-                    res.host_res_id
-                } else if let Some(&(_, existing_alias)) =
-                    res.tbo_alias_res.iter().find(|&&(k, _)| k == tbo_key)
+                    (res.host_res_id, 0u32, last_elem)
+                } else if let Some(existing) =
+                    res.tbo_alias_res.iter_mut().find(|a| a.key == tbo_key)
                 {
-                    existing_alias
+                    existing.ref_count = existing.ref_count.saturating_add(1);
+                    tbo_alias_res_id = existing.host_res_id;
+                    let max_alias_last = (existing.byte_len / bpe).saturating_sub(1);
+                    (
+                        existing.host_res_id,
+                        0u32,
+                        elem_count.saturating_sub(1).min(max_alias_last),
+                    )
                 } else {
+                    let alias_len = if first_elem == 0 {
+                        res.width.max(1)
+                    } else {
+                        view_byte_len.min(res.width.saturating_sub(first_byte)).max(1)
+                    };
+                    let max_alias_last = (alias_len / bpe).saturating_sub(1);
                     match escape_create_resource_3d(
                         dev.transport.as_mut(),
                         dev.ctx_id,
                         PipeTextureTarget::Buffer as u32,
                         PipeFormat::R8Unorm as u32,
                         PipeBindFlags::SAMPLER_VIEW,
-                        res.width.max(1),
+                        alias_len,
                         1,
                         1,
                     ) {
@@ -7548,45 +8123,83 @@ unsafe extern "system" fn umd_create_shader_resource_view(
                                 0,
                                 res.host_res_id,
                                 0,
+                                first_byte,
                                 0,
                                 0,
-                                0,
-                                res.width.max(1),
+                                alias_len,
                                 1,
                                 1,
                             );
-                            res.tbo_alias_res.push((tbo_key, alias_id));
-                            alias_id
+                            res.tbo_alias_res.push(TboAlias {
+                                key: tbo_key,
+                                host_res_id: alias_id,
+                                src_byte_offset: first_byte,
+                                byte_len: alias_len,
+                                ref_count: 1,
+                            });
+                            tbo_alias_res_id = alias_id;
+                            (alias_id, 0u32, elem_count.saturating_sub(1).min(max_alias_last))
                         }
-                        _ => res.host_res_id,
+                        _ => {
+                            // Never pass an unaligned non-zero `first_elem` to `virglrenderer`,
+                            // which would permanently poison `ctx->in_error = true`.
+                            if first_elem != 0 {
+                                write_handle_u32(h_srv.pDrvPrivate, 0);
+                                return;
+                            }
+                            (res.host_res_id, 0u32, last_elem)
+                        }
                     }
                 };
                 dev.encoder.create_buffer_sampler_view(
                     handle,
                     tbo_res_id,
-                    fmt,
-                    first_elem,
-                    last_elem,
-                    swizzle,
+                    view_fmt,
+                    host_first_elem,
+                    host_last_elem,
+                    view_swizzle,
+                );
+                dev.srv_metas.insert(
+                    handle,
+                    SrvMeta {
+                        res_ptr: res as *mut UmdResource,
+                        host_res_id: tbo_res_id,
+                        tbo_alias_res_id,
+                        target: PipeTextureTarget::Buffer,
+                        pipe_format: view_fmt,
+                        width: view_byte_len,
+                        height: 1,
+                        mip_levels: 1,
+                        first_level: 0,
+                        last_level: 0,
+                        first_layer: 0,
+                        last_layer: 0,
+                        swizzle: view_swizzle,
+                    },
                 );
             } else {
                 let is_3d = desc.ResourceDimension == D3D10DDIRESOURCE_TEXTURE3D;
                 let is_cube = desc.ResourceDimension == D3D10DDIRESOURCE_TEXTURECUBE;
                 let is_3d_or_cube = is_3d || is_cube;
-                let first_level = desc.Data[0].min(res.mip_levels.saturating_sub(1));
-                let raw_mip_count = if is_3d_or_cube {
-                    desc.Data[1]
+                let (first_level, last_level) = if res.nr_samples > 1 {
+                    (0u32, 0u32)
                 } else {
-                    desc.Data[2]
+                    let fl = desc.Data[0].min(res.mip_levels.saturating_sub(1));
+                    let raw_mip_count = if is_3d_or_cube {
+                        desc.Data[1]
+                    } else {
+                        desc.Data[2]
+                    };
+                    let mip_count = if raw_mip_count == 0 || raw_mip_count == u32::MAX {
+                        res.mip_levels.saturating_sub(fl).max(1)
+                    } else {
+                        raw_mip_count
+                    };
+                    let ll = fl
+                        .saturating_add(mip_count.saturating_sub(1))
+                        .min(res.mip_levels.saturating_sub(1));
+                    (fl, ll)
                 };
-                let mip_count = if raw_mip_count == 0 || raw_mip_count == u32::MAX {
-                    res.mip_levels.saturating_sub(first_level).max(1)
-                } else {
-                    raw_mip_count
-                };
-                let last_level = first_level
-                    .saturating_add(mip_count.saturating_sub(1))
-                    .min(res.mip_levels.saturating_sub(1));
                 let first_layer = if is_3d {
                     0
                 } else if is_cube {
@@ -7633,6 +8246,7 @@ unsafe extern "system" fn umd_create_shader_resource_view(
                     SrvMeta {
                         res_ptr: res as *mut UmdResource,
                         host_res_id: res.host_res_id,
+                        tbo_alias_res_id: 0,
                         target: res.target,
                         pipe_format: fmt,
                         width: res.width,
@@ -7660,20 +8274,57 @@ unsafe extern "system" fn umd_destroy_shader_resource_view(
     let handle = read_handle_u32(h_srv.pDrvPrivate);
     if handle != 0 {
         if let Some(dev) = get_dev(h_dev) {
-            for stage_idx in 0..6 {
+            const SRV_STAGES: [PipeShaderType; 6] = [
+                PipeShaderType::Vertex,
+                PipeShaderType::Fragment,
+                PipeShaderType::Geometry,
+                PipeShaderType::TessCtrl,
+                PipeShaderType::TessEval,
+                PipeShaderType::Compute,
+            ];
+            for (stage_idx, &stage) in SRV_STAGES.iter().enumerate() {
+                let mut touched = false;
                 for slot in dev.bound_srvs[stage_idx].iter_mut() {
                     if *slot == handle {
                         *slot = 0;
+                        touched = true;
                     }
                 }
-                if dev.emitted_srvs[stage_idx].contains(&handle) {
-                    dev.emitted_srvs[stage_idx].fill(0);
-                    dev.emitted_srv_counts[stage_idx] = 0;
+                if touched || dev.emitted_srvs[stage_idx].contains(&handle) {
+                    dev.emit_sampler_views_if_changed(stage_idx, stage);
                 }
             }
             dev.encoder
                 .destroy_object(VirglObjectType::SamplerView, handle);
-            dev.srv_metas.remove(&handle);
+            if let Some(meta) = dev.srv_metas.remove(&handle) {
+                // If this SRV held a ref on a `TboAlias` host buffer and the parent `UmdResource`
+                // is still alive (note `umd_destroy_resource` removes `srv_metas` before freeing
+                // `UmdResource`), release the alias once its refcount hits 0 so long-lived ring
+                // buffers never leak host buffers or accumulate O(N) mirror copies.
+                if meta.tbo_alias_res_id != 0 && !meta.res_ptr.is_null() {
+                    let parent = &mut *meta.res_ptr;
+                    let mut dead_alias_id = 0u32;
+                    if let Some(idx) = parent
+                        .tbo_alias_res
+                        .iter()
+                        .position(|a| a.host_res_id == meta.tbo_alias_res_id)
+                    {
+                        parent.tbo_alias_res[idx].ref_count =
+                            parent.tbo_alias_res[idx].ref_count.saturating_sub(1);
+                        if parent.tbo_alias_res[idx].ref_count == 0 {
+                            dead_alias_id = parent.tbo_alias_res.swap_remove(idx).host_res_id;
+                        }
+                    }
+                    if dead_alias_id != 0 {
+                        let _ = dev.flush();
+                        let _ = escape_destroy_resource(
+                            dev.transport.as_mut(),
+                            dev.ctx_id,
+                            dead_alias_id,
+                        );
+                    }
+                }
+            }
         }
         write_handle_u32(h_srv.pDrvPrivate, 0);
     }
@@ -7689,7 +8340,12 @@ unsafe fn bind_uavs_for_stage(
     if uavs.is_null() || num_uavs == 0 {
         return;
     }
-    let count = (num_uavs as usize).min(16);
+    let stage_idx = pipe_shader_stage_idx(stage);
+    let start = (start_slot as usize).min(16);
+    let count = (num_uavs as usize).min(16 - start);
+    if count == 0 {
+        return;
+    }
     let mut buffers = [VirglShaderBuffer::default(); 16];
     let mut images = [VirglShaderImage {
         format: PipeFormat::None,
@@ -7701,10 +8357,18 @@ unsafe fn bind_uavs_for_stage(
     let mut has_buf = false;
     let mut has_img = false;
     for i in 0..count {
+        let slot_idx = start + i;
+        let prev_buf = dev.bound_uav_bufs[stage_idx][slot_idx];
+        let prev_img = dev.bound_uav_imgs[stage_idx][slot_idx];
         let h = read_handle_u32((*uavs.add(i)).pDrvPrivate);
         if let Some(&meta) = dev.uav_metas.get(&h) {
             if meta.is_buffer {
                 has_buf = true;
+                if prev_img != 0 {
+                    has_img = true;
+                }
+                dev.bound_uav_bufs[stage_idx][slot_idx] = meta.host_res_id;
+                dev.bound_uav_imgs[stage_idx][slot_idx] = 0;
                 buffers[i] = VirglShaderBuffer {
                     offset: meta.first_byte,
                     length: meta.byte_len,
@@ -7712,6 +8376,11 @@ unsafe fn bind_uavs_for_stage(
                 };
             } else {
                 has_img = true;
+                if prev_buf != 0 {
+                    has_buf = true;
+                }
+                dev.bound_uav_imgs[stage_idx][slot_idx] = meta.host_res_id;
+                dev.bound_uav_bufs[stage_idx][slot_idx] = 0;
                 images[i] = VirglShaderImage {
                     format: meta.pipe_format,
                     access: 0x03, // PIPE_IMAGE_ACCESS_READ_WRITE
@@ -7719,6 +8388,15 @@ unsafe fn bind_uavs_for_stage(
                     level_size: meta.mip_slice,
                     res_handle: meta.host_res_id,
                 };
+            }
+        } else {
+            if prev_buf != 0 {
+                has_buf = true;
+                dev.bound_uav_bufs[stage_idx][slot_idx] = 0;
+            }
+            if prev_img != 0 {
+                has_img = true;
+                dev.bound_uav_imgs[stage_idx][slot_idx] = 0;
             }
         }
     }
@@ -8192,11 +8870,13 @@ unsafe extern "system" fn umd_destroy_rasterizer_state(
     let handle = read_handle_u32(h_rs.pDrvPrivate);
     if handle != 0 {
         if let Some(dev) = get_dev(h_dev) {
+            let mut need_default_rs = false;
             if dev.bound_rs_handle == handle {
-                dev.bound_rs_handle = 0;
+                dev.bound_rs_handle = dev.default_rs_handle;
+                need_default_rs = true;
             }
             if dev.emitted_rs_handle == handle {
-                dev.emitted_rs_handle = 0;
+                need_default_rs = true;
             }
             dev.rs_scissor_enabled.remove(&handle);
             dev.rs_states.remove(&handle);
@@ -8207,13 +8887,24 @@ unsafe extern "system" fn umd_destroy_rasterizer_state(
                 if dev.rs_clip_variants[idx].0 == handle {
                     let (_, _, var_h) = dev.rs_clip_variants.swap_remove(idx);
                     if dev.emitted_rs_handle == var_h {
-                        dev.emitted_rs_handle = 0;
+                        need_default_rs = true;
+                    }
+                    if need_default_rs && dev.default_rs_handle != 0 {
+                        dev.emitted_rs_handle = dev.default_rs_handle;
+                        dev.encoder
+                            .bind_object(VirglObjectType::Rasterizer, dev.default_rs_handle);
+                        need_default_rs = false;
                     }
                     dev.encoder
                         .destroy_object(VirglObjectType::Rasterizer, var_h);
                 } else {
                     idx += 1;
                 }
+            }
+            if need_default_rs && dev.default_rs_handle != 0 {
+                dev.emitted_rs_handle = dev.default_rs_handle;
+                dev.encoder
+                    .bind_object(VirglObjectType::Rasterizer, dev.default_rs_handle);
             }
             dev.encoder
                 .destroy_object(VirglObjectType::Rasterizer, handle);
@@ -8465,19 +9156,71 @@ unsafe extern "system" fn umd_create_domain_shader(
 }
 
 unsafe extern "system" fn umd_create_query(
-    _h_dev: D3D10DDI_HDEVICE,
-    _args: PVOID,
+    h_dev: D3D10DDI_HDEVICE,
+    args: PVOID,
     h_query: D3D10DDI_HQUERY,
     _h_rt_query: D3D10DDI_HRTQUERY,
 ) {
-    write_handle_u32(h_query.pDrvPrivate, 1);
+    let query_type = if !args.is_null() {
+        (*(args as *const D3D10DDIARG_CREATEQUERY)).Query
+    } else {
+        D3D10DDI_QUERY_EVENT
+    };
+    if let Some(dev) = get_dev(h_dev) {
+        let handle = dev.alloc_handle();
+        dev.queries.insert(
+            handle,
+            QueryMeta {
+                query_type,
+                submitted_fence: 0,
+                needs_flush: false,
+            },
+        );
+        write_handle_u32(h_query.pDrvPrivate, handle);
+    } else {
+        write_handle_u32(h_query.pDrvPrivate, 1);
+    }
 }
 
 unsafe extern "system" fn umd_destroy_query(
-    _h_dev: D3D10DDI_HDEVICE,
+    h_dev: D3D10DDI_HDEVICE,
     h_query: D3D10DDI_HQUERY,
 ) {
-    write_handle_u32(h_query.pDrvPrivate, 0);
+    let handle = read_handle_u32(h_query.pDrvPrivate);
+    if handle != 0 {
+        if let Some(dev) = get_dev(h_dev) {
+            dev.queries.remove(&handle);
+        }
+        write_handle_u32(h_query.pDrvPrivate, 0);
+    }
+}
+
+unsafe extern "system" fn umd_query_begin(
+    _h_dev: D3D10DDI_HDEVICE,
+    _h_query: D3D10DDI_HQUERY,
+) {
+}
+
+unsafe extern "system" fn umd_query_end(
+    h_dev: D3D10DDI_HDEVICE,
+    h_query: D3D10DDI_HQUERY,
+) {
+    let handle = read_handle_u32(h_query.pDrvPrivate);
+    if handle == 0 {
+        return;
+    }
+    if let Some(dev) = get_dev(h_dev) {
+        let needs_flush = !dev.encoder.is_empty();
+        let fence = if needs_flush {
+            0
+        } else {
+            dev.last_submitted_fence
+        };
+        if let Some(q) = dev.queries.get_mut(&handle) {
+            q.submitted_fence = fence;
+            q.needs_flush = needs_flush;
+        }
+    }
 }
 
 unsafe extern "system" fn umd_create_uav(
@@ -8500,17 +9243,25 @@ unsafe extern "system" fn umd_create_uav(
             let handle = dev.alloc_handle();
             let (fmt, _) = resolve_view_pipe_format(desc.Format, res);
             let is_buffer = desc.ResourceDimension == D3D10DDIRESOURCE_BUFFER;
-            let bpe = fmt.bytes_per_pixel().max(1);
+            let is_structured_uav = is_buffer && desc.Format == 0 && res.byte_stride > 0;
+            let elem_stride = if is_structured_uav {
+                res.byte_stride.max(4)
+            } else if is_buffer && (desc.Data[2] & 1) != 0 {
+                4u32 // D3D11_BUFFER_UAV_FLAG_RAW
+            } else {
+                fmt.bytes_per_pixel().max(1)
+            };
             let (mip_slice, first_layer, last_layer, first_byte, byte_len) = if is_buffer {
                 let first_elem = desc.Data[0];
                 let num_elems = desc.Data[1].max(1);
-                (
-                    0,
-                    0,
-                    0,
-                    first_elem.saturating_mul(bpe),
-                    num_elems.saturating_mul(bpe),
-                )
+                let fb = first_elem
+                    .saturating_mul(elem_stride)
+                    .min(res.width.saturating_sub(1));
+                let bl = num_elems
+                    .saturating_mul(elem_stride)
+                    .min(res.width.saturating_sub(fb))
+                    .max(1);
+                (0, 0, 0, fb, bl)
             } else {
                 let mip = desc.Data[0].min(res.mip_levels.saturating_sub(1));
                 let fl = desc.Data[1].min(res.array_size.saturating_sub(1));
@@ -8527,6 +9278,7 @@ unsafe extern "system" fn umd_create_uav(
             dev.uav_metas.insert(
                 handle,
                 UavMeta {
+                    res_ptr: res as *mut UmdResource,
                     host_res_id: res.host_res_id,
                     pipe_format: fmt,
                     is_buffer,
@@ -8644,15 +9396,26 @@ unsafe extern "system" fn umd_destroy_shader(
     let handle = read_handle_u32(h_shader.pDrvPrivate);
     if handle != 0 {
         if let Some(dev) = get_dev(h_dev) {
-            for slot in &mut dev.active_shaders {
-                if *slot == handle {
-                    *slot = 0;
+            const SHADER_STAGES: [PipeShaderType; 6] = [
+                PipeShaderType::Vertex,
+                PipeShaderType::Fragment,
+                PipeShaderType::Geometry,
+                PipeShaderType::TessCtrl,
+                PipeShaderType::TessEval,
+                PipeShaderType::Compute,
+            ];
+            for (idx, &stage) in SHADER_STAGES.iter().enumerate() {
+                if dev.active_shaders[idx] == handle {
+                    dev.active_shaders[idx] = 0;
+                    dev.samplers_dirty[idx] = true;
+                    dev.encoder.bind_shader(0, stage);
                 }
             }
             dev.encoder.destroy_object(VirglObjectType::Shader, handle);
             dev.shaders.remove(&handle);
             dev.shader_sampler_pairs.remove(&handle);
             dev.shader_clip_masks.remove(&handle);
+            dev.shader_cs_block_sizes.remove(&handle);
         }
         write_handle_u32(h_shader.pDrvPrivate, 0);
     }
@@ -10018,6 +10781,19 @@ unsafe extern "system" fn umd_clear_view(
                 }
             }
         } else if view_type == D3D10DDI_HT_DEPTHSTENCILVIEW && view_handle != 0 {
+            let (tex_w, tex_h) = if let Some(meta) = dev.dsv_metas.get(&view_handle) {
+                if !meta.res_ptr.is_null() {
+                    let r = &*meta.res_ptr;
+                    (
+                        (r.width >> meta.level).max(1),
+                        (r.height >> meta.level).max(1),
+                    )
+                } else {
+                    (65535, 65535)
+                }
+            } else {
+                (65535, 65535)
+            };
             let depth_bits = (raw_rgba[0] as f64).to_bits();
             let depth_words = [
                 (depth_bits & 0xffff_ffff) as u32,
@@ -10027,13 +10803,13 @@ unsafe extern "system" fn umd_clear_view(
             ];
             for i in 0..(num_rects as usize) {
                 let r = &*rects.add(i);
-                if r.right <= r.left || r.bottom <= r.top {
+                if r.right <= r.left || r.bottom <= r.top || r.right <= 0 || r.bottom <= 0 {
                     continue;
                 }
-                let x0 = r.left.max(0) as u32;
-                let y0 = r.top.max(0) as u32;
-                let x1 = r.right.max(0) as u32;
-                let y1 = r.bottom.max(0) as u32;
+                let x0 = r.left.clamp(0, tex_w as i32) as u32;
+                let y0 = r.top.clamp(0, tex_h as i32) as u32;
+                let x1 = r.right.clamp(0, tex_w as i32) as u32;
+                let y1 = r.bottom.clamp(0, tex_h as i32) as u32;
                 if x1 <= x0 || y1 <= y0 {
                     continue;
                 }
@@ -10055,14 +10831,14 @@ unsafe extern "system" fn umd_clear_view(
 }
 
 unsafe extern "system" fn umd_check_msaa_levels_wddm1_3(
-    _h_dev: D3D10DDI_HDEVICE,
-    _format: UINT,
+    h_dev: D3D10DDI_HDEVICE,
+    format: UINT,
     sample_count: UINT,
-    _flags: UINT,
+    flags: UINT,
     p_levels: *mut UINT,
 ) {
     if !p_levels.is_null() {
-        *p_levels = if sample_count <= 1 { 1 } else { 0 };
+        *p_levels = check_msaa_quality_levels(get_dev(h_dev).map(|d| &*d), format, sample_count, flags);
     }
 }
 
@@ -10214,24 +10990,79 @@ unsafe extern "system" fn umd_dispatch(
     z: UINT,
 ) {
     if let Some(dev) = get_dev(h_dev) {
-        dev.dispatch(x, y, z);
+        if dev.active_shaders[PipeShaderType::Compute as usize] != 0 {
+            dev.dispatch(x, y, z);
+        }
     }
 }
 
 unsafe extern "system" fn umd_query_get_data(
     h_dev: D3D10DDI_HDEVICE,
-    _h_query: D3D10DDI_HQUERY,
+    h_query: D3D10DDI_HQUERY,
     data: PVOID,
     data_size: UINT,
-    _flags: UINT,
+    flags: UINT,
 ) {
+    let do_not_flush = (flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH) != 0;
+    let handle = read_handle_u32(h_query.pDrvPrivate);
+    let mut query_type = D3D10DDI_QUERY_EVENT;
+
     if let Some(dev) = get_dev(h_dev) {
-        let _ = dev.finish(2000);
+        let (q_type, needs_flush, mut wait_fence) = dev
+            .queries
+            .get(&handle)
+            .map(|q| (q.query_type, q.needs_flush, q.submitted_fence))
+            .unwrap_or((D3D10DDI_QUERY_EVENT, !dev.encoder.is_empty(), dev.last_submitted_fence));
+        query_type = q_type;
+
+        if needs_flush {
+            if do_not_flush {
+                dev.set_error(DXGI_DDI_ERR_WASSTILLDRAWING);
+                return;
+            }
+            if let Ok(f) = dev.flush() {
+                wait_fence = f;
+            }
+        }
+
+        if dev.ctx_id != 0 && wait_fence != 0 {
+            match escape_poll_fence(dev.transport.as_mut(), wait_fence) {
+                Ok((false, _)) => {
+                    dev.set_error(DXGI_DDI_ERR_WASSTILLDRAWING);
+                    return;
+                }
+                Ok((true, _)) => {
+                    if let Some(q) = dev.queries.get_mut(&handle) {
+                        q.submitted_fence = 0;
+                        q.needs_flush = false;
+                    }
+                }
+                Err(_) => {
+                    if let Some(q) = dev.queries.get_mut(&handle) {
+                        q.submitted_fence = 0;
+                        q.needs_flush = false;
+                    }
+                }
+            }
+        }
     }
+
     if !data.is_null() && data_size > 0 {
         core::ptr::write_bytes(data as *mut u8, 0, data_size as usize);
-        if data_size >= 4 {
-            *(data as *mut u32) = 1; // Event query signaled
+        match query_type {
+            D3D10DDI_QUERY_EVENT | D3D10DDI_QUERY_OCCLUSIONPREDICATE if data_size >= 4 => {
+                *(data as *mut u32) = 1;
+            }
+            D3D10DDI_QUERY_OCCLUSION if data_size >= 8 => {
+                *(data as *mut u64) = 1;
+            }
+            D3D10DDI_QUERY_TIMESTAMPDISJOINT if data_size >= 12 => {
+                *(data as *mut u64) = 1_000_000_000; // 1 GHz frequency, Disjoint = FALSE (0)
+            }
+            D3D10DDI_QUERY_TIMESTAMP if data_size >= 8 => {
+                *(data as *mut u64) = 1;
+            }
+            _ => {}
         }
     }
 }
@@ -10251,6 +11082,8 @@ unsafe extern "system" fn umd_noop_zero() -> usize {
     0
 }
 
+pub(crate) use crate::format_caps::{compute_format_support_caps, compute_msaa_quality_levels};
+
 unsafe extern "system" fn umd_check_format_support(
     h_dev: D3D10DDI_HDEVICE,
     format: UINT,
@@ -10259,128 +11092,32 @@ unsafe extern "system" fn umd_check_format_support(
     if p_caps.is_null() {
         return;
     }
-    let dxgi_fmt = DxgiFormat::from_u32(format);
-    let pipe_fmt = dxgi_fmt.to_pipe_format();
-    if pipe_fmt == PipeFormat::None {
-        *p_caps = 0;
-        return;
-    }
-    let is_11_1 = get_dev(h_dev)
-        .map(|d| d.interface_version >= D3D11_1_DDI_INTERFACE_VERSION)
-        .unwrap_or(false);
-    let mut caps = 0u32;
-    match dxgi_fmt {
-        DxgiFormat::B8G8R8A8Unorm
-        | DxgiFormat::B8G8R8X8Unorm
-        | DxgiFormat::B8G8R8A8UnormSrgb
-        | DxgiFormat::B8G8R8X8UnormSrgb
-        | DxgiFormat::R8G8B8A8Unorm
-        | DxgiFormat::R8G8B8A8UnormSrgb
-        | DxgiFormat::R10G10B10A2Unorm
-        | DxgiFormat::R16G16B16A16Float => {
-            caps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE
-                | D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET
-                | D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
-            if is_11_1 {
-                caps |= D3D11_1DDI_FORMAT_SUPPORT_DISPLAY
-                    | D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER
-                    | D3D11_1DDI_FORMAT_SUPPORT_BUFFER
-                    | 0x0000_2000; // D3D11_1DDI_FORMAT_SUPPORT_OUTPUT_MERGER_LOGIC_OP
-            }
-        }
-        DxgiFormat::R32G32B32A32Float
-        | DxgiFormat::R32G32Float
-        | DxgiFormat::R32Float
-        | DxgiFormat::R16G16B16A16Unorm
-        | DxgiFormat::R16G16B16A16Snorm
-        | DxgiFormat::R16G16Float
-        | DxgiFormat::R16G16Unorm
-        | DxgiFormat::R16G16Snorm
-        | DxgiFormat::R16Float
-        | DxgiFormat::R16Unorm
-        | DxgiFormat::R16Snorm
-        | DxgiFormat::R11G11B10Float
-        | DxgiFormat::R8G8B8A8Snorm
-        | DxgiFormat::R8G8Unorm
-        | DxgiFormat::R8G8Snorm
-        | DxgiFormat::R8Unorm
-        | DxgiFormat::R8Snorm
-        | DxgiFormat::A8Unorm
-        | DxgiFormat::B5G6R5Unorm
-        | DxgiFormat::B5G5R5A1Unorm => {
-            caps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE
-                | D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET
-                | D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
-            if is_11_1 {
-                caps |= D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER
-                    | D3D11_1DDI_FORMAT_SUPPORT_BUFFER
-                    | 0x0000_2000;
-            }
-        }
-        DxgiFormat::R32G32B32A32Uint
-        | DxgiFormat::R32G32B32A32Sint
-        | DxgiFormat::R16G16B16A16Uint
-        | DxgiFormat::R16G16B16A16Sint
-        | DxgiFormat::R32G32Uint
-        | DxgiFormat::R32G32Sint
-        | DxgiFormat::R10G10B10A2Uint
-        | DxgiFormat::R8G8B8A8Uint
-        | DxgiFormat::R8G8B8A8Sint
-        | DxgiFormat::R16G16Uint
-        | DxgiFormat::R16G16Sint
-        | DxgiFormat::R32Uint
-        | DxgiFormat::R32Sint
-        | DxgiFormat::R8G8Uint
-        | DxgiFormat::R8G8Sint
-        | DxgiFormat::R16Uint
-        | DxgiFormat::R16Sint
-        | DxgiFormat::R8Uint
-        | DxgiFormat::R8Sint => {
-            caps = D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET;
-            if is_11_1 {
-                caps |= D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER
-                    | D3D11_1DDI_FORMAT_SUPPORT_BUFFER
-                    | 0x0000_2000;
-            }
-        }
-        DxgiFormat::R32G32B32Uint | DxgiFormat::R32G32B32Sint => {
-            caps = 0;
-            if is_11_1 {
-                caps |= D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER | D3D11_1DDI_FORMAT_SUPPORT_BUFFER;
-            }
-        }
-        DxgiFormat::Bc1Unorm
-        | DxgiFormat::Bc2Unorm
-        | DxgiFormat::Bc3Unorm
-        | DxgiFormat::Bc7Unorm
-        | DxgiFormat::Bc7UnormSrgb => {
-            caps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
-        }
-        DxgiFormat::R32G32B32Float => {
-            caps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
-            if is_11_1 {
-                caps |= D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER | D3D11_1DDI_FORMAT_SUPPORT_BUFFER;
-            }
-        }
-        DxgiFormat::D32Float
-        | DxgiFormat::D24UnormS8Uint
-        | DxgiFormat::D16Unorm
-        | DxgiFormat::D32FloatS8X24Uint => {
-            caps = 0; // Depth formats are supported via D3D11 mandatory table, not blendable RT
-        }
-        _ => {}
-    }
-    *p_caps = caps;
+    let dev = get_dev(h_dev);
+    let iface = dev.as_ref().map(|d| d.interface_version).unwrap_or(0);
+    let is_11_1 = iface >= D3D11_1_DDI_INTERFACE_VERSION;
+    let is_wddm2 = iface >= D3DWDDM2_0_DDI_INTERFACE_VERSION;
+    let host_max_samples = dev.as_ref().map(|d| d.host_max_samples).unwrap_or(4);
+    *p_caps = compute_format_support_caps(format, is_11_1, is_wddm2, host_max_samples);
+}
+
+fn check_msaa_quality_levels(
+    dev: Option<&UmdDevice>,
+    format: UINT,
+    sample_count: UINT,
+    flags: UINT,
+) -> UINT {
+    let max_samples = dev.map(|d| d.host_max_samples).unwrap_or(4);
+    compute_msaa_quality_levels(format, sample_count, flags, max_samples)
 }
 
 unsafe extern "system" fn umd_check_msaa_levels(
-    _h_dev: D3D10DDI_HDEVICE,
-    _format: UINT,
+    h_dev: D3D10DDI_HDEVICE,
+    format: UINT,
     sample_count: UINT,
     p_levels: *mut UINT,
 ) {
     if !p_levels.is_null() {
-        *p_levels = if sample_count <= 1 { 1 } else { 0 };
+        *p_levels = check_msaa_quality_levels(get_dev(h_dev).map(|d| &*d), format, sample_count, 0);
     }
 }
 
@@ -10629,5 +11366,548 @@ mod virgl_regression_tests {
         dev.encoder.clear_buffer();
         dev.draw(3, 0);
         assert_eq!(dev.emitted_rs_handle, dev.default_rs_handle);
+    }
+
+    #[test]
+    fn mirror_buffer_tbo_aliases_clips_updates_to_sliced_offset_zero_alias() {
+        let mut dev = UmdDevice::new(Box::new(MockEscapeTransport)).unwrap();
+        let res = UmdResource {
+            host_res_id: 42,
+            h_rt_res: core::ptr::null_mut(),
+            km_alloc_handle: 0,
+            km_resource_handle: 0,
+            kmd_owns_host_res: false,
+            gpu_va: 0,
+            gpu_va_size: 0,
+            is_resident: false,
+            hw_protected: false,
+            is_scanout_primary: false,
+            is_present: false,
+            is_shared: false,
+            is_opened: false,
+            needs_aperture_sync: false,
+            is_dedicated_vram: false,
+            is_cpu_mappable: true,
+            aperture_synced_once: false,
+            dirty_aperture_full: false,
+            dirty_aperture_box: None,
+            has_downloaded_once: false,
+            dirty_read_full: false,
+            dirty_read_box: None,
+            dimension: D3D10DDIRESOURCE_BUFFER,
+            target: PipeTextureTarget::Buffer,
+            raw_dxgi_format: 0,
+            dxgi_format: DxgiFormat::Unknown,
+            pipe_format: PipeFormat::R8Unorm,
+            width: 1024,
+            height: 1,
+            depth: 1,
+            mip_levels: 1,
+            array_size: 1,
+            nr_samples: 0,
+            num_rows: 1,
+            row_pitch: 1024,
+            depth_pitch: 1024,
+            byte_size: 1024,
+            shadow: ShadowBuffer::new(),
+            mapped_for_write: false,
+            mapped_subresource: 0,
+            subres_shadow: Vec::new(),
+            subres_row_pitch: 0,
+            subres_depth_pitch: 0,
+            subres_mip_w: 0,
+            subres_mip_h: 0,
+            uploaded_snapshot: Vec::new(),
+            byte_stride: 0,
+            primary_tbo_key: None,
+            tbo_alias_res: vec![TboAlias {
+                key: (PipeFormat::R8Uint, 3, 102),
+                host_res_id: 99,
+                src_byte_offset: 3,
+                byte_len: 100,
+                ref_count: 1,
+            }],
+        };
+
+        // Non-overlapping update [200..250) must emit no copy.
+        dev.encoder.clear_buffer();
+        mirror_buffer_tbo_aliases(&mut dev, &res, 200, 50);
+        assert!(dev.encoder.is_empty());
+
+        // Partially overlapping update [0..10) intersects alias [3..103) at [3..10) -> dst_x = 0, src_x = 3, width = 7.
+        mirror_buffer_tbo_aliases(&mut dev, &res, 0, 10);
+        let dwords = dev.encoder.as_dwords();
+        assert_eq!(dwords[0] & 0xff, VirglCmd::ResourceCopyRegion as u32);
+        assert_eq!(dwords[1], 99); // dst_res = alias
+        assert_eq!(dwords[3], 0);  // dst_x = ov_start(3) - alias_off(3) = 0
+        assert_eq!(dwords[6], 42); // src_res = primary buffer
+        assert_eq!(dwords[8], 3);  // src_x = ov_start = 3
+        assert_eq!(dwords[11], 7); // width = 10 - 3 = 7
+    }
+
+    #[test]
+    fn query_get_data_respects_do_not_flush_and_nonblocking_poll_fence() {
+        use std::sync::{
+            atomic::{AtomicI32, AtomicU64, Ordering},
+            Arc,
+        };
+
+        struct FenceMockTransport {
+            next_fence: AtomicU64,
+            completed_fence: Arc<AtomicU64>,
+            submits: Arc<AtomicU64>,
+        }
+
+        impl EscapeTransport for FenceMockTransport {
+            fn escape(&mut self, data: &mut [u8]) -> Result<(), viogpu_abi::ViogpuStatus> {
+                use viogpu_abi::*;
+                let hdr = unsafe { core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeHeader) };
+                match hdr.validate()? {
+                    ViogpuEscapeOpcode::CreateContext => {
+                        let mut r = unsafe {
+                            core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeCreateContext)
+                        };
+                        r.out_ctx_id = 1;
+                        r.header.status = ViogpuStatus::Ok as i32;
+                        unsafe {
+                            core::ptr::write_unaligned(data.as_mut_ptr() as *mut ViogpuEscapeCreateContext, r);
+                        }
+                    }
+                    ViogpuEscapeOpcode::Submit3d => {
+                        let f = self.next_fence.fetch_add(1, Ordering::AcqRel);
+                        self.submits.fetch_add(1, Ordering::AcqRel);
+                        let mut r = unsafe {
+                            core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeSubmit3d)
+                        };
+                        r.out_fence_id = f;
+                        r.header.status = ViogpuStatus::Ok as i32;
+                        unsafe {
+                            core::ptr::write_unaligned(data.as_mut_ptr() as *mut ViogpuEscapeSubmit3d, r);
+                        }
+                    }
+                    ViogpuEscapeOpcode::PollFence => {
+                        let mut r = unsafe {
+                            core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeFence)
+                        };
+                        let done = self.completed_fence.load(Ordering::Acquire);
+                        r.last_completed_fence = done;
+                        r.signaled = u32::from(done >= r.fence_id);
+                        r.header.status = ViogpuStatus::Ok as i32;
+                        unsafe {
+                            core::ptr::write_unaligned(data.as_mut_ptr() as *mut ViogpuEscapeFence, r);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        static LAST_ERR: AtomicI32 = AtomicI32::new(0);
+        unsafe extern "system" fn capture_err(_h: D3D10DDI_HRTCORELAYER, hr: HRESULT) {
+            LAST_ERR.store(hr, Ordering::SeqCst);
+        }
+
+        let completed = Arc::new(AtomicU64::new(0));
+        let submits = Arc::new(AtomicU64::new(0));
+        let mut dev = Box::new(
+            UmdDevice::new(Box::new(FenceMockTransport {
+                next_fence: AtomicU64::new(1),
+                completed_fence: completed.clone(),
+                submits: submits.clone(),
+            }))
+            .unwrap(),
+        );
+        dev.h_rt_core_layer = D3D10DDI_HRTCORELAYER {
+            handle: 1usize as HANDLE,
+        };
+        dev.pfn_set_error_cb = Some(capture_err);
+
+        let mut dev_ptr: *mut UmdDevice = Box::into_raw(dev);
+        let h_dev = D3D10DDI_HDEVICE {
+            pDrvPrivate: (&mut dev_ptr as *mut *mut UmdDevice) as PVOID,
+        };
+        let mut q_priv = 0u32;
+        let h_q = D3D10DDI_HQUERY {
+            pDrvPrivate: (&mut q_priv as *mut u32) as PVOID,
+        };
+        let q_args = D3D10DDIARG_CREATEQUERY {
+            Query: D3D10DDI_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+
+        unsafe {
+            umd_create_query(
+                h_dev,
+                (&q_args as *const D3D10DDIARG_CREATEQUERY) as PVOID,
+                h_q,
+                D3D10DDI_HRTQUERY {
+                    handle: core::ptr::null_mut(),
+                },
+            );
+            // Queue a draw (unflushed encoder) and end the event query.
+            (*dev_ptr).draw(3, 0);
+            umd_query_end(h_dev, h_q);
+            let submits_before = submits.load(Ordering::Acquire);
+
+            // 1. DO_NOT_FLUSH while still in encoder: MUST NOT flush and MUST report WASSTILLDRAWING.
+            LAST_ERR.store(0, Ordering::SeqCst);
+            let mut val: u32 = 0xDEAD_BEEF;
+            umd_query_get_data(
+                h_dev,
+                h_q,
+                (&mut val as *mut u32) as PVOID,
+                4,
+                D3D10_DDI_GET_DATA_DO_NOT_FLUSH,
+            );
+            assert_eq!(submits.load(Ordering::Acquire), submits_before);
+            assert_eq!(LAST_ERR.load(Ordering::SeqCst), DXGI_DDI_ERR_WASSTILLDRAWING);
+            assert_eq!(val, 0xDEAD_BEEF, "pData must remain untouched while pending");
+
+            // 2. Without DO_NOT_FLUSH: flushes once, polls fence (still incomplete -> WASSTILLDRAWING).
+            LAST_ERR.store(0, Ordering::SeqCst);
+            umd_query_get_data(h_dev, h_q, (&mut val as *mut u32) as PVOID, 4, 0);
+            assert_eq!(submits.load(Ordering::Acquire), submits_before + 1);
+            assert_eq!(LAST_ERR.load(Ordering::SeqCst), DXGI_DDI_ERR_WASSTILLDRAWING);
+
+            // 3. Once GPU completes the fence, QueryGetData writes 1 and does NOT call SetErrorCb.
+            completed.store(100, Ordering::Release);
+            LAST_ERR.store(0, Ordering::SeqCst);
+            umd_query_get_data(
+                h_dev,
+                h_q,
+                (&mut val as *mut u32) as PVOID,
+                4,
+                D3D10_DDI_GET_DATA_DO_NOT_FLUSH,
+            );
+            assert_eq!(LAST_ERR.load(Ordering::SeqCst), 0);
+            assert_eq!(val, 1);
+
+            umd_destroy_query(h_dev, h_q);
+            drop(Box::from_raw(dev_ptr));
+        }
+    }
+
+    #[test]
+    fn tbo_alias_is_refcounted_and_destroyed_when_last_srv_destroyed() {
+        use std::sync::{
+            atomic::{AtomicU32, Ordering},
+            Arc, Mutex,
+        };
+
+        struct TrackingTransport {
+            next_res: AtomicU32,
+            destroyed: Arc<Mutex<Vec<u32>>>,
+        }
+
+        impl EscapeTransport for TrackingTransport {
+            fn escape(&mut self, data: &mut [u8]) -> Result<(), viogpu_abi::ViogpuStatus> {
+                use viogpu_abi::*;
+                let hdr = unsafe { core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeHeader) };
+                match hdr.validate()? {
+                    ViogpuEscapeOpcode::CreateContext => {
+                        let mut r = unsafe {
+                            core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeCreateContext)
+                        };
+                        r.out_ctx_id = 1;
+                        r.header.status = ViogpuStatus::Ok as i32;
+                        unsafe {
+                            core::ptr::write_unaligned(data.as_mut_ptr() as *mut ViogpuEscapeCreateContext, r);
+                        }
+                    }
+                    ViogpuEscapeOpcode::CreateResource3d => {
+                        let id = self.next_res.fetch_add(1, Ordering::AcqRel);
+                        let mut r = unsafe {
+                            core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeCreateResource3d)
+                        };
+                        r.out_res_id = id;
+                        r.header.status = ViogpuStatus::Ok as i32;
+                        unsafe {
+                            core::ptr::write_unaligned(data.as_mut_ptr() as *mut ViogpuEscapeCreateResource3d, r);
+                        }
+                    }
+                    ViogpuEscapeOpcode::DestroyResource => {
+                        let r = unsafe {
+                            core::ptr::read_unaligned(data.as_ptr() as *const ViogpuEscapeResourceOp)
+                        };
+                        self.destroyed.lock().unwrap().push(r.res_id);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let destroyed = Arc::new(Mutex::new(Vec::new()));
+        let dev = Box::new(
+            UmdDevice::new(Box::new(TrackingTransport {
+                next_res: AtomicU32::new(10),
+                destroyed: destroyed.clone(),
+            }))
+            .unwrap(),
+        );
+        let mut dev_ptr = Box::into_raw(dev);
+        let h_dev = D3D10DDI_HDEVICE {
+            pDrvPrivate: (&mut dev_ptr as *mut *mut UmdDevice) as PVOID,
+        };
+        let mip = D3D10DDI_MIPINFO {
+            TexelWidth: 256,
+            TexelHeight: 1,
+            TexelDepth: 1,
+            PhysicalWidth: 256,
+            PhysicalHeight: 1,
+            PhysicalDepth: 1,
+        };
+        let mut desc: D3D11DDIARG_CREATERESOURCE = unsafe { core::mem::zeroed() };
+        desc.pMipInfoList = &mip;
+        desc.ResourceDimension = D3D10DDIRESOURCE_BUFFER;
+        desc.BindFlags = D3D10_DDI_BIND_SHADER_RESOURCE;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+
+        let mut res_priv: *mut UmdResource = core::ptr::null_mut();
+        let h_res = D3D10DDI_HRESOURCE {
+            pDrvPrivate: (&mut res_priv as *mut *mut UmdResource) as PVOID,
+        };
+        unsafe {
+            umd_create_resource(
+                h_dev,
+                &desc,
+                h_res,
+                D3D10DDI_HRTRESOURCE {
+                    handle: core::ptr::null_mut(),
+                },
+            );
+            // Create two identical unaligned FirstElement=3 R8_UINT SRVs sharing one TboAlias.
+            let srv_desc = D3D11DDIARG_CREATESHADERRESOURCEVIEW {
+                hDrvResource: h_res,
+                Format: 62, // DXGI_FORMAT_R8_UINT
+                ResourceDimension: D3D10DDIRESOURCE_BUFFER,
+                Data: [3, 64, 0, 0],
+            };
+            let mut s1 = 0u32;
+            let mut s2 = 0u32;
+            let h_s1 = D3D10DDI_HSHADERRESOURCEVIEW {
+                pDrvPrivate: (&mut s1 as *mut u32) as PVOID,
+            };
+            let h_s2 = D3D10DDI_HSHADERRESOURCEVIEW {
+                pDrvPrivate: (&mut s2 as *mut u32) as PVOID,
+            };
+            umd_create_shader_resource_view(
+                h_dev,
+                &srv_desc,
+                h_s1,
+                D3D10DDI_HRTSHADERRESOURCEVIEW {
+                    handle: core::ptr::null_mut(),
+                },
+            );
+            umd_create_shader_resource_view(
+                h_dev,
+                &srv_desc,
+                h_s2,
+                D3D10DDI_HRTSHADERRESOURCEVIEW {
+                    handle: core::ptr::null_mut(),
+                },
+            );
+            assert_eq!((&(*res_priv).tbo_alias_res).len(), 1);
+            assert_eq!((&(*res_priv).tbo_alias_res)[0].ref_count, 2);
+            let alias_id = (&(*res_priv).tbo_alias_res)[0].host_res_id;
+
+            // Destroying the first SRV drops refcount to 1 and keeps the alias alive.
+            umd_destroy_shader_resource_view(h_dev, h_s1);
+            assert_eq!((&(*res_priv).tbo_alias_res).len(), 1);
+            assert_eq!((&(*res_priv).tbo_alias_res)[0].ref_count, 1);
+            assert!(!destroyed.lock().unwrap().contains(&alias_id));
+
+            // Destroying the second SRV frees and removes the alias immediately.
+            umd_destroy_shader_resource_view(h_dev, h_s2);
+            assert!((&(*res_priv).tbo_alias_res).is_empty());
+            assert!(destroyed.lock().unwrap().contains(&alias_id));
+
+            umd_destroy_resource(h_dev, h_res);
+            drop(Box::from_raw(dev_ptr));
+        }
+    }
+
+    #[test]
+    fn msaa_format_support_and_quality_levels_advertise_mandatory_fl11_msaa() {
+        let mut dev = UmdDevice::new(Box::new(MockEscapeTransport)).unwrap();
+        dev.interface_version = D3DWDDM2_0_DDI_INTERFACE_VERSION;
+        dev.host_max_samples = 8;
+        let mut dev_ptr = Box::into_raw(Box::new(dev));
+        let h_dev = D3D10DDI_HDEVICE {
+            pDrvPrivate: (&mut dev_ptr as *mut *mut UmdDevice) as PVOID,
+        };
+        unsafe {
+            // Color formats advertise MULTISAMPLE_RENDERTARGET & MULTISAMPLE_LOAD; pure depth
+            // formats advertise MULTISAMPLE_RENDERTARGET (their SRV-only views advertise LOAD).
+            for &(fmt, expect_load) in &[
+                (DxgiFormat::B8G8R8A8Unorm as u32, true),
+                (DxgiFormat::R8G8B8A8Unorm as u32, true),
+                (DxgiFormat::R8Unorm as u32, true),
+                (DxgiFormat::D24UnormS8Uint as u32, false),
+                (DxgiFormat::D32Float as u32, false),
+            ] {
+                let mut caps = 0u32;
+                umd_check_format_support(h_dev, fmt, &mut caps);
+                assert_ne!(
+                    caps & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET,
+                    0,
+                    "fmt={fmt} missing MULTISAMPLE_RENDERTARGET"
+                );
+                assert_eq!(
+                    (caps & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD) != 0,
+                    expect_load,
+                    "fmt={fmt} unexpected MULTISAMPLE_LOAD"
+                );
+                for &sc in &[1u32, 2, 4, 8] {
+                    let mut lvls = 0u32;
+                    umd_check_msaa_levels_wddm1_3(h_dev, fmt, sc, 0, &mut lvls);
+                    assert_eq!(lvls, 1, "fmt={fmt} sample_count={sc} must be supported");
+                }
+                // Non-power-of-two, above host_max_samples, and tiled flag must return 0.
+                for &(sc, flags) in &[(0u32, 0u32), (3, 0), (16, 0), (4, 1)] {
+                    let mut lvls = 99u32;
+                    umd_check_msaa_levels_wddm1_3(h_dev, fmt, sc, flags, &mut lvls);
+                    assert_eq!(lvls, 0, "fmt={fmt} sc={sc} flags={flags} must return 0");
+                }
+            }
+
+            // BGRA8_UNORM exposes typed UAV writes/reads on WDDM 2.0 matching WARP.
+            let mut bgra_caps = 0u32;
+            umd_check_format_support(h_dev, DxgiFormat::B8G8R8A8Unorm as u32, &mut bgra_caps);
+            assert_ne!(bgra_caps & D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES, 0);
+            assert_ne!(bgra_caps & D3DWDDM2_0DDI_FORMAT_SUPPORT_UAV_READS, 0);
+
+            // Depth/stencil SRV-only views (21, 22, 46, 47) MUST NOT set MULTISAMPLE_RENDERTARGET
+            // and MUST report 0 MSAA quality levels for sample_count >= 2 (otherwise `d3d11.dll`
+            // rejects `D3D11CreateDevice` with `DXGI_ERROR_DRIVER_INTERNAL_ERROR` 0x887A0020).
+            for &srv_only in &[21u32, 22, 46, 47, 89] {
+                let mut caps = 0u32;
+                umd_check_format_support(h_dev, srv_only, &mut caps);
+                assert_eq!(
+                    caps & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET,
+                    0,
+                    "SRV-only format {srv_only} must NOT claim MULTISAMPLE_RENDERTARGET"
+                );
+                for sc in 2..=31u32 {
+                    let mut lvls = 99u32;
+                    umd_check_msaa_levels_wddm1_3(h_dev, srv_only, sc, 0, &mut lvls);
+                    assert_eq!(lvls, 0, "SRV-only format {srv_only} sc={sc} must be 0");
+                }
+            }
+
+            drop(Box::from_raw(dev_ptr));
+        }
+    }
+
+    #[test]
+    fn d3d11_typeless_family_msaa_consistency_matches_windows_runtime() {
+        // Exact mirror of Windows 11 `d3d11.dll!CDevice::Init` typeless-family MSAA validator:
+        // `(typeless_parent, parent_compressed_no_msaa, allowed_children, forbidden_children)`.
+        const FAMILIES: &[(u32, bool, &[u32], &[u32])] = &[
+            (1, false, &[2, 3, 4], &[]),
+            (5, false, &[6, 7, 8], &[]),
+            (9, false, &[10, 11, 12, 13, 14], &[]),
+            (15, false, &[16, 17, 18], &[]),
+            (19, false, &[20], &[21, 22]),
+            (23, false, &[24, 25], &[89]),
+            (27, false, &[28, 29, 30, 31, 32], &[]),
+            (33, false, &[34, 35, 36, 37, 38], &[]),
+            (39, false, &[40, 41, 42, 43], &[]),
+            (44, false, &[45], &[46, 47]),
+            (48, false, &[49, 50, 51, 52], &[]),
+            (53, false, &[54, 55, 56, 57, 58, 59], &[]),
+            (60, false, &[61, 62, 63, 64], &[]),
+            (70, true, &[], &[71, 72]),
+            (73, true, &[], &[74, 75]),
+            (76, true, &[], &[77, 78]),
+            (79, true, &[], &[80, 81]),
+            (82, true, &[], &[83, 84]),
+            (90, false, &[87, 91], &[]),
+            (92, false, &[88, 93], &[]),
+            (94, true, &[], &[95, 96]),
+            (97, true, &[], &[98, 99]),
+        ];
+
+        for &max_samples in &[1u32, 2, 4, 8] {
+            let mut dev = UmdDevice::new(Box::new(MockEscapeTransport)).unwrap();
+            dev.interface_version = D3DWDDM2_0_DDI_INTERFACE_VERSION;
+            dev.host_max_samples = max_samples;
+            let mut dev_ptr = Box::into_raw(Box::new(dev));
+            let h_dev = D3D10DDI_HDEVICE {
+                pDrvPrivate: (&mut dev_ptr as *mut *mut UmdDevice) as PVOID,
+            };
+            unsafe {
+                for &(parent, compressed, allowed_children, forbidden_children) in FAMILIES {
+                    let mut parent_caps = 0u32;
+                    umd_check_format_support(h_dev, parent, &mut parent_caps);
+                    if compressed {
+                        assert_eq!(
+                            parent_caps & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET,
+                            0,
+                            "max_s={max_samples} compressed parent {parent} must not set MSAA_RT"
+                        );
+                    }
+                    let mut parent_q = [0u32; 32];
+                    for sc in 2..32u32 {
+                        umd_check_msaa_levels_wddm1_3(h_dev, parent, sc, 0, &mut parent_q[sc as usize]);
+                    }
+
+                    // All forbidden children must have MSAA_RT == 0 and quality == 0 for sc=2..31.
+                    for &child in forbidden_children {
+                        let mut c_caps = 0u32;
+                        umd_check_format_support(h_dev, child, &mut c_caps);
+                        assert_eq!(
+                            c_caps & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET,
+                            0,
+                            "max_s={max_samples} forbidden child {child} of {parent} set MSAA_RT"
+                        );
+                        for sc in 2..32u32 {
+                            let mut cq = 99u32;
+                            umd_check_msaa_levels_wddm1_3(h_dev, child, sc, 0, &mut cq);
+                            assert_eq!(
+                                cq, 0,
+                                "max_s={max_samples} forbidden child {child} sc={sc} != 0"
+                            );
+                        }
+                    }
+
+                    // All allowed children in a family must agree on MSAA_RT, and match parent_q
+                    // when MSAA_RT != 0 (or be 0 when MSAA_RT == 0).
+                    let mut family_msaa: Option<bool> = None;
+                    for &child in allowed_children {
+                        let mut c_caps = 0u32;
+                        umd_check_format_support(h_dev, child, &mut c_caps);
+                        let has_msaa =
+                            (c_caps & D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET) != 0;
+                        if let Some(prev) = family_msaa {
+                            assert_eq!(
+                                has_msaa, prev,
+                                "max_s={max_samples} sibling child {child} of {parent} disagrees on MSAA_RT"
+                            );
+                        } else {
+                            family_msaa = Some(has_msaa);
+                        }
+                        for sc in 2..32u32 {
+                            let mut cq = 99u32;
+                            umd_check_msaa_levels_wddm1_3(h_dev, child, sc, 0, &mut cq);
+                            if has_msaa {
+                                assert_eq!(
+                                    cq, parent_q[sc as usize],
+                                    "max_s={max_samples} child {child} != parent {parent} at sc={sc}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    cq, 0,
+                                    "max_s={max_samples} non-MSAA child {child} sc={sc} != 0"
+                                );
+                            }
+                        }
+                    }
+                }
+                drop(Box::from_raw(dev_ptr));
+            }
+        }
     }
 }

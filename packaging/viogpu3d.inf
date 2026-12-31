@@ -9,7 +9,7 @@ Class       = Display
 ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
 CatalogFile = viogpu3d.cat
-DriverVer   = 12/31/2026,0.7.24.0
+DriverVer   = 12/31/2026,0.8.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -64,8 +64,8 @@ HKR,,TypesSupported,0x00010001,7
 
 [Viogpu3d_SoftwareDeviceSettings]
 HKR,, InstalledDisplayDrivers,  0x00010000, viogpu3d_umd, viogpu3d_umd32
-HKR,, UserModeDriverName,       0x00010000, %13%\viogpu3d_umd.dll, %13%\viogpu3d_umd.dll, %13%\viogpu3d_umd.dll
-HKR,, UserModeDriverNameWow,    0x00010000, %13%\viogpu3d_umd32.dll, %13%\viogpu3d_umd32.dll, %13%\viogpu3d_umd32.dll
+HKR,, UserModeDriverName,       0x00010000, %13%\viogpu3d_umd.dll, %13%\viogpu3d_umd.dll, %13%\viogpu3d_umd.dll, %13%\viogpu3d_umd.dll
+HKR,, UserModeDriverNameWow,    0x00010000, %13%\viogpu3d_umd32.dll, %13%\viogpu3d_umd32.dll, %13%\viogpu3d_umd32.dll, %13%\viogpu3d_umd32.dll
 HKR,, UserModeDriverGUID,       0x00000000, "{A8C14982-47C3-4F26-9A2E-9F5B781D3A01}"
 HKR,, VulkanDriverName,         0x00000000, %13%\virtio_icd.json
 HKR,, VulkanDriverNameWow,      0x00000000, %13%\virtio_icd32.json
