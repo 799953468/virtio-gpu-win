@@ -59,7 +59,7 @@ pub trait EscapeTransport: Send {
 pub struct WddmCallbackTransport {
     h_rt_adapter: HANDLE,
     h_rt_device: HANDLE,
-    callbacks: *const D3DDDI_DEVICECALLBACKS,
+    pfn_escape_cb: Option<unsafe extern "system" fn(HANDLE, *const D3DDDICB_ESCAPE) -> HRESULT>,
     fallback: Option<D3dkmtTransport>,
 }
 
@@ -71,10 +71,15 @@ impl WddmCallbackTransport {
         h_rt_device: HANDLE,
         callbacks: *const D3DDDI_DEVICECALLBACKS,
     ) -> Self {
+        let pfn_escape_cb = if callbacks.is_null() {
+            None
+        } else {
+            unsafe { (*callbacks).pfnEscapeCb }
+        };
         Self {
             h_rt_adapter,
             h_rt_device,
-            callbacks,
+            pfn_escape_cb,
             fallback: None,
         }
     }
@@ -82,8 +87,8 @@ impl WddmCallbackTransport {
 
 impl EscapeTransport for WddmCallbackTransport {
     fn escape(&mut self, data: &mut [u8]) -> Result<(), ViogpuStatus> {
-        if !self.callbacks.is_null() && !self.h_rt_adapter.is_null() {
-            if let Some(esc_fn) = unsafe { (*self.callbacks).pfnEscapeCb } {
+        if let Some(esc_fn) = self.pfn_escape_cb {
+            if !self.h_rt_adapter.is_null() {
                 let args = D3DDDICB_ESCAPE {
                     hDevice: self.h_rt_device,
                     Flags: 0,

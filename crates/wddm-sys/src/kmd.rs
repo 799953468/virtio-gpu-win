@@ -4,6 +4,7 @@
 //! All structure sizes and key field offsets match Microsoft WDK 10.0.26100
 //! (`dispmprt.h` & `d3dkmddi.h`) with `#define DXGKDDI_INTERFACE_VERSION DXGKDDI_INTERFACE_VERSION_WDDM2_0`.
 
+#[cfg(target_pointer_width = "64")]
 use core::mem::{offset_of, size_of};
 use crate::nt::*;
 
@@ -1332,6 +1333,7 @@ impl Default for DRIVER_INITIALIZATION_DATA {
 }
 
 // Compile-time ABI verification against WDK 10.0.26100 WDDM 2.0 (`inspect_wdk.exe` ground truth).
+#[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(size_of::<DRIVER_INITIALIZATION_DATA>() == 832);
     assert!(offset_of!(DRIVER_INITIALIZATION_DATA, Version) == 0);

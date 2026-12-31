@@ -28,6 +28,7 @@ try {
 
     Copy-Item -Force (Join-Path $RepoRoot "packaging\viogpu3d.inf") (Join-Path $DistDir "viogpu3d.inf")
     Copy-Item -Force (Join-Path $RepoRoot "packaging\virtio_icd.json") (Join-Path $DistDir "virtio_icd.json")
+    Copy-Item -Force (Join-Path $RepoRoot "packaging\virtio_icd32.json") (Join-Path $DistDir "virtio_icd32.json")
 
     Write-Host "`n[1/3] Validating viogpu3d.inf with WDK InfVerif (/v /w)..." -ForegroundColor Cyan
     & $InfVerif /v /w (Join-Path $DistDir "viogpu3d.inf")
@@ -41,9 +42,9 @@ try {
         throw "Inf2Cat failed with exit code $LASTEXITCODE"
     }
 
-    Write-Host "`n[3/3] Test-signing viogpu3d.sys, viogpu3d_umd.dll, and viogpu3d.cat..." -ForegroundColor Cyan
+    Write-Host "`n[3/3] Test-signing viogpu3d.sys, viogpu3d_umd.dll, viogpu3d_umd32.dll, and viogpu3d.cat..." -ForegroundColor Cyan
     if ((Test-Path $SignTool) -and (Test-Path $TestPfx)) {
-        foreach ($file in @("viogpu3d.sys", "viogpu3d_umd.dll", "viogpu3d.cat")) {
+        foreach ($file in @("viogpu3d.sys", "viogpu3d_umd.dll", "viogpu3d_umd32.dll", "viogpu3d.cat")) {
             $full = Join-Path $DistDir $file
             & $SignTool sign /fd SHA256 /f "$TestPfx" "$full"
             if ($LASTEXITCODE -ne 0) {

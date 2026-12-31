@@ -6,7 +6,11 @@ use viogpu3d_umd::vulkan_icd::{
 };
 use viogpu3d_umd::{OpenAdapter, OpenAdapter10_2};
 use virtio_gpu_proto::format::PipeShaderType;
-use wddm_sys::nt::{DXGI_ERROR_UNSUPPORTED, E_NOTIMPL, S_OK};
+use wddm_sys::d3d9_umd::{
+    D3DCAPS9, D3DDDIARG_GETCAPS, D3DDDIARG_OPENADAPTER, D3DDDICAPS_GETD3D9CAPS,
+    D3DDDICAPS_GETFORMATCOUNT, D3DDDI_ADAPTERFUNCS, D3D_UMD_INTERFACE_VERSION_WIN8,
+};
+use wddm_sys::nt::{DXGI_ERROR_UNSUPPORTED, E_INVALIDARG, S_OK};
 use wddm_sys::umd::{
     D3D10DDIARG_OPENADAPTER, D3D10DDI_HADAPTER, D3D10DDI_HRTADAPTER, D3D10_2DDI_ADAPTERFUNCS,
     D3D11_0_DDI_INTERFACE_VERSION, D3D11_0_DDI_SUPPORTED, D3D11_1_DDI_SUPPORTED,
@@ -94,8 +98,8 @@ fn test_vulkan_icd_negotiation_and_dispatch() {
 }
 
 #[test]
-fn test_d3d9_returns_notimpl_and_live_d3d11_respects_virgl_caps_and_kill_switch() {
-    assert_eq!(unsafe { OpenAdapter(core::ptr::null_mut()) }, E_NOTIMPL);
+fn test_d3d9_open_adapter_and_live_d3d11_respects_virgl_caps_and_kill_switch() {
+    assert_eq!(unsafe { OpenAdapter(core::ptr::null_mut()) }, E_INVALIDARG);
 
     unsafe extern "system" fn mock_query_adapter_virgl(
         _h_adapter: wddm_sys::nt::HANDLE,
@@ -108,6 +112,51 @@ fn test_d3d9_returns_notimpl_and_live_d3d11_respects_virgl_caps_and_kill_switch(
         caps.cap_flags = viogpu_abi::adapter_cap_flags::VIRGL_3D;
         S_OK
     }
+
+    // Verify D3D9 OpenAdapter -> GetCaps (D3DCAPS9 + format count) -> CloseAdapter.
+    let d3d9_cbs = D3DDDI_ADAPTERCALLBACKS {
+        pfnQueryAdapterInfoCb: Some(mock_query_adapter_virgl),
+        pfnGetMultisampleMethodListCb: core::ptr::null_mut(),
+        pfnQueryAdapterInfoCb2: core::ptr::null_mut(),
+    };
+    let mut d3d9_funcs: D3DDDI_ADAPTERFUNCS = unsafe { core::mem::zeroed() };
+    let mut d3d9_open = D3DDDIARG_OPENADAPTER {
+        hAdapter: core::ptr::null_mut(),
+        Interface: 9,
+        Version: 0,
+        pAdapterCallbacks: &d3d9_cbs,
+        pAdapterFuncs: &mut d3d9_funcs,
+        DriverVersion: 0,
+    };
+    assert_eq!(unsafe { OpenAdapter(&mut d3d9_open) }, S_OK);
+    assert_eq!(d3d9_open.DriverVersion, D3D_UMD_INTERFACE_VERSION_WIN8);
+    assert!(!d3d9_open.hAdapter.is_null());
+
+    let get_caps = d3d9_funcs.pfnGetCaps.expect("pfnGetCaps populated");
+    let mut caps9 = D3DCAPS9::default();
+    let caps_req = D3DDDIARG_GETCAPS {
+        Type: D3DDDICAPS_GETD3D9CAPS,
+        pInfo: core::ptr::null_mut(),
+        pData: (&mut caps9 as *mut D3DCAPS9) as *mut core::ffi::c_void,
+        DataSize: core::mem::size_of::<D3DCAPS9>() as u32,
+    };
+    assert_eq!(unsafe { get_caps(d3d9_open.hAdapter, &caps_req) }, S_OK);
+    assert!(caps9.VertexShaderVersion >= 0xFFFE_0200);
+    assert!(caps9.PixelShaderVersion >= 0xFFFF_0200);
+    assert!(caps9.MaxSimultaneousTextures >= 4);
+
+    let mut fmt_count = 0u32;
+    let fmt_req = D3DDDIARG_GETCAPS {
+        Type: D3DDDICAPS_GETFORMATCOUNT,
+        pInfo: core::ptr::null_mut(),
+        pData: (&mut fmt_count as *mut u32) as *mut core::ffi::c_void,
+        DataSize: 4,
+    };
+    assert_eq!(unsafe { get_caps(d3d9_open.hAdapter, &fmt_req) }, S_OK);
+    assert!(fmt_count >= 20);
+
+    let close9 = d3d9_funcs.pfnCloseAdapter.expect("pfnCloseAdapter");
+    assert_eq!(unsafe { close9(d3d9_open.hAdapter) }, S_OK);
 
     let cbs = D3DDDI_ADAPTERCALLBACKS {
         pfnQueryAdapterInfoCb: Some(mock_query_adapter_virgl),

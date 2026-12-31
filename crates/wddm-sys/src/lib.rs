@@ -6,6 +6,7 @@
 //! All structure sizes and field offsets are verified at compile time and against
 //! the official Microsoft WDK 10.0.26100 headers via `tools/verify-wddm-abi`.
 
+pub mod d3d9_umd;
 pub mod kmd;
 pub mod nt;
 pub mod umd;

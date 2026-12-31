@@ -153,16 +153,20 @@ if ($Install) {
 
     if ($EnableRdpAccel -or $preserveCrossAdapter) {
         if (Test-Path $svcRegPath) {
-            Write-Host "`n[2.5/4] Enabling RDP Hardware 3D Acceleration (EnableCrossAdapter=1)..." -ForegroundColor Cyan
+            $curProps = Get-ItemProperty -Path $svcRegPath -ErrorAction SilentlyContinue
+            $alreadyEnabled = ($null -ne $curProps) -and ($curProps.PSObject.Properties.Name -contains "EnableCrossAdapter") -and ($curProps.EnableCrossAdapter -eq 1)
+            Write-Host "`n[2.5/4] Ensuring RDP Hardware 3D Acceleration (EnableCrossAdapter=1)..." -ForegroundColor Cyan
             Set-ItemProperty -Path $svcRegPath -Name "EnableCrossAdapter" -Type DWord -Value 1
             if ($EnableRdpAccel) {
                 New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Force | Out-Null
                 Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Name "bEnumerateHWBeforeSW" -Type DWord -Value 1
                 Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Name "fEnableWddmDriver" -Type DWord -Value 1
             }
-            Write-Host "  Restarting display adapter so EnableCrossAdapter=1 takes effect..." -ForegroundColor Yellow
-            pnputil /restart-device "$($gpuDev.InstanceId)" | Out-Null
-            Start-Sleep -Seconds 2
+            if (-not $alreadyEnabled) {
+                Write-Host "  EnableCrossAdapter changed 0 -> 1; restarting display adapter (reconnect RDP if screen goes black)..." -ForegroundColor Yellow
+                pnputil /restart-device "$($gpuDev.InstanceId)" | Out-Null
+                Start-Sleep -Seconds 2
+            }
         }
     }
 

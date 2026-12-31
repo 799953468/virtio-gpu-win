@@ -1127,13 +1127,16 @@ fn translate_sm_tokens(
     let mut tes_vertex_order_cw = 1u32;
     let mut tes_point_mode = false;
     let mut has_hs_join_phase = false;
+    let mut max_switch_depth = 0u32;
 
     // Pass 1: Pre-scan declarations (`DCL_TEMPS`, `DCL_INDEXABLE_TEMP`, `CUSTOMDATA` ICB,
-    // and tessellation properties / patch-constant output register count) so scratch TEMPs,
-    // indexable TEMP arrays, patch-constant arrays, and ICB arrays never overlap.
+    // tessellation properties, and maximum `SWITCH` nesting depth) so scratch TEMPs,
+    // switch selector TEMPs, indexable TEMP arrays, patch-constant arrays, and ICB arrays
+    // never overlap.
     {
         let mut scan_pos = 2usize;
         let mut scan_phase = HsPhase::None;
+        let mut cur_switch_depth = 0u32;
         while scan_pos < limit {
             let op_tok = tokens[scan_pos];
             let opcode = op_tok & 0x7ff;
@@ -1234,6 +1237,15 @@ fn translate_sm_tokens(
                         }
                     }
                 }
+                sm_opcode::SWITCH => {
+                    cur_switch_depth = cur_switch_depth.saturating_add(1);
+                    if cur_switch_depth > max_switch_depth {
+                        max_switch_depth = cur_switch_depth;
+                    }
+                }
+                sm_opcode::ENDSWITCH => {
+                    cur_switch_depth = cur_switch_depth.saturating_sub(1);
+                }
                 _ => {}
             }
         }
@@ -1254,6 +1266,8 @@ fn translate_sm_tokens(
         ctx.fork_inst_temp = next_temp;
         next_temp += 1;
     }
+    let switch_base_temp = next_temp;
+    next_temp += max_switch_depth;
     let total_plain_temps = next_temp;
     for (_, info) in &mut ctx.xtemps {
         info.base_temp = next_temp;
@@ -1309,6 +1323,7 @@ fn translate_sm_tokens(
     let mut in_fork_loop = false;
     let mut has_cp_phase = false;
     let mut emitted_barrier = false;
+    let mut switch_stack: Vec<(u32, bool)> = Vec::new();
 
     while pos < limit {
         let op_tok = tokens[pos];
@@ -2551,28 +2566,75 @@ fn translate_sm_tokens(
                 }
             }
             sm_opcode::SWITCH => {
+                // Upstream `virglrenderer`'s `vrend_shader.c` does not implement TGSI
+                // `SWITCH`/`CASE`/`DEFAULT`/`ENDSWITCH` (silently dropping them while keeping
+                // `BRK` -> `break;`, causing GLSL compile errors `break may only appear in a
+                // loop or a switch`). Lower every `SWITCH` to a 1-iteration `BGNLOOP ... BRK;
+                // ENDLOOP` with per-nesting selector (`.x`) and fallthrough/matched flag (`.y`).
                 cf_depth += 1;
+                let depth_idx = switch_stack.len() as u32;
+                let sw_tmp = switch_base_temp + depth_idx.min(max_switch_depth.saturating_sub(1));
                 if let Some((sel, _)) = decode_operand(inst, op_idx, &mut ctx, true) {
                     let s = sel.fmt_src(&mut ctx, &mut body);
-                    writeln!(&mut body, "  0: SWITCH {s}").ok();
-                    emitted_ops += 1;
+                    let zero_imm = ctx.add_imm_raw([0, 0, 0, 0], true);
+                    writeln!(&mut body, "  0: MOV TEMP[{sw_tmp}].x, {s}").ok();
+                    writeln!(&mut body, "  0: MOV TEMP[{sw_tmp}].y, IMM[{zero_imm}].xxxx").ok();
+                    writeln!(&mut body, "  0: BGNLOOP").ok();
+                    emitted_ops += 3;
                 }
+                switch_stack.push((sw_tmp, false));
             }
             sm_opcode::CASE => {
                 if let Some((val, _)) = decode_operand(inst, op_idx, &mut ctx, true) {
                     let v = val.fmt_src(&mut ctx, &mut body);
-                    writeln!(&mut body, "  0: CASE {v}").ok();
-                    emitted_ops += 1;
+                    if let Some(&mut (sw_tmp, ref mut in_case)) = switch_stack.last_mut() {
+                        if *in_case {
+                            writeln!(&mut body, "  0: ENDIF").ok();
+                            emitted_ops += 1;
+                        }
+                        let sc0 = ctx.scratch0;
+                        writeln!(
+                            &mut body,
+                            "  0: USEQ TEMP[{sc0}].x, TEMP[{sw_tmp}].xxxx, {v}"
+                        )
+                        .ok();
+                        writeln!(
+                            &mut body,
+                            "  0: OR TEMP[{sw_tmp}].y, TEMP[{sw_tmp}].yyyy, TEMP[{sc0}].xxxx"
+                        )
+                        .ok();
+                        writeln!(&mut body, "  0: UIF TEMP[{sw_tmp}].yyyy").ok();
+                        *in_case = true;
+                        emitted_ops += 3;
+                    }
                 }
             }
             sm_opcode::DEFAULT => {
-                writeln!(&mut body, "  0: DEFAULT").ok();
-                emitted_ops += 1;
+                if let Some(&mut (sw_tmp, ref mut in_case)) = switch_stack.last_mut() {
+                    if *in_case {
+                        writeln!(&mut body, "  0: ENDIF").ok();
+                        emitted_ops += 1;
+                    }
+                    let ones_imm = ctx.add_imm_raw(
+                        [0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF],
+                        true,
+                    );
+                    writeln!(&mut body, "  0: MOV TEMP[{sw_tmp}].y, IMM[{ones_imm}].xxxx").ok();
+                    writeln!(&mut body, "  0: UIF TEMP[{sw_tmp}].yyyy").ok();
+                    *in_case = true;
+                    emitted_ops += 2;
+                }
             }
             sm_opcode::ENDSWITCH => {
                 cf_depth = cf_depth.saturating_sub(1);
-                writeln!(&mut body, "  0: ENDSWITCH").ok();
-                emitted_ops += 1;
+                if let Some((_, in_case)) = switch_stack.pop() {
+                    if in_case {
+                        writeln!(&mut body, "  0: ENDIF").ok();
+                        emitted_ops += 1;
+                    }
+                    writeln!(&mut body, "  0: BRK\n  0: ENDLOOP").ok();
+                    emitted_ops += 2;
+                }
             }
             sm_opcode::RET => {
                 if stage == PipeShaderType::TessCtrl {
@@ -3472,5 +3534,61 @@ mod tess_and_coverage_tests {
         let px = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
         println!("LIVE VIRGL CONTEXT PROBE PIXEL = 0x{px:08X} (expected 0xFF00FF00)");
         assert_eq!(px, 0xFF00FF00, "virglrenderer set ctx->in_error = true!");
+    }
+
+    #[test]
+    fn lowers_dxbc_switch_case_break_to_virgl_bgnloop_uif() {
+        let op = |code: u32, len: u32| -> u32 { (code & 0x7ff) | ((len & 0x7f) << 24) };
+        let dst_reg = |reg_type: u32, mask: u32| -> u32 {
+            2 | (0 << 2) | ((mask & 0xf) << 4) | ((reg_type & 0xff) << 12) | (1 << 20)
+        };
+        let src_reg = |reg_type: u32| -> u32 {
+            2 | (1 << 2) | (0xE4 << 4) | ((reg_type & 0xff) << 12) | (1 << 20)
+        };
+        let imm32_1 = 1 | (sm_reg::IMMEDIATE32 << 12);
+
+        let mut toks = vec![
+            (0u32 << 16) | (5 << 4), // ps_5_0
+            0,
+            op(sm_opcode::DCL_TEMPS, 2),
+            1,
+            op(sm_opcode::DCL_INPUT_PS, 3),
+            dst_reg(sm_reg::INPUT, 0xf),
+            0,
+            op(sm_opcode::DCL_OUTPUT, 3),
+            dst_reg(sm_reg::OUTPUT, 0xf),
+            0,
+            op(sm_opcode::SWITCH, 3),
+            src_reg(sm_reg::INPUT),
+            0,
+            op(sm_opcode::CASE, 3),
+            imm32_1,
+            1,
+            op(sm_opcode::MOV, 5),
+            dst_reg(sm_reg::OUTPUT, 0xf),
+            0,
+            src_reg(sm_reg::INPUT),
+            0,
+            op(sm_opcode::BREAK, 1),
+            op(sm_opcode::DEFAULT, 1),
+            op(sm_opcode::MOV, 5),
+            dst_reg(sm_reg::OUTPUT, 0xf),
+            0,
+            src_reg(sm_reg::TEMP),
+            0,
+            op(sm_opcode::BREAK, 1),
+            op(sm_opcode::ENDSWITCH, 1),
+            op(sm_opcode::RET, 1),
+        ];
+        toks[1] = toks.len() as u32;
+        let dxbc = wrap_sm_tokens_in_dxbc(&toks);
+        let tr = translate_dxbc_to_tgsi(&dxbc).expect("translate switch shader");
+        assert!(!tr.tgsi_text.contains("SWITCH"), "raw SWITCH must be lowered");
+        assert!(!tr.tgsi_text.contains("CASE "), "raw CASE must be lowered");
+        assert!(tr.tgsi_text.contains("BGNLOOP"));
+        assert!(tr.tgsi_text.contains("USEQ"));
+        assert!(tr.tgsi_text.contains("UIF"));
+        assert!(tr.tgsi_text.contains("BRK"));
+        assert!(tr.tgsi_text.contains("ENDLOOP"));
     }
 }

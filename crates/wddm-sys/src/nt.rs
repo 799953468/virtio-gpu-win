@@ -83,6 +83,13 @@ pub const MM_NON_CACHED: u32 = 0;
 pub const MM_CACHED: u32 = 1;
 pub const MM_WRITE_COMBINED: u32 = 2;
 
+// `KPROCESSOR_MODE` values for `MmMapLockedPagesSpecifyCache`
+pub const KERNEL_MODE: i8 = 0;
+pub const USER_MODE: i8 = 1;
+
+// `MM_PAGE_PRIORITY`
+pub const NORMAL_PAGE_PRIORITY: u32 = 16;
+
 // Registry constants for `RtlWriteRegistryValue` / `RtlQueryRegistryValues`
 pub const RTL_REGISTRY_SERVICES: u32 = 1;
 pub const REG_DWORD: u32 = 4;
@@ -357,6 +364,25 @@ extern "system" {
     ) -> PVOID;
     pub fn MmFreeContiguousMemory(BaseAddress: PVOID);
     pub fn MmGetPhysicalAddress(BaseAddress: PVOID) -> PHYSICAL_ADDRESS;
+    pub fn IoAllocateMdl(
+        VirtualAddress: PVOID,
+        Length: ULONG,
+        SecondaryBuffer: BOOLEAN,
+        ChargeQuota: BOOLEAN,
+        Irp: PVOID,
+    ) -> *mut MDL;
+    pub fn MmBuildMdlForNonPagedPool(MemoryDescriptorList: *mut MDL);
+    pub fn MmMapLockedPagesSpecifyCache(
+        MemoryDescriptorList: *mut MDL,
+        AccessMode: i8,
+        CacheType: u32,
+        RequestedAddress: PVOID,
+        BugCheckOnFailure: ULONG,
+        Priority: u32,
+    ) -> PVOID;
+    pub fn MmUnmapLockedPages(BaseAddress: PVOID, MemoryDescriptorList: *mut MDL);
+    pub fn IoFreeMdl(MemoryDescriptorList: *mut MDL);
+    pub fn PsGetCurrentProcess() -> PVOID;
     pub fn RtlWriteRegistryValue(
         RelativeTo: u32,
         Path: *const u16,
@@ -379,6 +405,10 @@ const _: () = {
     assert!(core::mem::size_of::<GUID>() == 16);
     assert!(core::mem::size_of::<LUID>() == 8);
     assert!(core::mem::size_of::<CM_PARTIAL_RESOURCE_DESCRIPTOR>() == 20);
+};
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
     assert!(core::mem::size_of::<KTIMER>() == 64);
     assert!(core::mem::size_of::<KDPC>() == 64);
     assert!(core::mem::size_of::<RTL_QUERY_REGISTRY_TABLE>() == 56);

@@ -1,7 +1,7 @@
 //! Core VirtIO-GPU 3D (VirGL / Venus / Blob) device engine.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::mem::size_of;
 
@@ -54,7 +54,10 @@ pub struct CapsetEntry {
 pub struct GpuContext {
     pub ctx_id: u32,
     pub capset_id: u32,
-    pub attached_resources: BTreeSet<u32>,
+    /// Per-resource attachment reference counts (`res_id -> attach_count`) so opening and
+    /// closing multiple shared handles to the same host resource on one context never
+    /// prematurely detaches the resource while another handle is still live.
+    pub attached_resources: BTreeMap<u32, u32>,
 }
 
 /// Tracked 2D, 3D, or Blob GPU resource.
@@ -1493,7 +1496,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             GpuContext {
                 ctx_id,
                 capset_id: effective_capset,
-                attached_resources: BTreeSet::new(),
+                attached_resources: BTreeMap::new(),
             },
         );
         Ok(ctx_id)
@@ -1900,7 +1903,15 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
     }
 
     /// Attaches a resource to a 3D context (`VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE`).
+    /// Refcounted per `(ctx_id, res_id)` so repeated attaches of a shared resource on the same
+    /// context do not issue redundant host commands and require matching detaches.
     pub fn ctx_attach_resource(&mut self, ctx_id: u32, res_id: u32) -> Result<(), DeviceError> {
+        if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
+            if let Some(rc) = ctx.attached_resources.get_mut(&res_id) {
+                *rc = rc.saturating_add(1);
+                return Ok(());
+            }
+        }
         let cmd = VirtioGpuCtxResource {
             hdr: VirtioGpuCtrlHdr::with_ctx(VirtioGpuCtrlType::CmdCtxAttachResource, ctx_id),
             resource_id: res_id,
@@ -1912,13 +1923,29 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             self.send_control_sync_ok(as_bytes(&cmd), None)?;
         }
         if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
-            ctx.attached_resources.insert(res_id);
+            ctx.attached_resources.insert(res_id, 1);
         }
         Ok(())
     }
 
     /// Detaches a resource from a 3D context (`VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE`).
+    /// Only sends `CTX_DETACH_RESOURCE` to the host once the per-context attachment refcount
+    /// drops to zero.
     pub fn ctx_detach_resource(&mut self, ctx_id: u32, res_id: u32) -> Result<(), DeviceError> {
+        if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
+            match ctx.attached_resources.get_mut(&res_id) {
+                Some(rc) if *rc > 1 => {
+                    *rc -= 1;
+                    return Ok(());
+                }
+                Some(_) => {
+                    ctx.attached_resources.remove(&res_id);
+                }
+                None => {
+                    return Ok(());
+                }
+            }
+        }
         let cmd = VirtioGpuCtxResource {
             hdr: VirtioGpuCtrlHdr::with_ctx(VirtioGpuCtrlType::CmdCtxDetachResource, ctx_id),
             resource_id: res_id,
@@ -1928,9 +1955,6 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             let _ = self.send_control_async_fenced(as_bytes(&cmd), None, None)?;
         } else {
             self.send_control_sync_ok(as_bytes(&cmd), None)?;
-        }
-        if let Some(ctx) = self.contexts.get_mut(&ctx_id) {
-            ctx.attached_resources.remove(&res_id);
         }
         Ok(())
     }

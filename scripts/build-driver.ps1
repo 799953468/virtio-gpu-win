@@ -21,12 +21,15 @@ try {
     cargo build -p viogpu3d-kmd --release
     if ($LASTEXITCODE -ne 0) { throw "viogpu3d-kmd build failed" }
 
-    Write-Host "`n[3/4] Building viogpu3d-umd (D3D11 UMD + Venus Vulkan ICD, static CRT) and viogpu-ctl..." -ForegroundColor Cyan
+    Write-Host "`n[3/4] Building viogpu3d-umd (x64 + x86 WoW64, D3D9/D3D11 UMD + Venus Vulkan ICD, static CRT) and viogpu-ctl..." -ForegroundColor Cyan
     $prevRustFlags = $env:RUSTFLAGS
     $env:RUSTFLAGS = if ($prevRustFlags) { "$prevRustFlags -C target-feature=+crt-static" } else { "-C target-feature=+crt-static" }
     try {
         cargo build -p viogpu3d-umd -p viogpu-ctl --release
-        if ($LASTEXITCODE -ne 0) { throw "viogpu3d-umd/viogpu-ctl build failed" }
+        if ($LASTEXITCODE -ne 0) { throw "viogpu3d-umd/viogpu-ctl (x64) build failed" }
+
+        cargo build -p viogpu3d-umd --release --target i686-pc-windows-msvc
+        if ($LASTEXITCODE -ne 0) { throw "viogpu3d-umd (x86 WoW64) build failed" }
     }
     finally {
         $env:RUSTFLAGS = $prevRustFlags
@@ -38,10 +41,12 @@ try {
 
     $SysDst = Join-Path $DistDir "viogpu3d.sys"
     $UmdDst = Join-Path $DistDir "viogpu3d_umd.dll"
+    $Umd32Dst = Join-Path $DistDir "viogpu3d_umd32.dll"
     $CtlDst = Join-Path $DistDir "viogpu-ctl.exe"
 
     Copy-Item -Force (Join-Path $RepoRoot "target\release\viogpu3d.exe") $SysDst
     Copy-Item -Force (Join-Path $RepoRoot "target\release\viogpu3d_umd.dll") $UmdDst
+    Copy-Item -Force (Join-Path $RepoRoot "target\i686-pc-windows-msvc\release\viogpu3d_umd.dll") $Umd32Dst
     Copy-Item -Force (Join-Path $RepoRoot "target\release\viogpu-ctl.exe") $CtlDst
 
     $VsWhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -78,8 +83,25 @@ try {
 
     $umdExports = cmd /c "call `"$VcVars`" >nul && dumpbin /exports `"$UmdDst`"" | Out-String
     foreach ($sym in @("OpenAdapter10_2", "OpenAdapter", "vk_icdNegotiateLoaderICDInterfaceVersion", "vk_icdGetInstanceProcAddr")) {
-        if ($umdExports -notmatch $sym) {
+        if ($umdExports -notmatch "(?m)\b$sym\b") {
             throw "viogpu3d_umd.dll missing required export: $sym"
+        }
+    }
+
+    $umd32Headers = cmd /c "call `"$VcVars`" >nul && dumpbin /headers `"$Umd32Dst`"" | Out-String
+    if ($umd32Headers -notmatch "machine \(x86\)") {
+        throw "viogpu3d_umd32.dll is NOT an x86 (32-bit WoW64) PE binary!"
+    }
+
+    $umd32Imports = cmd /c "call `"$VcVars`" >nul && dumpbin /imports `"$Umd32Dst`"" | Out-String
+    if ($umd32Imports -match "VCRUNTIME140|MSVCP140") {
+        throw "MULTI-OS COMPAT FAIL: viogpu3d_umd32.dll depends on VCRUNTIME140/MSVCP140!"
+    }
+
+    $umd32Exports = cmd /c "call `"$VcVars`" >nul && dumpbin /exports `"$Umd32Dst`"" | Out-String
+    foreach ($sym in @("OpenAdapter10_2", "OpenAdapter", "vk_icdNegotiateLoaderICDInterfaceVersion", "vk_icdGetInstanceProcAddr")) {
+        if ($umd32Exports -notmatch "(?m)\s+$sym(\s|$)") {
+            throw "viogpu3d_umd32.dll missing required undecorated x86 export: $sym"
         }
     }
 
