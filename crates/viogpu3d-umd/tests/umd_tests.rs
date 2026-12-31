@@ -920,9 +920,10 @@ fn test_wddm2_0_d3d11_1_dxgi1_4_directflip_paging_and_gpuva_lifecycle() {
         UINT,
         *mut BOOL,
     ) = unsafe { core::mem::transmute(dev_funcs.base.base.pfnCheckDirectFlipSupport) };
-    let mut df_ok: BOOL = 0;
+    let mut df_ok: BOOL = 1;
     unsafe { check_df(h_dev, h_r1, h_r2, 0, &mut df_ok) };
-    assert_eq!(df_ok, 1);
+    // VirtIO-GPU exposes a single composited scanout without hardware MPO/DirectFlip planes.
+    assert_eq!(df_ok, 0);
 
     let clear_view: unsafe extern "system" fn(
         D3D10DDI_HDEVICE,

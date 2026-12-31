@@ -246,6 +246,7 @@ pub struct VirglRasterizerState {
     pub front_ccw: bool,
     pub multisample: bool,
     pub half_pixel_center: bool,
+    pub clip_plane_enable: u8,
     pub point_size: f32,
     pub line_width: f32,
     pub offset_units: f32,
@@ -267,6 +268,7 @@ impl Default for VirglRasterizerState {
             front_ccw: false,
             multisample: false,
             half_pixel_center: true,
+            clip_plane_enable: 0,
             point_size: 1.0,
             line_width: 1.0,
             offset_units: 0.0,
@@ -702,7 +704,8 @@ impl VirglEncoder {
         self.dwords.push(s0);
         self.dwords.push(state.point_size.to_bits());
         self.dwords.push(0); // sprite_coord_enable
-        self.dwords.push(0); // s3 (stipple + clip plane enable)
+        // VIRGL_OBJ_RS_S3_CLIP_PLANE_ENABLE(x) = (((x) & 0xff) << 24)
+        self.dwords.push((state.clip_plane_enable as u32) << 24);
         self.dwords.push(state.line_width.to_bits());
         self.dwords.push(state.offset_units.to_bits());
         self.dwords.push(state.offset_scale.to_bits());

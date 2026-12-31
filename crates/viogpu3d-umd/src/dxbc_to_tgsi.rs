@@ -124,6 +124,10 @@ pub struct TranslatedShader {
     /// VirGL/OpenGL binds sampler states to combined texture unit `d3d_srv_slot`, so `UmdDevice`
     /// uses this table to bind the matching D3D11 sampler state onto each sampled SRV slot.
     pub sampler_pairs: Vec<(u32, u32)>,
+    /// Bitmask of enabled `SV_ClipDistance` planes (`0..8`) written by this pre-rasterizer shader.
+    /// D3D11 enables clip planes per shader output rather than in `D3D11_RASTERIZER_DESC`, so
+    /// `UmdDevice` reflects this mask into `VIRGL_OBJ_RS_S3_CLIP_PLANE_ENABLE`.
+    pub clip_dist_mask: u8,
 }
 
 /// DXBC SM4/SM5 Program Types (`D3D10_SB_TOKENIZED_PROGRAM_TYPE`).
@@ -632,8 +636,15 @@ struct TranslateCtx {
     sampler_pairs: Vec<(u32, u32)>,
     clip_count: u32,
     cull_count: u32,
+    clip_out_regs: [Option<u32>; 2],
+    cull_out_regs: [Option<u32>; 2],
+    clip_dist_mask: u8,
+    num_clipdist_enabled: u32,
+    num_culldist_enabled: u32,
     input_clip_count: u32,
     input_cull_count: u32,
+    input_clip_regs: [Option<u32>; 2],
+    input_cull_regs: [Option<u32>; 2],
 }
 
 impl TranslateCtx {
@@ -675,9 +686,97 @@ impl TranslateCtx {
             sampler_pairs: Vec::new(),
             clip_count: 0,
             cull_count: 0,
+            clip_out_regs: [None; 2],
+            cull_out_regs: [None; 2],
+            clip_dist_mask: 0,
+            num_clipdist_enabled: 0,
+            num_culldist_enabled: 0,
             input_clip_count: 0,
             input_cull_count: 0,
+            input_clip_regs: [None; 2],
+            input_cull_regs: [None; 2],
         }
+    }
+
+    fn alloc_clip_out_slot(&mut self, reg_idx: u32, write_mask: u8) -> u32 {
+        let slot = if self.clip_out_regs[0] == Some(reg_idx) {
+            0u32
+        } else if self.clip_out_regs[1] == Some(reg_idx) {
+            1u32
+        } else {
+            let s = self.clip_count.min(1);
+            if self.clip_count < 2 {
+                self.clip_out_regs[s as usize] = Some(reg_idx);
+            }
+            self.clip_count += 1;
+            s
+        };
+        let eff_mask = if write_mask == 0 { 0x0f } else { write_mask & 0x0f };
+        for comp in 0..4u32 {
+            if (eff_mask & (1u8 << comp)) != 0 {
+                let plane = slot * 4 + comp;
+                if plane < 8 {
+                    self.clip_dist_mask |= 1u8 << plane;
+                    self.num_clipdist_enabled = self.num_clipdist_enabled.max(plane + 1);
+                }
+            }
+        }
+        slot
+    }
+
+    fn alloc_cull_out_slot(&mut self, reg_idx: u32, write_mask: u8) -> u32 {
+        let slot = if self.cull_out_regs[0] == Some(reg_idx) {
+            0u32
+        } else if self.cull_out_regs[1] == Some(reg_idx) {
+            1u32
+        } else {
+            let s = self.cull_count.min(1);
+            if self.cull_count < 2 {
+                self.cull_out_regs[s as usize] = Some(reg_idx);
+            }
+            self.cull_count += 1;
+            s
+        };
+        let eff_mask = if write_mask == 0 { 0x0f } else { write_mask & 0x0f };
+        for comp in 0..4u32 {
+            if (eff_mask & (1u8 << comp)) != 0 {
+                let plane = slot * 4 + comp;
+                if plane < 8 {
+                    self.num_culldist_enabled = self.num_culldist_enabled.max(plane + 1);
+                }
+            }
+        }
+        slot
+    }
+
+    fn alloc_clip_in_slot(&mut self, reg_idx: u32) -> u32 {
+        if self.input_clip_regs[0] == Some(reg_idx) {
+            return 0;
+        }
+        if self.input_clip_regs[1] == Some(reg_idx) {
+            return 1;
+        }
+        let s = self.input_clip_count.min(1);
+        if self.input_clip_count < 2 {
+            self.input_clip_regs[s as usize] = Some(reg_idx);
+        }
+        self.input_clip_count += 1;
+        s
+    }
+
+    fn alloc_cull_in_slot(&mut self, reg_idx: u32) -> u32 {
+        if self.input_cull_regs[0] == Some(reg_idx) {
+            return 0;
+        }
+        if self.input_cull_regs[1] == Some(reg_idx) {
+            return 1;
+        }
+        let s = self.input_cull_count.min(1);
+        if self.input_cull_count < 2 {
+            self.input_cull_regs[s as usize] = Some(reg_idx);
+        }
+        self.input_cull_count += 1;
+        s
     }
 
     fn alloc_sv(&mut self, semantic: &'static str) -> u32 {
@@ -1579,6 +1678,22 @@ fn translate_sm_tokens(
                             let sv_idx = ctx.alloc_sv("SAMPLEID");
                             ctx.sv_input_map.push((op.index, sv_idx));
                         }
+                        sm_sv::CLIP_DISTANCE => {
+                            let c = ctx.alloc_clip_in_slot(op.index);
+                            if op.index < 64 && (ctx.declared_in_mask & (1u64 << op.index)) == 0 {
+                                ctx.declared_in_mask |= 1u64 << op.index;
+                                writeln!(&mut io_decls, "DCL IN[{}], CLIPDIST[{c}], PERSPECTIVE", op.index)
+                                    .ok();
+                            }
+                        }
+                        sm_sv::CULL_DISTANCE => {
+                            let c = ctx.alloc_cull_in_slot(op.index);
+                            if op.index < 64 && (ctx.declared_in_mask & (1u64 << op.index)) == 0 {
+                                ctx.declared_in_mask |= 1u64 << op.index;
+                                writeln!(&mut io_decls, "DCL IN[{}], CULLDIST[{c}], PERSPECTIVE", op.index)
+                                    .ok();
+                            }
+                        }
                         _ => {
                             if op.index < 64 && (ctx.declared_in_mask & (1u64 << op.index)) == 0 {
                                 ctx.declared_in_mask |= 1u64 << op.index;
@@ -1670,6 +1785,18 @@ fn translate_sm_tokens(
                         if op.index > ctx.max_out_idx {
                             ctx.max_out_idx = op.index;
                         }
+                        // Always accumulate clip/cull plane masks even when `fxc.exe` emits
+                        // multiple scalar `dcl_output_siv oN.x / .y / .z / .w, clip_distance`
+                        // declarations targeting the same output register.
+                        let clip_or_cull_slot = if stage != PipeShaderType::Fragment {
+                            match sv {
+                                sm_sv::CLIP_DISTANCE => Some((true, ctx.alloc_clip_out_slot(op.index, op.mask))),
+                                sm_sv::CULL_DISTANCE => Some((false, ctx.alloc_cull_out_slot(op.index, op.mask))),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
                         if op.index < 64 && (ctx.declared_out_mask & (1u64 << op.index)) == 0 {
                             ctx.declared_out_mask |= 1u64 << op.index;
                             let sem = if stage == PipeShaderType::Fragment {
@@ -1678,13 +1805,11 @@ fn translate_sm_tokens(
                                 match sv {
                                     sm_sv::POSITION => "POSITION".to_string(),
                                     sm_sv::CLIP_DISTANCE => {
-                                        let c = ctx.clip_count;
-                                        ctx.clip_count += 1;
+                                        let c = clip_or_cull_slot.map_or(0, |(_, s)| s);
                                         format!("CLIPDIST[{c}]")
                                     }
                                     sm_sv::CULL_DISTANCE => {
-                                        let c = ctx.cull_count;
-                                        ctx.cull_count += 1;
+                                        let c = clip_or_cull_slot.map_or(0, |(_, s)| s);
                                         format!("CULLDIST[{c}]")
                                     }
                                     sm_sv::RENDER_TARGET_ARRAY_INDEX => "LAYER".to_string(),
@@ -2738,6 +2863,22 @@ fn translate_sm_tokens(
 
     // Assemble complete declaration block in canonical TGSI order:
     //   Header + Properties -> IN/OUT/SV -> SAMP/SVIEW -> CONST -> TEMP/ARRAY -> ADDR -> IMM -> Body
+    if ctx.num_clipdist_enabled > 0 {
+        writeln!(
+            &mut decls,
+            "PROPERTY NUM_CLIPDIST_ENABLED {}",
+            ctx.num_clipdist_enabled
+        )
+        .ok();
+    }
+    if ctx.num_culldist_enabled > 0 {
+        writeln!(
+            &mut decls,
+            "PROPERTY NUM_CULLDIST_ENABLED {}",
+            ctx.num_culldist_enabled
+        )
+        .ok();
+    }
     decls.push_str(&io_decls);
     if let Some(d_idx) = ctx.depth_out_idx {
         // In Gallium TGSI fragment shaders, `gl_FragDepth` uses semantic `POSITION` (`.z`).
@@ -2860,6 +3001,7 @@ fn translate_sm_tokens(
         tgsi_text: decls,
         num_tokens: safe_num_tokens,
         sampler_pairs: ctx.sampler_pairs,
+        clip_dist_mask: ctx.clip_dist_mask,
     })
 }
 
@@ -3590,5 +3732,64 @@ mod tess_and_coverage_tests {
         assert!(tr.tgsi_text.contains("UIF"));
         assert!(tr.tgsi_text.contains("BRK"));
         assert!(tr.tgsi_text.contains("ENDLOOP"));
+    }
+
+    #[test]
+    fn emits_clipdist_property_and_accumulates_multi_scalar_clip_mask() {
+        let op = |code: u32, len: u32| -> u32 { (code & 0x7ff) | ((len & 0x7f) << 24) };
+        let dst_reg = |reg_type: u32, mask: u32| -> u32 {
+            2 | (0 << 2) | ((mask & 0xf) << 4) | ((reg_type & 0xff) << 12) | (1 << 20)
+        };
+        let src_reg = |reg_type: u32| -> u32 {
+            2 | (1 << 2) | (0xE4 << 4) | ((reg_type & 0xff) << 12) | (1 << 20)
+        };
+
+        // Vertex shader declaring `o1.x` and `o1.y` in two separate `DCL_OUTPUT_SIV` tokens
+        // (matching `fxc.exe` output for `SV_ClipDistance0` + `SV_ClipDistance1`).
+        let mut toks = vec![
+            ((PROG_VERTEX as u32) << 16) | (5 << 4),
+            0,
+            op(sm_opcode::DCL_INPUT, 3),
+            dst_reg(sm_reg::INPUT, 0xf),
+            0,
+            op(sm_opcode::DCL_OUTPUT_SIV, 4),
+            dst_reg(sm_reg::OUTPUT, 0xf),
+            0,
+            sm_sv::POSITION,
+            op(sm_opcode::DCL_OUTPUT_SIV, 4),
+            dst_reg(sm_reg::OUTPUT, 0x1), // o1.x
+            1,
+            sm_sv::CLIP_DISTANCE,
+            op(sm_opcode::DCL_OUTPUT_SIV, 4),
+            dst_reg(sm_reg::OUTPUT, 0x2), // o1.y
+            1,
+            sm_sv::CLIP_DISTANCE,
+            op(sm_opcode::MOV, 5),
+            dst_reg(sm_reg::OUTPUT, 0xf),
+            0,
+            src_reg(sm_reg::INPUT),
+            0,
+            op(sm_opcode::MOV, 5),
+            dst_reg(sm_reg::OUTPUT, 0x3),
+            1,
+            src_reg(sm_reg::INPUT),
+            0,
+            op(sm_opcode::RET, 1),
+        ];
+        toks[1] = toks.len() as u32;
+        let dxbc = wrap_sm_tokens_in_dxbc(&toks);
+        let tr = translate_dxbc_to_tgsi(&dxbc).expect("translate clipdist VS");
+        assert_eq!(tr.clip_dist_mask, 0x03, "expected planes 0 and 1 enabled");
+        assert!(
+            tr.tgsi_text.contains("PROPERTY NUM_CLIPDIST_ENABLED 2"),
+            "{}",
+            tr.tgsi_text
+        );
+        assert_eq!(
+            tr.tgsi_text.matches("DCL OUT[1], CLIPDIST[0]").count(),
+            1,
+            "{}",
+            tr.tgsi_text
+        );
     }
 }

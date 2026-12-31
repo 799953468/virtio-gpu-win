@@ -1554,6 +1554,7 @@ impl D3d9Device {
                     multisample: false,
                     // Direct3D 9 uses integer pixel centers!
                     half_pixel_center: false,
+                    clip_plane_enable: 0,
                     point_size: 1.0,
                     line_width: 1.0,
                     offset_units: f32::from_bits(key.depth_bias_bits),

@@ -503,6 +503,9 @@ pub struct UmdDevice {
     pub bound_blend_color_valid: bool,
     pub bound_sample_mask: u32,
     pub bound_rs_handle: u32,
+    /// Actual VirGL rasterizer handle currently bound on the host (may differ from
+    /// `bound_rs_handle` when the active VS/DS/GS enables `SV_ClipDistance` planes).
+    pub emitted_rs_handle: u32,
     pub bound_dsa_handle: u32,
     pub bound_stencil_ref: u8,
     pub bound_stencil_ref_valid: bool,
@@ -530,6 +533,8 @@ pub struct UmdDevice {
     pub emitted_sampler_counts: [usize; 6],
     pub samplers_dirty: [bool; 6],
     pub shader_sampler_pairs: FastU32Map<Vec<(u32, u32)>>,
+    /// Bitmask of enabled `SV_ClipDistance` planes (`0..8`) per pre-rasterizer shader handle.
+    pub shader_clip_masks: FastU32Map<u8>,
     pub marker_mode: u32,
     pub hw_protection_enabled: bool,
     pub shaders: FastU32Map<PipeShaderType>,
@@ -554,6 +559,11 @@ pub struct UmdDevice {
     /// `ClearRenderTargetView` / `ClearDepthStencilView` always ignore scissor while
     /// `ClearView(pRects)` always enables scissor (matching `vrend_clear`).
     pub rs_scissor_enabled: FastU32Map<bool>,
+    /// Original `VirglRasterizerState` per logical rasterizer handle (used to synthesize
+    /// `clip_plane_enable` variants when a VS/DS/GS writes `SV_ClipDistance`).
+    pub rs_states: FastU32Map<VirglRasterizerState>,
+    /// Cached `(base_rs_handle, clip_mask, variant_handle)` VirGL rasterizer objects.
+    pub rs_clip_variants: Vec<(u32, u8, u32)>,
     pub last_vp_wh: (u32, u32),
     pub diag_log_lines: u32,
     /// Ping-pong host staging `PIPE_BUFFER` resources (`UPLOAD_RING_HALF_BYTES` each) used to
@@ -595,6 +605,9 @@ impl UmdDevice {
         let mut rs_scissor_enabled = FastU32Map::default();
         rs_scissor_enabled.insert(default_rs_handle, false);
         rs_scissor_enabled.insert(scissor_rs_handle, true);
+        let mut rs_states = FastU32Map::default();
+        rs_states.insert(default_rs_handle, VirglRasterizerState::default());
+        rs_states.insert(scissor_rs_handle, scissor_rs);
         Ok(Self {
             transport,
             interface_version: D3D11_0_DDI_INTERFACE_VERSION,
@@ -644,6 +657,7 @@ impl UmdDevice {
             bound_blend_color_valid: false,
             bound_sample_mask: 0xFFFF_FFFF,
             bound_rs_handle: default_rs_handle,
+            emitted_rs_handle: default_rs_handle,
             bound_dsa_handle: default_dsa_handle,
             bound_stencil_ref: 0,
             bound_stencil_ref_valid: false,
@@ -672,6 +686,7 @@ impl UmdDevice {
             emitted_sampler_counts: [0; 6],
             samplers_dirty: [false; 6],
             shader_sampler_pairs: FastU32Map::default(),
+            shader_clip_masks: FastU32Map::default(),
             marker_mode: 0,
             hw_protection_enabled: false,
             shaders: FastU32Map::default(),
@@ -690,6 +705,8 @@ impl UmdDevice {
             scissor_rs_handle,
             default_dsa_handle,
             rs_scissor_enabled,
+            rs_states,
+            rs_clip_variants: Vec::new(),
             last_vp_wh: (0, 0),
             diag_log_lines: 0,
             upload_rings: [0, 0],
@@ -880,6 +897,10 @@ impl UmdDevice {
             self.shader_sampler_pairs
                 .insert(handle, translated.sampler_pairs);
         }
+        if translated.clip_dist_mask != 0 {
+            self.shader_clip_masks
+                .insert(handle, translated.clip_dist_mask);
+        }
         self.maybe_auto_flush();
         Ok(handle)
     }
@@ -907,6 +928,7 @@ impl UmdDevice {
         let handle = self.alloc_handle();
         self.encoder.create_rasterizer(handle, state);
         self.rs_scissor_enabled.insert(handle, state.scissor);
+        self.rs_states.insert(handle, *state);
         handle
     }
 
@@ -943,6 +965,7 @@ impl UmdDevice {
     ) {
         self.bound_blend_handle = blend;
         self.bound_rs_handle = rasterizer;
+        self.emitted_rs_handle = rasterizer;
         self.bound_dsa_handle = dsa;
         if self.bound_input_layout != input_layout {
             self.bound_input_layout = input_layout;
@@ -1220,9 +1243,71 @@ impl UmdDevice {
         self.vbs_dirty = false;
     }
 
+    /// Ensures the bound VirGL rasterizer state enables the exact `SV_ClipDistance` bitmask
+    /// written by the active pre-rasterization shader (GS > DS > VS).
+    ///
+    /// D3D11 enables user clip planes automatically based on shader output declarations rather
+    /// than `D3D11_RASTERIZER_DESC`, whereas OpenGL/VirGL requires `VIRGL_OBJ_RS_S3_CLIP_PLANE_ENABLE`.
+    #[inline]
+    fn sync_rasterizer_clip_planes(&mut self) {
+        if self.shader_clip_masks.is_empty() && self.emitted_rs_handle == self.bound_rs_handle {
+            return;
+        }
+        self.sync_rasterizer_clip_planes_slow();
+    }
+
+    fn sync_rasterizer_clip_planes_slow(&mut self) {
+        let pre_rast_sh = if self.active_shaders[2] != 0 {
+            self.active_shaders[2]
+        } else if self.active_shaders[4] != 0 {
+            self.active_shaders[4]
+        } else {
+            self.active_shaders[0]
+        };
+        let clip_mask = if pre_rast_sh != 0 {
+            self.shader_clip_masks
+                .get(&pre_rast_sh)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let base_rs = if self.bound_rs_handle != 0 {
+            self.bound_rs_handle
+        } else {
+            self.default_rs_handle
+        };
+        let target_rs = if clip_mask == 0 || base_rs == 0 {
+            base_rs
+        } else if let Some(&(_, _, var_h)) = self
+            .rs_clip_variants
+            .iter()
+            .find(|&&(b, m, _)| b == base_rs && m == clip_mask)
+        {
+            var_h
+        } else {
+            let mut st = self
+                .rs_states
+                .get(&base_rs)
+                .copied()
+                .unwrap_or_default();
+            st.clip_plane_enable = clip_mask;
+            let var_h = self.alloc_handle();
+            self.encoder.create_rasterizer(var_h, &st);
+            self.rs_clip_variants.push((base_rs, clip_mask, var_h));
+            var_h
+        };
+        if target_rs != 0 && self.emitted_rs_handle != target_rs {
+            self.emitted_rs_handle = target_rs;
+            self.encoder
+                .bind_object(VirglObjectType::Rasterizer, target_rs);
+        }
+    }
+
     pub fn draw(&mut self, vertex_count: u32, start_vertex: u32) {
         self.sync_vertex_buffers();
         self.sync_sampler_bindings();
+        self.sync_rasterizer_clip_planes();
         self.encoder.draw_vbo(&VirglDrawVbo {
             start: start_vertex,
             count: vertex_count,
@@ -1275,6 +1360,7 @@ impl UmdDevice {
     pub fn draw_indexed(&mut self, index_count: u32, start_index: u32, base_vertex: i32) {
         self.sync_vertex_buffers();
         self.sync_sampler_bindings();
+        self.sync_rasterizer_clip_planes();
         self.prepare_indexed_draw_ib(start_index);
         let (primitive_restart, restart_index) = self.indexed_primitive_restart();
         self.encoder.draw_vbo(&VirglDrawVbo {
@@ -1300,6 +1386,7 @@ impl UmdDevice {
     ) {
         self.sync_vertex_buffers();
         self.sync_sampler_bindings();
+        self.sync_rasterizer_clip_planes();
         self.encoder.draw_vbo(&VirglDrawVbo {
             start: start_vertex,
             count: vertex_count_per_instance,
@@ -1322,6 +1409,7 @@ impl UmdDevice {
     ) {
         self.sync_vertex_buffers();
         self.sync_sampler_bindings();
+        self.sync_rasterizer_clip_planes();
         self.prepare_indexed_draw_ib(start_index);
         let (primitive_restart, restart_index) = self.indexed_primitive_restart();
         self.encoder.draw_vbo(&VirglDrawVbo {
@@ -3706,6 +3794,7 @@ unsafe extern "system" fn umd_create_device(
                 bound_blend_color_valid: false,
                 bound_sample_mask: 0xFFFF_FFFF,
                 bound_rs_handle: 0,
+                emitted_rs_handle: 0,
                 bound_dsa_handle: 0,
                 bound_stencil_ref: 0,
                 bound_stencil_ref_valid: false,
@@ -3734,6 +3823,7 @@ unsafe extern "system" fn umd_create_device(
                 emitted_sampler_counts: [0; 6],
                 samplers_dirty: [false; 6],
                 shader_sampler_pairs: FastU32Map::default(),
+                shader_clip_masks: FastU32Map::default(),
                 marker_mode: 0,
                 hw_protection_enabled: false,
                 shaders: FastU32Map::default(),
@@ -3752,6 +3842,8 @@ unsafe extern "system" fn umd_create_device(
                 scissor_rs_handle: 0,
                 default_dsa_handle: 0,
                 rs_scissor_enabled: FastU32Map::default(),
+                rs_states: FastU32Map::default(),
+                rs_clip_variants: Vec::new(),
                 last_vp_wh: (0, 0),
                 diag_log_lines: 0,
                 upload_rings: [0, 0],
@@ -4655,9 +4747,13 @@ unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRE
             p.BackBufferMultiplicity = 1;
         }
 
+        // Per WDK `DXGI_DDI_ARG_PRESENT1`: when `SurfacesToPresent > 1`, `hDstResource` is NULL
+        // and the driver must translate the LAST source surface (`phSurfacesToPresent[n - 1]`)
+        // for `pfnPresentCb` (earlier entries are released flip surfaces).
         let (src_h, src_subres) = if !p.phSurfacesToPresent.is_null() && p.SurfacesToPresent > 0 {
-            let s0 = &*p.phSurfacesToPresent;
-            (s0.hSurface, s0.SubResourceIndex)
+            let last_idx = (p.SurfacesToPresent as usize) - 1;
+            let s_last = &*p.phSurfacesToPresent.add(last_idx);
+            (s_last.hSurface, s_last.SubResourceIndex)
         } else {
             (0, 0)
         };
@@ -4760,10 +4856,20 @@ unsafe extern "system" fn dxgi_present1(args: *mut DXGI_DDI_ARG_PRESENT1) -> HRE
 
         if p.hDstResource != 0 && p.hDstResource != src_h {
             if let Some(dst) = get_res(h_dst) {
-                sync_virgl_to_aperture_via_lock2(dev, dst, dirty_y_range);
+                let effective_y = if dst.dirty_aperture_full {
+                    None
+                } else {
+                    dirty_y_range
+                };
+                sync_virgl_to_aperture_via_lock2(dev, dst, effective_y);
             }
         } else if let Some(src) = get_res(h_src) {
-            sync_virgl_to_aperture_via_lock2(dev, src, dirty_y_range);
+            let effective_y = if src.dirty_aperture_full {
+                None
+            } else {
+                dirty_y_range
+            };
+            sync_virgl_to_aperture_via_lock2(dev, src, effective_y);
         }
 
         if let Some(src) = get_res(h_src) {
@@ -6938,23 +7044,108 @@ unsafe extern "system" fn umd_resource_copy_region(
     } else {
         1
     };
-    let (sx, sy, sz, w, h, d) = if !src_box.is_null() {
+    let dst_mip_w = (dst.width >> dst_level).max(1);
+    let dst_mip_h = if dst.target == PipeTextureTarget::Buffer
+        || dst.target == PipeTextureTarget::Texture1d
+        || dst.target == PipeTextureTarget::Texture1dArray
+    {
+        1
+    } else {
+        (dst.height >> dst_level).max(1)
+    };
+    let dst_mip_d = if dst.target == PipeTextureTarget::Texture3d {
+        (dst.depth >> dst_level).max(1)
+    } else {
+        1
+    };
+
+    // Per D3D11 `CopySubresourceRegion` spec: an empty `src_box` (`left >= right`, `top >= bottom`,
+    // or `front >= back`) is a no-op, and out-of-bounds source/destination coordinates must be
+    // clipped rather than forwarded out-of-bounds to `virglrenderer`.
+    let (mut dx, mut dy, mut dz, sx, sy, sz, w, h, d) = if !src_box.is_null() {
         let b = &*src_box;
+        if b.right <= b.left || b.bottom <= b.top || b.back <= b.front {
+            return;
+        }
+        let mut s_x = b.left;
+        let mut s_y = b.top;
+        let mut s_z = b.front;
+        let mut d_x = dst_x as i64;
+        let mut d_y = dst_y as i64;
+        let mut d_z = dst_z as i64;
+        let s_r = b.right.min(src_mip_w as i32);
+        let s_b = b.bottom.min(src_mip_h as i32);
+        let s_bk = b.back.min(src_mip_d as i32);
+        if s_x < 0 {
+            d_x -= s_x as i64;
+            s_x = 0;
+        }
+        if s_y < 0 {
+            d_y -= s_y as i64;
+            s_y = 0;
+        }
+        if s_z < 0 {
+            d_z -= s_z as i64;
+            s_z = 0;
+        }
+        if s_r <= s_x || s_b <= s_y || s_bk <= s_z {
+            return;
+        }
+        if d_x >= dst_mip_w as i64 || d_y >= dst_mip_h as i64 || d_z >= dst_mip_d as i64 {
+            return;
+        }
+        let mut cw = (s_r - s_x) as i64;
+        let mut ch = (s_b - s_y) as i64;
+        let mut cd = (s_bk - s_z) as i64;
+        if d_x < 0 {
+            s_x += (-d_x) as i32;
+            cw += d_x;
+            d_x = 0;
+        }
+        if d_y < 0 {
+            s_y += (-d_y) as i32;
+            ch += d_y;
+            d_y = 0;
+        }
+        if d_z < 0 {
+            s_z += (-d_z) as i32;
+            cd += d_z;
+            d_z = 0;
+        }
+        cw = cw.min((dst_mip_w as i64) - d_x);
+        ch = ch.min((dst_mip_h as i64) - d_y);
+        cd = cd.min((dst_mip_d as i64) - d_z);
+        if cw <= 0 || ch <= 0 || cd <= 0 {
+            return;
+        }
         (
-            b.left.max(0) as u32,
-            b.top.max(0) as u32,
-            b.front.max(0) as u32,
-            (b.right - b.left).max(1) as u32,
-            (b.bottom - b.top).max(1) as u32,
-            (b.back - b.front).max(1) as u32,
+            d_x as u32,
+            d_y as u32,
+            d_z as u32,
+            s_x as u32,
+            s_y as u32,
+            s_z as u32,
+            cw as u32,
+            ch as u32,
+            cd as u32,
         )
     } else {
-        (0, 0, 0, src_mip_w, src_mip_h, src_mip_d)
+        if dst_x >= dst_mip_w || dst_y >= dst_mip_h || dst_z >= dst_mip_d {
+            return;
+        }
+        let cw = src_mip_w.min(dst_mip_w - dst_x);
+        let ch = src_mip_h.min(dst_mip_h - dst_y);
+        let cd = src_mip_d.min(dst_mip_d - dst_z);
+        if cw == 0 || ch == 0 || cd == 0 {
+            return;
+        }
+        (dst_x, dst_y, dst_z, 0, 0, 0, cw, ch, cd)
     };
+    let _ = (&mut dx, &mut dy, &mut dz);
     let eff_dst_z = if dst.target == PipeTextureTarget::Texture3d {
-        dst_z
+        dz
     } else {
-        dst_layer.saturating_add(dst_z)
+        dst_layer.saturating_add(dz)
     };
     let eff_src_z = if src.target == PipeTextureTarget::Texture3d {
         sz
@@ -6980,8 +7171,8 @@ unsafe extern "system" fn umd_resource_copy_region(
                 dst_res_handle: dst.host_res_id,
                 dst_level,
                 dst_format: dst.pipe_format,
-                dst_x,
-                dst_y,
+                dst_x: dx,
+                dst_y: dy,
                 dst_z: eff_dst_z,
                 dst_w: w,
                 dst_h: h,
@@ -7000,8 +7191,8 @@ unsafe extern "system" fn umd_resource_copy_region(
             dev.encoder.resource_copy_region(
                 dst.host_res_id,
                 dst_level,
-                dst_x,
-                dst_y,
+                dx,
+                dy,
                 eff_dst_z,
                 src.host_res_id,
                 src_level,
@@ -7013,7 +7204,7 @@ unsafe extern "system" fn umd_resource_copy_region(
                 d,
             );
             if dst.target == PipeTextureTarget::Buffer {
-                mirror_buffer_tbo_aliases(dev, dst, dst_x, w);
+                mirror_buffer_tbo_aliases(dev, dst, dx, w);
                 dst.uploaded_snapshot.clear();
             }
         }
@@ -7022,8 +7213,8 @@ unsafe extern "system" fn umd_resource_copy_region(
             && !dst.pipe_format.is_block_compressed()
             && dst.depth <= 1
         {
-            dst.mark_dirty_read_rect(dst_x, dst_y, w, h);
-            dst.mark_dirty_aperture_rect(dst_x, dst_y, w, h);
+            dst.mark_dirty_read_rect(dx, dy, w, h);
+            dst.mark_dirty_aperture_rect(dx, dy, w, h);
             if dst.host_res_id != 0
                 && dst.km_alloc_handle != 0
                 && !dst.is_scanout_primary
@@ -8004,7 +8195,26 @@ unsafe extern "system" fn umd_destroy_rasterizer_state(
             if dev.bound_rs_handle == handle {
                 dev.bound_rs_handle = 0;
             }
+            if dev.emitted_rs_handle == handle {
+                dev.emitted_rs_handle = 0;
+            }
             dev.rs_scissor_enabled.remove(&handle);
+            dev.rs_states.remove(&handle);
+            // Destroy any synthesized clip-plane rasterizer variants belonging to `handle` so
+            // host VirGL object handles never leak.
+            let mut idx = 0usize;
+            while idx < dev.rs_clip_variants.len() {
+                if dev.rs_clip_variants[idx].0 == handle {
+                    let (_, _, var_h) = dev.rs_clip_variants.swap_remove(idx);
+                    if dev.emitted_rs_handle == var_h {
+                        dev.emitted_rs_handle = 0;
+                    }
+                    dev.encoder
+                        .destroy_object(VirglObjectType::Rasterizer, var_h);
+                } else {
+                    idx += 1;
+                }
+            }
             dev.encoder
                 .destroy_object(VirglObjectType::Rasterizer, handle);
         }
@@ -8442,6 +8652,7 @@ unsafe extern "system" fn umd_destroy_shader(
             dev.encoder.destroy_object(VirglObjectType::Shader, handle);
             dev.shaders.remove(&handle);
             dev.shader_sampler_pairs.remove(&handle);
+            dev.shader_clip_masks.remove(&handle);
         }
         write_handle_u32(h_shader.pDrvPrivate, 0);
     }
@@ -9140,8 +9351,9 @@ unsafe extern "system" fn umd_set_rasterizer_state(
     if let Some(dev) = get_dev(h_dev) {
         let h = read_handle_u32(h_rs.pDrvPrivate);
         let eff = if h != 0 { h } else { dev.default_rs_handle };
-        if dev.bound_rs_handle != eff {
-            dev.bound_rs_handle = eff;
+        dev.bound_rs_handle = eff;
+        if dev.emitted_rs_handle != eff {
+            dev.emitted_rs_handle = eff;
             dev.encoder.bind_object(VirglObjectType::Rasterizer, eff);
         }
     }
@@ -9192,7 +9404,17 @@ unsafe extern "system" fn umd_set_scissor_rects(
 ) {
     if let Some(dev) = get_dev(h_dev) {
         if rects.is_null() || num_rects == 0 {
-            dev.active_scissor_count = 0;
+            if dev.active_scissor_count != 0 {
+                let empty = VirglScissor {
+                    minx: 0,
+                    miny: 0,
+                    maxx: 0,
+                    maxy: 0,
+                };
+                dev.active_scissors[0] = empty;
+                dev.active_scissor_count = 0;
+                dev.encoder.set_scissor_state(0, &[empty]);
+            }
             return;
         }
         let clamped_rects = (num_rects as usize).min(16);
@@ -9239,8 +9461,9 @@ unsafe fn clear_specific_rtv(
     // and `ClearView(pRects=NULL)`) must ignore scissor, so temporarily bind `default_rs_handle`.
     let disable_scissor =
         !respect_scissor && dev.bound_rs_has_scissor() && dev.default_rs_handle != 0;
-    let saved_rs = dev.bound_rs_handle;
+    let saved_emitted_rs = dev.emitted_rs_handle;
     if disable_scissor {
+        dev.emitted_rs_handle = dev.default_rs_handle;
         dev.encoder
             .bind_object(VirglObjectType::Rasterizer, dev.default_rs_handle);
     }
@@ -9266,9 +9489,10 @@ unsafe fn clear_specific_rtv(
         dev.clear_render_target(rgba);
     }
 
-    if disable_scissor {
+    if disable_scissor && saved_emitted_rs != 0 {
+        dev.emitted_rs_handle = saved_emitted_rs;
         dev.encoder
-            .bind_object(VirglObjectType::Rasterizer, saved_rs);
+            .bind_object(VirglObjectType::Rasterizer, saved_emitted_rs);
     }
 }
 
@@ -9282,8 +9506,9 @@ unsafe fn clear_specific_dsv(
 ) {
     let disable_scissor =
         !respect_scissor && dev.bound_rs_has_scissor() && dev.default_rs_handle != 0;
-    let saved_rs = dev.bound_rs_handle;
+    let saved_emitted_rs = dev.emitted_rs_handle;
     if disable_scissor {
+        dev.emitted_rs_handle = dev.default_rs_handle;
         dev.encoder
             .bind_object(VirglObjectType::Rasterizer, dev.default_rs_handle);
     }
@@ -9300,9 +9525,10 @@ unsafe fn clear_specific_dsv(
         dev.clear_depth_stencil(flags, depth, stencil);
     }
 
-    if disable_scissor {
+    if disable_scissor && saved_emitted_rs != 0 {
+        dev.emitted_rs_handle = saved_emitted_rs;
         dev.encoder
-            .bind_object(VirglObjectType::Rasterizer, saved_rs);
+            .bind_object(VirglObjectType::Rasterizer, saved_emitted_rs);
     }
 }
 
@@ -9597,37 +9823,18 @@ unsafe extern "system" fn umd_assign_debug_binary(
 
 unsafe extern "system" fn umd_check_direct_flip_support(
     _h_dev: D3D10DDI_HDEVICE,
-    h_res1: D3D10DDI_HRESOURCE,
-    h_res2: D3D10DDI_HRESOURCE,
+    _h_res1: D3D10DDI_HRESOURCE,
+    _h_res2: D3D10DDI_HRESOURCE,
     _flags: UINT,
     p_supported: *mut BOOL,
 ) {
     if p_supported.is_null() {
         return;
     }
-    let supported = match (get_res(h_res1), get_res(h_res2)) {
-        (Some(r1), Some(r2)) => {
-            let fmt_ok = |f: DxgiFormat| {
-                matches!(
-                    f,
-                    DxgiFormat::B8G8R8A8Unorm
-                        | DxgiFormat::B8G8R8X8Unorm
-                        | DxgiFormat::B8G8R8A8UnormSrgb
-                        | DxgiFormat::B8G8R8X8UnormSrgb
-                        | DxgiFormat::R8G8B8A8Unorm
-                        | DxgiFormat::R8G8B8A8UnormSrgb
-                        | DxgiFormat::R10G10B10A2Unorm
-                        | DxgiFormat::R16G16B16A16Float
-                )
-            };
-            r1.dimension == D3D10DDIRESOURCE_TEXTURE2D
-                && r2.dimension == D3D10DDIRESOURCE_TEXTURE2D
-                && fmt_ok(r1.dxgi_format)
-                && fmt_ok(r2.dxgi_format)
-        }
-        _ => false,
-    };
-    *p_supported = if supported { 1 } else { 0 };
+    // VirtIO-GPU exposes a single composited scanout without hardware MPO/DirectFlip planes.
+    // Returning FALSE keeps Windows 11 DWM in unified composition mode so overlapping toast
+    // notifications and taskbar updates never suffer DirectFlip handoff clipping or flickering.
+    *p_supported = 0;
 }
 
 fn is_integer_pipe_format(fmt: PipeFormat) -> bool {
@@ -10397,5 +10604,30 @@ mod virgl_regression_tests {
                 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF,
             ]
         );
+    }
+
+    #[test]
+    fn sync_rasterizer_clip_planes_synthesizes_s3_clip_enable_and_restores_base() {
+        let mut dev = UmdDevice::new(Box::new(MockEscapeTransport)).unwrap();
+        let vs_clip = 50u32;
+        let vs_plain = 51u32;
+        dev.shader_clip_masks.insert(vs_clip, 0x05); // planes 0 and 2
+        dev.active_shaders[0] = vs_clip;
+        dev.encoder.clear_buffer();
+
+        dev.draw(3, 0);
+        assert_ne!(dev.emitted_rs_handle, dev.default_rs_handle);
+        assert_eq!(dev.rs_clip_variants.len(), 1);
+        let dwords = dev.encoder.as_dwords();
+        // First packet must be CREATE_OBJECT(Rasterizer, len=9) with s3 = 0x05 << 24 at offset 5.
+        assert_eq!(dwords[0] & 0xff, VirglCmd::CreateObject as u32);
+        assert_eq!((dwords[0] >> 8) & 0xff, VirglObjectType::Rasterizer as u32);
+        assert_eq!(dwords[5], 0x05u32 << 24);
+
+        // Switching back to a plain VS must rebind `default_rs_handle` (clip_plane_enable = 0).
+        dev.active_shaders[0] = vs_plain;
+        dev.encoder.clear_buffer();
+        dev.draw(3, 0);
+        assert_eq!(dev.emitted_rs_handle, dev.default_rs_handle);
     }
 }

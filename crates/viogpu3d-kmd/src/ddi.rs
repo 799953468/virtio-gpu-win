@@ -1274,8 +1274,11 @@ unsafe extern "system" fn ddi_query_adapter_info(
             caps.MaxPointerHeight = 64;
             caps.PointerCaps = 0x3; // Color | MaskedColor
             caps.MaxQueuedFlipOnVSync = 1;
-            // FlipOnVSyncWithNoWait (0x1) | FlipOnVSyncMmIo (0x2) | FlipInterval (0x4) | FlipIndependent (0x10)
-            caps.FlipCaps = 0x17;
+            // FlipOnVSyncWithNoWait (0x1) | FlipOnVSyncMmIo (0x2) | FlipInterval (0x4).
+            // Leave FlipIndependent (0x10) and SupportDirectFlip cleared because VirtIO-GPU has no
+            // hardware MPO planes; this prevents Windows 11 DWM DirectFlip handoff clipping/flicker
+            // when toast notifications overlap Electron/Chromium or taskbar DirectComposition surfaces.
+            caps.FlipCaps = 0x07;
             // MultiEngineAware (0x1) | PreemptionAware (0x4) | NoDmaPatching (0x8) | CancelCommandAware (0x10)
             caps.SchedulingCaps = 0x1D;
             // WDDM 2.0: VirtualAddressingSupported (0x20) | GpuMmuSupported (0x40).
@@ -1300,7 +1303,7 @@ unsafe extern "system" fn ddi_query_adapter_info(
             caps.SupportNonVGA = 1;
             caps.SupportSmoothRotation = 1;
             caps.SupportPerEngineTDR = 1;
-            caps.SupportDirectFlip = 1;
+            caps.SupportDirectFlip = 0;
             caps.SupportSurpriseRemovalInHibernation = 1;
             if (q.OutputDataSize as usize) >= size_of::<DXGK_DRIVERCAPS_WDDM2_0>() {
                 caps.SupportSurpriseRemoval = 1;
