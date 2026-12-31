@@ -80,7 +80,53 @@ pub const D3D10_DDI_BIND_DEPTH_STENCIL: u32 = 0x0000_0040;
 pub const D3D10_DDI_BIND_PRESENT: u32 = 0x0000_0080;
 pub const D3D11_DDI_BIND_UNORDERED_ACCESS: u32 = 0x0000_0100;
 
-// `D3D10_DDI_RESOURCE_MISC_FLAG` values (from `d3d10umddi.h`)
+// `D3D10_DDI_MAP_FLAG` & `D3D10_DDI_GET_DATA_FLAG` values (from `d3d10umddi.h`)
+pub const D3D10_DDI_MAP_FLAG_DONOTWAIT: UINT = 0x0010_0000;
+pub const D3D10_DDI_GET_DATA_DO_NOT_FLUSH: UINT = 0x0000_0001;
+
+// D3D10/11 UMD & DXGI DDI status/error HRESULTs (from `dxgiddi.h` / `d3dumddi.h`)
+pub const DXGI_DDI_ERR_WASSTILLDRAWING: HRESULT = 0x887A_000Au32 as i32;
+pub const DXGI_ERROR_DEVICE_REMOVED: HRESULT = 0x887A_0005u32 as i32;
+pub const DXGI_ERROR_DEVICE_RESET: HRESULT = 0x887A_0007u32 as i32;
+pub const D3DDDIERR_DEVICEREMOVED: HRESULT = 0x8876_0870u32 as i32;
+
+// `D3D10DDI_QUERY` enum values (from `d3d10umddi.h`)
+pub const D3D10DDI_QUERY_EVENT: u32 = 0;
+pub const D3D10DDI_QUERY_OCCLUSION: u32 = 1;
+pub const D3D10DDI_QUERY_TIMESTAMP: u32 = 2;
+pub const D3D10DDI_QUERY_TIMESTAMPDISJOINT: u32 = 3;
+pub const D3D10DDI_QUERY_PIPELINESTATS: u32 = 4;
+pub const D3D10DDI_QUERY_OCCLUSIONPREDICATE: u32 = 5;
+
+/// `D3D10DDIARG_CREATEQUERY` (8 bytes, prefix of `D3DWDDM2_0DDIARG_CREATEQUERY`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3D10DDIARG_CREATEQUERY {
+    pub Query: UINT,
+    pub MiscFlags: UINT,
+}
+
+/// Union tail of `D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU` (64 bytes, 8-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU_U {
+    pub MonitoredFenceValueArray: *const u64,
+    pub FenceValue: u64,
+    pub Reserved: [u64; 8],
+}
+
+/// `D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU` (88 bytes on x64, 80 bytes on x86,
+/// verified against WDK 10.0.26100 `d3dumddi.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU {
+    pub hContext: HANDLE,
+    pub ObjectCount: UINT,
+    pub ObjectHandleArray: *const D3DKMT_HANDLE,
+    pub u: D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU_U,
+}
+
+/// `D3D10_DDI_RESOURCE_MISC_FLAG` values (from `d3d10umddi.h`)
 pub const D3D10_DDI_RESOURCE_MISC_SHARED: u32 = 0x0000_0002;
 pub const D3D10_DDI_RESOURCE_MISC_DISCARD_ON_PRESENT: u32 = 0x0000_0008;
 pub const D3D11_DDI_RESOURCE_MISC_SHARED_KEYEDMUTEX: u32 = 0x0000_0100;
@@ -104,10 +150,19 @@ pub const D3D10_DDI_MAP_WRITE_NOOVERWRITE: u32 = 5;
 pub const D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE: u32 = 0x0000_0001;
 pub const D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET: u32 = 0x0000_0002;
 pub const D3D10_DDI_FORMAT_SUPPORT_BLENDABLE: u32 = 0x0000_0004;
+pub const D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET: u32 = 0x0000_0008;
+pub const D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD: u32 = 0x0000_0010;
 pub const D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER: u32 = 0x0000_0100;
+pub const D3D11_1DDI_FORMAT_SUPPORT_UAV_WRITES: u32 = 0x0000_0200;
 pub const D3D11_1DDI_FORMAT_SUPPORT_BUFFER: u32 = 0x0000_0400;
+pub const D3D11_1DDI_FORMAT_SUPPORT_OUTPUT_MERGER_LOGIC_OP: u32 = 0x0000_2000;
+pub const D3D11_1DDI_FORMAT_SUPPORT_SHADER_GATHER: u32 = 0x0000_4000;
+pub const D3DWDDM2_0DDI_FORMAT_SUPPORT_UAV_READS: u32 = 0x0002_0000;
 pub const D3D11_1DDI_FORMAT_SUPPORT_DISPLAY: u32 = 0x0020_0000;
 pub const D3D10_DDI_FORMAT_SUPPORT_NOT_SUPPORTED: u32 = 0x8000_0000;
+
+// `D3DWDDM1_3DDI_CHECK_MULTISAMPLE_QUALITY_LEVELS_FLAG_*`
+pub const D3DWDDM1_3DDI_CHECK_MULTISAMPLE_QUALITY_LEVELS_TILED_RESOURCE: u32 = 0x0000_0001;
 
 // `DXGI_DDI_PRIMARY_*` flags (`DXGI_DDI_PRIMARY_DESC::Flags` & `DriverFlags`)
 pub const DXGI_DDI_PRIMARY_OPTIONAL: u32 = 0x1;
@@ -1380,7 +1435,12 @@ pub struct D3DDDI_DEVICECALLBACKS {
         Option<unsafe extern "system" fn(HANDLE, *mut D3DDDICB_EVICT) -> HRESULT>, // 240
     pub pfnWaitForSynchronizationObjectFromCpuCb: PVOID,                        // 248
     pub pfnSignalSynchronizationObjectFromCpuCb: PVOID,                         // 256
-    pub pfnWaitForSynchronizationObjectFromGpuCb: PVOID,                        // 264
+    pub pfnWaitForSynchronizationObjectFromGpuCb: Option<
+        unsafe extern "system" fn(
+            HANDLE,
+            *const D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU,
+        ) -> HRESULT,
+    >, // 264
     pub pfnSignalSynchronizationObjectFromGpuCb: PVOID,                         // 272
     pub pfnCreatePagingQueueCb:
         Option<unsafe extern "system" fn(HANDLE, *mut D3DDDICB_CREATEPAGINGQUEUE) -> HRESULT>, // 280
@@ -1921,6 +1981,7 @@ const _: () = {
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnReclaimAllocationsCb) == 184);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnMakeResidentCb) == 232);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnEvictCb) == 240);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnWaitForSynchronizationObjectFromGpuCb) == 264);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnCreatePagingQueueCb) == 280);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnDestroyPagingQueueCb) == 288);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnLock2Cb) == 296);
@@ -1951,6 +2012,9 @@ const _: () = {
     assert!(offset_of!(D3DDDICB_SUBMITCOMMAND, WrittenPrimaries) == 552);
     assert!(offset_of!(D3DDDICB_SUBMITCOMMAND, HistoryBufferArray) == 688);
     assert!(size_of::<D3DDDICB_DEALLOCATE2>() == 32);
+    assert!(size_of::<D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU>() == 88);
+    assert!(offset_of!(D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU, ObjectHandleArray) == 16);
+    assert!(offset_of!(D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU, u) == 24);
 };
 
 #[cfg(target_pointer_width = "32")]
@@ -2022,6 +2086,7 @@ const _: () = {
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnDestroyContextCb) == 60);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnOfferAllocationsCb) == 88);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnMakeResidentCb) == 116);
+    assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnWaitForSynchronizationObjectFromGpuCb) == 132);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnLock2Cb) == 148);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnMapGpuVirtualAddressCb) == 164);
     assert!(offset_of!(D3DDDI_DEVICECALLBACKS, pfnSubmitCommandCb) == 180);
@@ -2093,4 +2158,7 @@ const _: () = {
     assert!(offset_of!(D3DDDICB_SUBMITCOMMAND, WrittenPrimaries) == 288);
     assert!(offset_of!(D3DDDICB_SUBMITCOMMAND, HistoryBufferArray) == 404);
     assert!(size_of::<D3DDDICB_DEALLOCATE2>() == 16);
+    assert!(size_of::<D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU>() == 80);
+    assert!(offset_of!(D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU, ObjectHandleArray) == 8);
+    assert!(offset_of!(D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU, u) == 16);
 };
