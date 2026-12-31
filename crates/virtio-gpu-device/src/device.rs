@@ -765,11 +765,40 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         self.wddm_in_flight_count = 0;
     }
 
+    /// Maximum number of in-flight `controlq` commands allowed before applying backpressure.
+    ///
+    /// Reserves at least 25% of the virtqueue (4..=16 command slots, i.e., 8..=32 descriptors)
+    /// so `DISPATCH_LEVEL` WDDM submissions (`DxgkDdiSubmitCommandVirtual`) and DPC scanout flips
+    /// never hit `VirtqueueError::RingFull` under multi-process 4K RDP + DWM load.
     #[inline]
-    fn max_in_flight_threshold(&self) -> usize {
-        ((self.controlq.queue_size() as usize) / 2)
-            .saturating_sub(16)
-            .max(32)
+    pub fn max_in_flight_threshold(&self) -> usize {
+        let max_cmds = (self.controlq.queue_size() as usize) / 2;
+        let reserve = (max_cmds / 4).max(4).min(16);
+        max_cmds.saturating_sub(reserve).max(4)
+    }
+
+    /// Drains completed `controlq` entries and returns `Some(wait_fence)` if the queue is at or
+    /// above its backpressure threshold (or has fewer than 4 free descriptors), allowing
+    /// `PASSIVE_LEVEL` KMD callers to sleep cooperatively on `fence_event` with `adapter.lock`
+    /// released instead of spinning at `DISPATCH_LEVEL` or failing with `VirtqueueError::RingFull`.
+    pub fn controlq_backpressure_fence(&mut self) -> Option<u64> {
+        let _ = self.drain_completed_queues();
+        if self.in_flight_count < self.max_in_flight_threshold() && self.controlq.num_free() >= 4 {
+            return None;
+        }
+        let mut oldest = u64::MAX;
+        for slot in self.in_flight_slots.iter() {
+            if let Some(sub) = slot.as_ref() {
+                if sub.virtio_fence_id != 0 && sub.virtio_fence_id < oldest {
+                    oldest = sub.virtio_fence_id;
+                }
+            }
+        }
+        if oldest != u64::MAX {
+            Some(oldest)
+        } else {
+            Some(self.last_completed_fence.saturating_add(1))
+        }
     }
 
     fn alloc_cmd_dma(&mut self, min_size: usize) -> Result<DmaAllocation, VirtioBusError> {
@@ -904,14 +933,28 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         wddm_fence: u32,
     ) -> bool {
         let _ = self.drain_completed_queues();
-        if virtio_fence_id == 0 || self.last_completed_fence >= virtio_fence_id {
+        // Enforce strict FIFO completion ordering across concurrent processes: if a newer
+        // in-flight VirtIO fence already carries an earlier WDDM submission fence, attach
+        // `wddm_fence` to that newer VirtIO fence (or `virtio_fence_id`, whichever is newer)
+        // so `wddm_fence` can never retire before an earlier WDDM submission finishes on host.
+        let mut target_virtio = virtio_fence_id;
+        if self.wddm_in_flight_count > 0 {
+            for slot in self.in_flight_slots.iter() {
+                if let Some(sub) = slot.as_ref() {
+                    if sub.wddm_submission_fence.is_some() && sub.virtio_fence_id > target_virtio {
+                        target_virtio = sub.virtio_fence_id;
+                    }
+                }
+            }
+        }
+        if target_virtio == 0 || self.last_completed_fence >= target_virtio {
             return false;
         }
         // O(1) fast path: 99.9% of calls link to the most recently submitted descriptor.
         let hint = self.last_in_flight_head as usize;
         if hint < self.in_flight_slots.len() {
             if let Some(sub) = self.in_flight_slots[hint].as_mut() {
-                if sub.virtio_fence_id == virtio_fence_id {
+                if sub.virtio_fence_id == target_virtio {
                     let was_none = sub.wddm_submission_fence.is_none();
                     let should_update = match sub.wddm_submission_fence {
                         None => true,
@@ -929,7 +972,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         }
         for slot in self.in_flight_slots.iter_mut() {
             if let Some(sub) = slot.as_mut() {
-                if sub.virtio_fence_id == virtio_fence_id {
+                if sub.virtio_fence_id == target_virtio {
                     let was_none = sub.wddm_submission_fence.is_none();
                     let should_update = match sub.wddm_submission_fence {
                         None => true,
@@ -1164,9 +1207,11 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
 
     fn apply_controlq_backpressure(&mut self) {
         let _ = self.drain_completed_queues();
+        // Keep `DISPATCH_LEVEL` spin-wait brief (<= 2 ms) and only when descriptors are nearly
+        // exhausted; `PASSIVE_LEVEL` KMD callers wait cooperatively via `controlq_backpressure_fence`.
         let threshold = self.max_in_flight_threshold();
         let mut spins = 0u32;
-        while self.in_flight_count >= threshold && spins < 500 {
+        while (self.in_flight_count >= threshold || self.controlq.num_free() < 2) && spins < 200 {
             self.bus.stall_us(10);
             let _ = self.drain_completed_queues();
             spins += 1;
@@ -1826,6 +1871,88 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             },
         );
         Ok(res_id)
+    }
+
+    /// Returns `Some(byte_size)` when `res_id` exists and does not yet have guest DMA backing
+    /// attached, allowing `PASSIVE_LEVEL` KMD callers to allocate large backing chunks (e.g.
+    /// 33.2 MiB 4K surfaces) outside the `DISPATCH_LEVEL` adapter spinlock.
+    pub fn resource_backing_needed(&self, res_id: u32) -> Option<usize> {
+        let res = self.resources.get(&res_id)?;
+        if res.backing.is_empty() {
+            Some(res.byte_size.max(4096) as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Attaches caller-allocated guest DMA backing chunks to `res_id`.
+    ///
+    /// Returns `Ok(unused_chunks)` (non-empty only if another thread concurrently attached backing
+    /// first, so the caller can free `unused_chunks` after releasing `adapter.lock`), or
+    /// `Err((err, chunks))` returning ownership of `chunks` for safe `PASSIVE_LEVEL` cleanup.
+    pub fn attach_prebuilt_backing(
+        &mut self,
+        res_id: u32,
+        chunks: Vec<DmaAllocation>,
+    ) -> Result<Vec<DmaAllocation>, (DeviceError, Vec<DmaAllocation>)> {
+        match self.resources.get(&res_id) {
+            None => return Err((DeviceError::NotFound, chunks)),
+            Some(res) if !res.backing.is_empty() => return Ok(chunks),
+            Some(_) => {}
+        }
+        if chunks.is_empty() {
+            return Err((DeviceError::InvalidParameter, chunks));
+        }
+
+        let cmd = VirtioGpuResourceAttachBacking {
+            hdr: VirtioGpuCtrlHdr::new(VirtioGpuCtrlType::CmdResourceAttachBacking),
+            resource_id: res_id,
+            nr_entries: chunks.len() as u32,
+        };
+
+        let single_entry: VirtioGpuMemEntry;
+        let mut entries_bytes: Vec<u8> = Vec::new();
+        let extra_slice: &[u8] = if chunks.len() == 1 {
+            single_entry = VirtioGpuMemEntry {
+                addr: chunks[0].pa,
+                length: chunks[0].size as u32,
+                padding: 0,
+            };
+            as_bytes(&single_entry)
+        } else {
+            if entries_bytes
+                .try_reserve_exact(chunks.len() * size_of::<VirtioGpuMemEntry>())
+                .is_err()
+            {
+                return Err((DeviceError::Bus(VirtioBusError::DmaAllocationFailed), chunks));
+            }
+            for dma in &chunks {
+                let entry = VirtioGpuMemEntry {
+                    addr: dma.pa,
+                    length: dma.size as u32,
+                    padding: 0,
+                };
+                entries_bytes.extend_from_slice(as_bytes(&entry));
+            }
+            entries_bytes.as_slice()
+        };
+
+        let attach_res = if self.init_complete {
+            self.send_control_async_fenced(as_bytes(&cmd), Some(extra_slice), None)
+                .map(|_| ())
+        } else {
+            self.send_control_sync_ok(as_bytes(&cmd), Some(extra_slice))
+        };
+        if let Err(e) = attach_res {
+            return Err((e, chunks));
+        }
+
+        if let Some(res) = self.resources.get_mut(&res_id) {
+            res.backing = chunks;
+            Ok(Vec::new())
+        } else {
+            Err((DeviceError::NotFound, chunks))
+        }
     }
 
     /// Ensures guest DMA backing pages are allocated and attached for `res_id` without cloning

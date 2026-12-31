@@ -407,10 +407,9 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         } else {
             req.rect
         };
-        if let Err(e) = self.set_scanout(req.scanout_id, req.res_id, rect) {
-            return map_device_err(e);
-        }
-        match self.resource_flush(req.res_id, rect) {
+        // Batch `SET_SCANOUT` + `RESOURCE_FLUSH` asynchronously in a single doorbell VMEXIT so
+        // callers never spin up to 200 ms at `DISPATCH_LEVEL` holding `adapter.lock` on every frame.
+        match self.set_scanout_and_flush_async(req.scanout_id, req.res_id, rect) {
             Ok(_) => ViogpuStatus::Ok,
             Err(e) => map_device_err(e),
         }

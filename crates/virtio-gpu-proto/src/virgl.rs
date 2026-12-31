@@ -754,6 +754,21 @@ impl VirglEncoder {
         tgsi_text: &str,
         num_tokens: u32,
     ) {
+        self.create_shader_with_local_mem(handle, shader_type, tgsi_text, num_tokens, 0);
+    }
+
+    /// `VIRGL_CCMD_CREATE_OBJECT` (`VIRGL_OBJECT_SHADER`) with explicit compute shared-memory
+    /// size (`req_local_mem` bytes). Upstream `virglrenderer`'s `vrend_decode_create_shader`
+    /// reads word 5 (`VIRGL_OBJ_SHADER_SO_NUM_OUTPUTS`) as `req_local_mem` for
+    /// `PIPE_SHADER_COMPUTE` and emits `shared uint values[req_local_mem / 4];` in GLSL.
+    pub fn create_shader_with_local_mem(
+        &mut self,
+        handle: u32,
+        shader_type: PipeShaderType,
+        tgsi_text: &str,
+        num_tokens: u32,
+        req_local_mem: u32,
+    ) {
         const VIRGL_OBJ_SHADER_OFFSET_CONT: u32 = 0x8000_0000;
         const CHUNK_BYTES: usize = 8192;
 
@@ -761,6 +776,11 @@ impl VirglEncoder {
         // Null-terminated total byte length
         let total_bytes = bytes.len() + 1;
         let mut offset = 0usize;
+        let so_or_local_mem = if shader_type == PipeShaderType::Compute {
+            req_local_mem
+        } else {
+            0
+        };
 
         while offset < total_bytes {
             let chunk_len = (total_bytes - offset).min(CHUNK_BYTES);
@@ -782,7 +802,7 @@ impl VirglEncoder {
             self.dwords.push(shader_type as u32);
             self.dwords.push(offset_word);
             self.dwords.push(num_tokens);
-            self.dwords.push(0); // so_num_outputs = 0
+            self.dwords.push(so_or_local_mem);
 
             let slice_end = (offset + chunk_len).min(bytes.len());
             if offset < bytes.len() {
