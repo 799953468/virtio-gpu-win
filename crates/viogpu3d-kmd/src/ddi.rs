@@ -1298,6 +1298,7 @@ unsafe extern "system" fn ddi_query_adapter_info(
                 D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY,
             ];
             caps.SupportNonVGA = 1;
+            caps.SupportSmoothRotation = 1;
             caps.SupportPerEngineTDR = 1;
             caps.SupportDirectFlip = 1;
             caps.SupportSurpriseRemovalInHibernation = 1;
@@ -1470,6 +1471,24 @@ unsafe extern "system" fn ddi_query_adapter_info(
                 return STATUS_BUFFER_TOO_SMALL;
             }
             core::ptr::write_bytes(q.pOutputData as *mut u8, 0, q.OutputDataSize as usize);
+            STATUS_SUCCESS
+        }
+        query_adapter_info::DEVICE_TYPE_CAPS => {
+            if q.pOutputData.is_null() || q.OutputDataSize < 4 {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            core::ptr::write_bytes(q.pOutputData as *mut u8, 0, q.OutputDataSize as usize);
+            // DXGK_DEVICE_TYPE_CAPS: Discrete = 1 (matches 1 GiB dedicated local video segment).
+            *(q.pOutputData as *mut UINT) = 0x1;
+            STATUS_SUCCESS
+        }
+        query_adapter_info::WDDMDEVICECAPS => {
+            if q.pOutputData.is_null() || q.OutputDataSize < 4 {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            core::ptr::write_bytes(q.pOutputData as *mut u8, 0, q.OutputDataSize as usize);
+            // DXGK_WDDMDEVICECAPS::WDDMVersion (queried by Windows 11 dxgkrnl before StartDevice).
+            *(q.pOutputData as *mut UINT) = DXGKDDI_WDDMv2;
             STATUS_SUCCESS
         }
         _ => STATUS_NOT_SUPPORTED,

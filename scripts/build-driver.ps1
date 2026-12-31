@@ -21,9 +21,16 @@ try {
     cargo build -p viogpu3d-kmd --release
     if ($LASTEXITCODE -ne 0) { throw "viogpu3d-kmd build failed" }
 
-    Write-Host "`n[3/4] Building viogpu3d-umd (D3D11 UMD + Venus Vulkan ICD) and viogpu-ctl..." -ForegroundColor Cyan
-    cargo build -p viogpu3d-umd -p viogpu-ctl --release
-    if ($LASTEXITCODE -ne 0) { throw "viogpu3d-umd/viogpu-ctl build failed" }
+    Write-Host "`n[3/4] Building viogpu3d-umd (D3D11 UMD + Venus Vulkan ICD, static CRT) and viogpu-ctl..." -ForegroundColor Cyan
+    $prevRustFlags = $env:RUSTFLAGS
+    $env:RUSTFLAGS = if ($prevRustFlags) { "$prevRustFlags -C target-feature=+crt-static" } else { "-C target-feature=+crt-static" }
+    try {
+        cargo build -p viogpu3d-umd -p viogpu-ctl --release
+        if ($LASTEXITCODE -ne 0) { throw "viogpu3d-umd/viogpu-ctl build failed" }
+    }
+    finally {
+        $env:RUSTFLAGS = $prevRustFlags
+    }
 
     Write-Host "`n[4/4] Auditing PE headers, kernel imports, and UMD exports..." -ForegroundColor Cyan
     $DistDir = Join-Path $RepoRoot "dist\viogpu3d"
@@ -59,6 +66,14 @@ try {
     }
     if ($kmdImports -match "__chkstk") {
         throw "KERNEL STACK SAFETY FAIL: viogpu3d.sys imports __chkstk (a function allocates >= 4 KiB on the 24 KiB Windows kernel stack)!"
+    }
+    if ($kmdImports -match "ExAllocatePool2") {
+        throw "MULTI-OS COMPAT FAIL: viogpu3d.sys imports ExAllocatePool2 (requires Win10 2004+); use ExAllocatePoolWithTag(NonPagedPoolNx)!"
+    }
+
+    $umdImports = cmd /c "call `"$VcVars`" >nul && dumpbin /imports `"$UmdDst`"" | Out-String
+    if ($umdImports -match "VCRUNTIME140|MSVCP140") {
+        throw "MULTI-OS COMPAT FAIL: viogpu3d_umd.dll depends on VCRUNTIME140/MSVCP140 (breaks clean Windows installs without VC++ Redistributable)!"
     }
 
     $umdExports = cmd /c "call `"$VcVars`" >nul && dumpbin /exports `"$UmdDst`"" | Out-String

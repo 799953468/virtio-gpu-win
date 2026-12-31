@@ -53,8 +53,10 @@ pub const E_NOTIMPL: HRESULT = 0x8000_4001u32 as i32;
 pub const E_NOINTERFACE: HRESULT = 0x8000_4002u32 as i32;
 pub const DXGI_ERROR_UNSUPPORTED: HRESULT = 0x887A_0004u32 as i32;
 
-// Pool allocation flags for `ExAllocatePool2`
+// Pool allocation flags for `ExAllocatePool2` and `ExAllocatePoolWithTag`
 pub const POOL_FLAG_NON_PAGED: u64 = 0x0000_0000_0000_0040;
+/// `NonPagedPoolNx` (`512`) for `ExAllocatePoolWithTag` (supported on Windows 8 / 10 / 11 / Server 2012–2025).
+pub const NON_PAGED_POOL_NX: u32 = 512;
 pub const POOL_FLAG_PAGED: u64 = 0x0000_0000_0000_0100;
 
 // `MmMapIoSpaceEx` page protection flags
@@ -302,6 +304,7 @@ extern "system" {
     ) -> NTSTATUS;
 
     pub fn ExAllocatePool2(Flags: u64, NumberOfBytes: SIZE_T, Tag: u32) -> PVOID;
+    pub fn ExAllocatePoolWithTag(PoolType: u32, NumberOfBytes: SIZE_T, Tag: u32) -> PVOID;
     pub fn ExFreePoolWithTag(P: PVOID, Tag: u32);
 
     pub fn KeInitializeSpinLock(SpinLock: *mut KSPIN_LOCK);

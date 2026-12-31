@@ -100,6 +100,8 @@ fn audit_real_windows_dwm_and_d2d_shaders() {
     for dll in [
         r"C:\Windows\System32\dwmcore.dll",
         r"C:\Windows\System32\d2d1.dll",
+        r"C:\Windows\System32\dcomp.dll",
+        r"C:\Windows\System32\dxgi.dll",
         r"C:\Windows\System32\d3d11.dll",
         r"C:\Windows\System32\Windows.UI.Xaml.dll",
     ] {

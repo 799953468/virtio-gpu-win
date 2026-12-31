@@ -9,7 +9,7 @@ Class       = Display
 ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
 CatalogFile = viogpu3d.cat
-DriverVer   = 12/31/2026,0.7.20.0
+DriverVer   = 12/31/2026,0.7.21.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -24,9 +24,9 @@ viogpu3d_umd.dll = 1
 virtio_icd.json  = 1
 
 [Manufacturer]
-%ManufacturerName% = ViogpuModels,NTamd64.10.0...19041
+%ManufacturerName% = ViogpuModels,NTamd64.10.0...16299
 
-[ViogpuModels.NTamd64.10.0...19041]
+[ViogpuModels.NTamd64.10.0...16299]
 %Viogpu3d.DeviceDesc% = Viogpu3d_Install, PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01
 %Viogpu3d.DeviceDesc% = Viogpu3d_Install, PCI\VEN_1AF4&DEV_1050
 

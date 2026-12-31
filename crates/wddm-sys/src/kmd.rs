@@ -328,6 +328,8 @@ pub mod query_adapter_info {
     pub const PAGETABLELEVELDESC: u32 = 14;
     pub const PHYSICALADAPTERCAPS: u32 = 15;
     pub const DISPLAY_DRIVERCAPS_EXTENSION: u32 = 16;
+    pub const DEVICE_TYPE_CAPS: u32 = 28;
+    pub const WDDMDEVICECAPS: u32 = 29;
 }
 
 /// `DXGK_INTERRUPT_TYPE` enum values.

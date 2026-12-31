@@ -4,8 +4,8 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::panic::PanicInfo;
 
 use wddm_sys::nt::{
-    DbgPrintEx, ExAllocatePool2, ExFreePoolWithTag, DPFLTR_ERROR_LEVEL, DPFLTR_IHVVIDEO_ID,
-    POOL_FLAG_NON_PAGED,
+    DbgPrintEx, ExAllocatePoolWithTag, ExFreePoolWithTag, DPFLTR_ERROR_LEVEL, DPFLTR_IHVVIDEO_ID,
+    NON_PAGED_POOL_NX,
 };
 
 /// 4-byte NT pool tag `"VGPU"` (little-endian `'UPGV'`).
@@ -26,7 +26,9 @@ pub struct KernelPoolAllocator;
 unsafe impl GlobalAlloc for KernelPoolAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let size = layout.size().max(1);
-        let ptr = ExAllocatePool2(POOL_FLAG_NON_PAGED, size, POOL_TAG_VGPU);
+        // Use `ExAllocatePoolWithTag(NonPagedPoolNx)` instead of `ExAllocatePool2` (Win10 2004+ only)
+        // so one `viogpu3d.sys` binary loads on Windows 10 1709–22H2, Windows 11, and Server 2019–2025.
+        let ptr = ExAllocatePoolWithTag(NON_PAGED_POOL_NX, size, POOL_TAG_VGPU);
         ptr as *mut u8
     }
 
