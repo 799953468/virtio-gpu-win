@@ -595,8 +595,31 @@ fn test_wddm2_submit_private_data_and_in_flight_fence_linking() {
             caps.driver_version_minor,
             caps.driver_version_patch
         ),
-        (0, 7, 15)
+        (0, 7, 18)
     );
+
+    // Verify Z24UnormS8Uint (19) normalization -> S8UintZ24Unorm (20) and idempotent destroy_resource
+    let d24_res = gpu
+        .create_resource_3d(
+            0,
+            virtio_gpu_proto::format::PipeTextureTarget::Texture2d as u32,
+            PipeFormat::Z24UnormS8Uint as u32,
+            PipeBindFlags::DEPTH_STENCIL,
+            64,
+            64,
+            1,
+            1,
+            0,
+            0,
+            0,
+        )
+        .expect("create_resource_3d D24S8 failed");
+    assert_eq!(
+        gpu.resources.get(&d24_res).unwrap().format,
+        PipeFormat::S8UintZ24Unorm as u32
+    );
+    gpu.destroy_resource(d24_res).expect("first destroy");
+    gpu.destroy_resource(d24_res).expect("idempotent second destroy");
 
     // Verify ViogpuSubmitPrivateData constructors & attach_wddm_fence_to_in_flight
     let priv_data = viogpu_abi::ViogpuSubmitPrivateData::new(1, 128, 999);
@@ -791,6 +814,70 @@ fn test_blob_validation_idempotent_unmap_and_large_guest_blob() {
     assert_eq!(
         stats.dma_alloc_count, stats.dma_free_count,
         "DMA leak detected! alloc={} free={}",
+        stats.dma_alloc_count, stats.dma_free_count
+    );
+}
+
+#[test]
+fn test_wddm_in_flight_fence_tracking_and_preemption_detach_under_escape_traffic() {
+    let bus = QemuVirtioGpuBus::new();
+    let bus_obs = bus.clone();
+    {
+        let mut gpu = VirtioGpuDevice::init(bus).expect("init device");
+
+        // Runtime create_context is async: controlq has an unlinked in-flight command,
+        // NOT a WDDM-linked submission.
+        let ctx_id = gpu
+            .create_context(capset::VIRGL2, "preempt-test")
+            .expect("async create_context");
+        assert!(gpu.has_in_flight());
+        assert!(!gpu.has_in_flight_wddm_fence());
+
+        // Submit an unlinked Escape(Submit3d) and attach WDDM fence 42 to it.
+        let dummy_stream = [0u8; 16];
+        let v_fence1 = gpu
+            .submit_3d(ctx_id, &dummy_stream, 0, None)
+            .expect("submit 1");
+        assert!(!gpu.has_in_flight_wddm_fence());
+        // On the synchronous emulator bus, previous submissions already completed on doorbell;
+        // verify direct WDDM-tagged submit_3d tracks and clears cleanly.
+        let _ = gpu.drain_completed_queues();
+        assert!(!gpu.has_in_flight());
+        assert!(!gpu.has_in_flight_wddm_fence());
+        assert!(gpu.last_completed_fence >= v_fence1);
+
+        let v_fence2 = gpu
+            .submit_3d(ctx_id, &dummy_stream, 0, Some(42))
+            .expect("submit wddm 42");
+        assert!(gpu.has_in_flight_wddm_fence());
+        // Simulate preemption detaching pending WDDM fence 42 before drain.
+        gpu.clear_in_flight_wddm_fences();
+        assert!(!gpu.has_in_flight_wddm_fence());
+        assert!(gpu.has_in_flight());
+        let _ = gpu.drain_completed_queues();
+        assert!(gpu.last_completed_fence >= v_fence2);
+        assert_eq!(
+            gpu.last_completed_wddm_fence, 0,
+            "preempted WDDM fence 42 must never be reported completed late"
+        );
+
+        // Next non-preempted WDDM fence 43 completes normally.
+        let _ = gpu
+            .submit_3d(ctx_id, &dummy_stream, 0, Some(43))
+            .expect("submit wddm 43");
+        assert!(gpu.has_in_flight_wddm_fence());
+        let _ = gpu.drain_completed_queues();
+        assert!(!gpu.has_in_flight_wddm_fence());
+        assert_eq!(gpu.last_completed_wddm_fence, 43);
+
+        gpu.destroy_context(ctx_id).expect("async destroy_context");
+        let _ = gpu.drain_completed_queues();
+    }
+
+    let stats = bus_obs.stats();
+    assert_eq!(
+        stats.dma_alloc_count, stats.dma_free_count,
+        "DMA leak detected after async context & preemption test! alloc={} free={}",
         stats.dma_alloc_count, stats.dma_free_count
     );
 }

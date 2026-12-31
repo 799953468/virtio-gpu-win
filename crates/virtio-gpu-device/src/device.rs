@@ -73,6 +73,9 @@ pub struct GpuResource {
     pub kmd_alloc_owned: bool,
     pub byte_size: u64,
     pub backing: Vec<DmaAllocation>,
+    /// VirtIO fence ID of the most recently submitted `TRANSFER_TO_HOST_3D` reading `backing`.
+    /// Must complete before `backing` is overwritten in place by another `TransferToHost3d`.
+    pub last_transfer_to_host_fence: u64,
     pub shm_offset: Option<u64>,
     pub shm_mapped_size: u64,
     pub shm_cache_type: u32,
@@ -141,6 +144,10 @@ pub struct VirtioGpuDevice<B: VirtioHardwareBus> {
     in_flight_slots: Box<[Option<InFlightSubmission>]>,
     in_flight_count: usize,
     last_in_flight_head: u16,
+    /// Number of in-flight `controlq` entries currently carrying a linked WDDM `SubmissionFenceId`.
+    /// Tracked separately from `in_flight_count` so unrelated `DxgkDdiEscape` traffic never blocks
+    /// WDDM preemption (`DXGK_INTERRUPT_DMA_PREEMPTED`) or fence retirement into `LKD_0x141_Tdr:6`.
+    wddm_in_flight_count: u32,
     /// Pooled DMA command buffers (4 KiB / 68 KiB / 260 KiB) eliminating per-command
     /// `MmAllocateContiguousMemory`/`MmFreeContiguousMemory` PFN locks and TLB shootdown IPIs.
     free_dma_4k: Vec<DmaAllocation>,
@@ -152,6 +159,8 @@ pub struct VirtioGpuDevice<B: VirtioHardwareBus> {
     /// Token of a timed-out sync command still referencing `sync_cmd_dma`/`sync_resp_dma`, if any.
     sync_dma_in_flight_token: Option<u64>,
     cursor_cmd_dma: DmaAllocation,
+    /// Next 64-byte slot (`0..64`) inside the 4 KiB `cursor_cmd_dma` ring for lock-free async cursor updates.
+    cursor_ring_slot: u8,
     /// `false` during `PASSIVE_LEVEL` `StartDevice` initialization (allows up to 3s for cold
     /// QEMU `virglrenderer` startup), `true` once runtime operation begins (200ms DPC-safe cap).
     init_complete: bool,
@@ -414,6 +423,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             in_flight_slots: in_flight_vec.into_boxed_slice(),
             in_flight_count: 0,
             last_in_flight_head: 0,
+            wddm_in_flight_count: 0,
             free_dma_4k,
             free_dma_68k: Vec::with_capacity(16),
             free_dma_260k: Vec::with_capacity(4),
@@ -421,6 +431,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             sync_resp_dma,
             sync_dma_in_flight_token: None,
             cursor_cmd_dma,
+            cursor_ring_slot: 0,
             init_complete: false,
         });
 
@@ -729,6 +740,28 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         self.in_flight_count > 0
     }
 
+    /// Returns `true` if any in-flight `controlq` entry currently carries a linked WDDM
+    /// `SubmissionFenceId` (distinct from unlinked `DxgkDdiEscape` traffic).
+    #[inline]
+    pub fn has_in_flight_wddm_fence(&self) -> bool {
+        self.wddm_in_flight_count > 0
+    }
+
+    /// Detaches all pending WDDM `SubmissionFenceId` links from in-flight `controlq` entries
+    /// (called on `DxgkDdiPreemptCommand` and `DxgkDdiResetEngine`) so preempted or aborted
+    /// WDDM fences are never signaled late after preemption/reset.
+    pub fn clear_in_flight_wddm_fences(&mut self) {
+        if self.wddm_in_flight_count == 0 {
+            return;
+        }
+        for slot in self.in_flight_slots.iter_mut() {
+            if let Some(sub) = slot.as_mut() {
+                sub.wddm_submission_fence = None;
+            }
+        }
+        self.wddm_in_flight_count = 0;
+    }
+
     #[inline]
     fn max_in_flight_threshold(&self) -> usize {
         ((self.controlq.queue_size() as usize) / 2)
@@ -805,6 +838,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
                     self.last_completed_fence = sub.virtio_fence_id;
                 }
                 if let Some(wf) = sub.wddm_submission_fence {
+                    self.wddm_in_flight_count = self.wddm_in_flight_count.saturating_sub(1);
                     self.advance_wddm_fence(wf);
                 }
                 if let Some(ref mut vec_out) = out {
@@ -875,12 +909,16 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         if hint < self.in_flight_slots.len() {
             if let Some(sub) = self.in_flight_slots[hint].as_mut() {
                 if sub.virtio_fence_id == virtio_fence_id {
+                    let was_none = sub.wddm_submission_fence.is_none();
                     let should_update = match sub.wddm_submission_fence {
                         None => true,
                         Some(prev) => (wddm_fence.wrapping_sub(prev) as i32) > 0,
                     };
                     if should_update {
                         sub.wddm_submission_fence = Some(wddm_fence);
+                        if was_none {
+                            self.wddm_in_flight_count = self.wddm_in_flight_count.saturating_add(1);
+                        }
                     }
                     return true;
                 }
@@ -889,12 +927,16 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         for slot in self.in_flight_slots.iter_mut() {
             if let Some(sub) = slot.as_mut() {
                 if sub.virtio_fence_id == virtio_fence_id {
+                    let was_none = sub.wddm_submission_fence.is_none();
                     let should_update = match sub.wddm_submission_fence {
                         None => true,
                         Some(prev) => (wddm_fence.wrapping_sub(prev) as i32) > 0,
                     };
                     if should_update {
                         sub.wddm_submission_fence = Some(wddm_fence);
+                        if was_none {
+                            self.wddm_in_flight_count = self.wddm_in_flight_count.saturating_add(1);
+                        }
                     }
                     return true;
                 }
@@ -1187,6 +1229,9 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         };
 
         let slot_idx = head_id as usize;
+        if wddm_submission_fence.is_some() {
+            self.wddm_in_flight_count = self.wddm_in_flight_count.saturating_add(1);
+        }
         self.in_flight_slots[slot_idx] = Some(InFlightSubmission {
             virtio_fence_id: fence_id,
             wddm_submission_fence,
@@ -1267,6 +1312,9 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         };
 
         let slot_idx = head_id as usize;
+        if wddm_submission_fence.is_some() {
+            self.wddm_in_flight_count = self.wddm_in_flight_count.saturating_add(1);
+        }
         self.in_flight_slots[slot_idx] = Some(InFlightSubmission {
             virtio_fence_id: fence_id,
             wddm_submission_fence,
@@ -1434,7 +1482,11 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             0
         };
         let cmd = VirtioGpuCtxCreate::new(ctx_id, effective_capset, name);
-        self.send_control_sync_ok(as_bytes(&cmd), None)?;
+        if self.init_complete {
+            let _ = self.send_control_async_fenced(as_bytes(&cmd), None, None)?;
+        } else {
+            self.send_control_sync_ok(as_bytes(&cmd), None)?;
+        }
 
         self.contexts.insert(
             ctx_id,
@@ -1452,7 +1504,11 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         let cmd = VirtioGpuCtxDestroy {
             hdr: VirtioGpuCtrlHdr::with_ctx(VirtioGpuCtrlType::CmdCtxDestroy, ctx_id),
         };
-        self.send_control_sync_ok(as_bytes(&cmd), None)?;
+        if self.init_complete {
+            let _ = self.send_control_async_fenced(as_bytes(&cmd), None, None)?;
+        } else {
+            self.send_control_sync_ok(as_bytes(&cmd), None)?;
+        }
         self.contexts.remove(&ctx_id);
         Ok(())
     }
@@ -1491,6 +1547,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
                 kmd_alloc_owned: false,
                 byte_size,
                 backing: Vec::new(),
+                last_transfer_to_host_fence: 0,
                 shm_offset: None,
                 shm_mapped_size: 0,
                 shm_cache_type: 0,
@@ -1521,9 +1578,28 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         self.next_res_id += 1;
 
         // Normalize Gallium/virglrenderer parameters:
+        // - `VIRGL_FORMAT_Z24_UNORM_S8_UINT` (19) is absent from virglrenderer's `tex_conv_table`;
+        //   map it to `VIRGL_FORMAT_S8_UINT_Z24_UNORM` (20) (`GL_DEPTH24_STENCIL8`).
+        // - `PIPE_BUFFER` resources cannot carry mipmaps, array layers, or multisampling.
         // - Single-sampled resources MUST pass nr_samples = 0 (not 1) to virglrenderer.
         // - Non-zero default bind flags avoid VIRGL invalid-parameter rejections.
-        let normalized_samples = if nr_samples <= 1 { 0 } else { nr_samples };
+        let normalized_format = if format == virtio_gpu_proto::format::PipeFormat::Z24UnormS8Uint as u32 {
+            virtio_gpu_proto::format::PipeFormat::S8UintZ24Unorm as u32
+        } else {
+            format
+        };
+        let (norm_height, norm_depth, norm_array_size, norm_last_level, normalized_samples) =
+            if target == 0 {
+                (1u32, 1u32, 1u32, 0u32, 0u32)
+            } else {
+                (
+                    height.max(1),
+                    depth.max(1),
+                    array_size.max(1),
+                    last_level,
+                    if nr_samples <= 1 { 0 } else { nr_samples },
+                )
+            };
         let normalized_bind = if bind == 0 {
             if target == 0 {
                 virtio_gpu_proto::format::PipeBindFlags::VERTEX_BUFFER
@@ -1539,13 +1615,13 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             hdr: VirtioGpuCtrlHdr::new(VirtioGpuCtrlType::CmdResourceCreate3d),
             resource_id: res_id,
             target,
-            format,
+            format: normalized_format,
             bind: normalized_bind,
             width,
-            height: height.max(1),
-            depth: depth.max(1),
-            array_size: array_size.max(1),
-            last_level,
+            height: norm_height,
+            depth: norm_depth,
+            array_size: norm_array_size,
+            last_level: norm_last_level,
             nr_samples: normalized_samples,
             flags,
             padding: 0,
@@ -1568,20 +1644,20 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
 
         let byte_size = if target == 0 {
             width as u64
-        } else if let Some(pf) = virtio_gpu_proto::format::PipeFormat::from_u32(format) {
+        } else if let Some(pf) = virtio_gpu_proto::format::PipeFormat::from_u32(normalized_format) {
             let bpp = pf.bytes_per_pixel().max(1) as u64;
-            let slices = (depth.max(1) as u64).saturating_mul(array_size.max(1) as u64);
+            let slices = (norm_depth as u64).saturating_mul(norm_array_size as u64);
             if pf.is_block_compressed() {
                 (width.div_ceil(4).max(1) as u64)
-                    * (height.max(1).div_ceil(4).max(1) as u64)
+                    * (norm_height.div_ceil(4).max(1) as u64)
                     * slices
                     * bpp
             } else {
-                (width as u64) * (height.max(1) as u64) * slices * bpp
+                (width as u64) * (norm_height as u64) * slices * bpp
             }
         } else {
-            let slices = (depth.max(1) as u64).saturating_mul(array_size.max(1) as u64);
-            (width as u64) * (height.max(1) as u64) * slices * 4
+            let slices = (norm_depth as u64).saturating_mul(norm_array_size as u64);
+            (width as u64) * (norm_height as u64) * slices * 4
         };
 
         self.resources.insert(
@@ -1589,16 +1665,17 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             GpuResource {
                 res_id,
                 target,
-                format,
+                format: normalized_format,
                 bind: normalized_bind,
                 width,
-                height: height.max(1),
-                depth: depth.max(1),
+                height: norm_height,
+                depth: norm_depth,
                 is_3d: true,
                 is_blob: false,
                 kmd_alloc_owned: false,
                 byte_size,
                 backing: Vec::new(),
+                last_transfer_to_host_fence: 0,
                 shm_offset: None,
                 shm_mapped_size: 0,
                 shm_cache_type: 0,
@@ -1739,6 +1816,7 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
                 kmd_alloc_owned: false,
                 byte_size: size,
                 backing: backing_vec,
+                last_transfer_to_host_fence: 0,
                 shm_offset: None,
                 shm_mapped_size: 0,
                 shm_cache_type: 0,
@@ -1868,16 +1946,16 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         for ctx in self.contexts.values_mut() {
             ctx.attached_resources.remove(&res_id);
         }
+        let Some(removed) = self.resources.remove(&res_id) else {
+            // Avoid sending a duplicate `RESOURCE_UNREF` (which QEMU rejects with `INVALID_RESOURCE_ID`).
+            return Ok(());
+        };
+        let backing = removed.backing;
         let cmd = VirtioGpuResourceUnref {
             hdr: VirtioGpuCtrlHdr::new(VirtioGpuCtrlType::CmdResourceUnref),
             resource_id: res_id,
             padding: 0,
         };
-        let backing = self
-            .resources
-            .remove(&res_id)
-            .map(|r| r.backing)
-            .unwrap_or_default();
         if self.init_complete {
             let _ = self.send_control_async_fenced_with_cleanup(
                 as_bytes(&cmd),
@@ -1895,6 +1973,18 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         Ok(())
     }
 
+    /// Returns the in-flight VirtIO fence ID of an incomplete `TRANSFER_TO_HOST_3D` that is still
+    /// reading `res_id`'s guest DMA backing, or `0` if `res_id`'s backing is safe to overwrite.
+    pub fn pending_transfer_to_host_fence(&mut self, res_id: u32) -> u64 {
+        let _ = self.drain_completed_queues();
+        match self.resources.get(&res_id) {
+            Some(res) if res.last_transfer_to_host_fence > self.last_completed_fence => {
+                res.last_transfer_to_host_fence
+            }
+            _ => 0,
+        }
+    }
+
     /// Uploads guest data into a 3D resource (`VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D`).
     pub fn transfer_to_host_3d(
         &mut self,
@@ -1909,6 +1999,10 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
     ) -> Result<u64, DeviceError> {
         self.ensure_backing_attached(res_id)?;
         if let Some(src) = inline_data {
+            let pending = self.pending_transfer_to_host_fence(res_id);
+            if pending != 0 {
+                let _ = self.wait_fence(pending, 25_000);
+            }
             let res = self.resources.get(&res_id).ok_or(DeviceError::NotFound)?;
             write_backing_bytes(&res.backing, offset as usize, src)?;
         }
@@ -1922,7 +2016,11 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             stride,
             layer_stride,
         };
-        self.send_control_async_fenced(as_bytes(&cmd), None, None)
+        let fence_id = self.send_control_async_fenced(as_bytes(&cmd), None, None)?;
+        if let Some(res) = self.resources.get_mut(&res_id) {
+            res.last_transfer_to_host_fence = fence_id;
+        }
+        Ok(fence_id)
     }
 
     /// Submits an asynchronous fenced `VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D` command so the
@@ -1989,7 +2087,11 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
             stride,
             layer_stride,
         };
-        self.send_control_async_fenced(as_bytes(&cmd), None, None)
+        let fence_id = self.send_control_async_fenced(as_bytes(&cmd), None, None)?;
+        if let Some(res) = self.resources.get_mut(&res_id) {
+            res.last_transfer_to_host_fence = fence_id;
+        }
+        Ok(fence_id)
     }
 
     /// Reads bytes from a resource's guest DMA backing after `submit_transfer_from_host_3d_async`
@@ -2356,17 +2458,30 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
 
         while self.cursorq.pop_used().is_some() {}
 
+        // Use a 64-slot ring inside the existing 4 KiB `cursor_cmd_dma` page (`56 B` per command
+        // aligned to `64 B`) so cursor moves/clicks are pushed asynchronously with ZERO
+        // `DISPATCH_LEVEL` spin-wait (`stall_us`).
+        const CURSOR_SLOT_STRIDE: usize = 64;
+        const CURSOR_RING_SLOTS: usize = 64;
+        let slot_idx = (self.cursor_ring_slot as usize) % CURSOR_RING_SLOTS;
+        let slot_off = slot_idx * CURSOR_SLOT_STRIDE;
         let dma = self.cursor_cmd_dma;
+        let (cmd_va, cmd_pa) = if slot_off + size_of::<VirtioGpuUpdateCursor>() <= dma.size {
+            self.cursor_ring_slot = ((slot_idx + 1) % CURSOR_RING_SLOTS) as u8;
+            (unsafe { dma.va.add(slot_off) }, dma.pa + slot_off as u64)
+        } else {
+            (dma.va, dma.pa)
+        };
         unsafe {
             core::ptr::copy_nonoverlapping(
                 as_bytes(&cmd).as_ptr(),
-                dma.va,
+                cmd_va,
                 size_of::<VirtioGpuUpdateCursor>(),
             );
         }
         let push_res = self.cursorq.push_chain(
             &[SgEntry {
-                phys_addr: dma.pa,
+                phys_addr: cmd_pa,
                 len: size_of::<VirtioGpuUpdateCursor>() as u32,
             }],
             &[],
@@ -2374,13 +2489,6 @@ impl<B: VirtioHardwareBus> VirtioGpuDevice<B> {
         );
         if push_res.is_ok() {
             let _ = self.ring_doorbell(self.cursorq.queue_index(), self.cursorq.notify_off());
-            // Bounded drain (<= 10 ms) so cursor updates never stall the system
-            for _ in 0..2_000 {
-                if self.cursorq.pop_used().is_some() {
-                    break;
-                }
-                self.bus.stall_us(5);
-            }
         }
         push_res?;
         Ok(())
@@ -2483,6 +2591,7 @@ impl<B: VirtioHardwareBus> Drop for VirtioGpuDevice<B> {
             }
         }
         self.in_flight_count = 0;
+        self.wddm_in_flight_count = 0;
         while let Some(dma) = self.free_dma_4k.pop() {
             self.bus.free_dma(dma);
         }

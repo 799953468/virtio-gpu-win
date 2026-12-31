@@ -51,6 +51,10 @@ pub struct ViogpuAdapter {
     pub pending_preempt_fence_id: AtomicU32,
     pub pending_preempt_node: AtomicU32,
     pub pending_preempt_engine: AtomicU32,
+    /// QPC timestamp when `DxgkDdiPreemptCommand` was received (enables 200 ms safety valve).
+    pub pending_preempt_start_qpc: AtomicU64,
+    /// Cached `KeQueryPerformanceCounter` frequency in Hz.
+    pub qpc_freq_hz: AtomicU64,
     pub last_completed_fence: AtomicU32,
     /// Latest completed VirtIO-GPU 64-bit fence ID mirrored atomically for lock-free fence polling.
     pub last_completed_virtio_fence: AtomicU64,
@@ -530,6 +534,8 @@ unsafe extern "system" fn ddi_add_device(
         pending_preempt_fence_id: AtomicU32::new(0),
         pending_preempt_node: AtomicU32::new(0),
         pending_preempt_engine: AtomicU32::new(0),
+        pending_preempt_start_qpc: AtomicU64::new(0),
+        qpc_freq_hz: AtomicU64::new(0),
         last_completed_fence: AtomicU32::new(0),
         last_completed_virtio_fence: AtomicU64::new(0),
         last_primary_address: AtomicU64::new(0),
@@ -562,6 +568,11 @@ unsafe extern "system" fn ddi_add_device(
     });
     KeInitializeSpinLock(&mut adapter.lock);
     KeInitializeEvent(&mut adapter.fence_event, 0 /* NotificationEvent */, 0);
+    let mut freq: LARGE_INTEGER = 0;
+    let _ = KeQueryPerformanceCounter(&mut freq);
+    if freq > 0 {
+        adapter.qpc_freq_hz.store(freq as u64, Ordering::Release);
+    }
 
     kdiag_u32(&DIAG_STAGE, 2);
     *miniport_device_context = Box::into_raw(adapter) as PVOID;
@@ -803,6 +814,26 @@ unsafe fn dispatch_notify_interrupt(
     }
 }
 
+/// Returns `true` when `candidate` is non-zero and strictly newer than `cur` (32-bit wrap-safe).
+#[inline]
+fn fence_is_newer(candidate: u32, cur: u32) -> bool {
+    candidate != 0 && (cur == 0 || (candidate.wrapping_sub(cur) as i32) > 0)
+}
+
+/// Returns the newer of two 32-bit WDDM fences (treating `0` as "none").
+#[inline]
+fn fence_max(a: u32, b: u32) -> u32 {
+    if a == 0 {
+        b
+    } else if b == 0 {
+        a
+    } else if (a.wrapping_sub(b) as i32) >= 0 {
+        a
+    } else {
+        b
+    }
+}
+
 /// Advances `adapter.last_completed_fence` monotonically (32-bit wrap-safe) and returns `true`
 /// only when `fence_id` is strictly newer than the last notified fence.
 fn try_advance_completed_fence(adapter: &ViogpuAdapter, fence_id: u32) -> bool {
@@ -917,7 +948,12 @@ unsafe extern "system" fn ddi_dpc_routine(miniport_device_context: PVOID) {
     }
     let adapter = &mut *(miniport_device_context as *mut ViogpuAdapter);
     mark_ddi_bit_atomic(adapter, 1 << 19);
-    let (latest_hw_wddm_fence, has_in_flight) = {
+    let (
+        target_completed,
+        completed_node,
+        completed_engine,
+        preempt_req,
+    ) = {
         let _guard = SpinLockGuard::acquire(&mut adapter.lock);
         match adapter.gpu.as_mut() {
             Some(gpu) => {
@@ -945,7 +981,76 @@ unsafe extern "system" fn ddi_dpc_routine(miniport_device_context: PVOID) {
                     let _ = gpu.set_scanout_and_flush_async(scanout_id, res_id, rect);
                 }
 
-                (gpu.last_completed_wddm_fence, gpu.has_in_flight())
+                let submitted = adapter.last_submitted_fence.load(Ordering::Acquire);
+                let mut target = gpu.last_completed_wddm_fence;
+                let mut c_node = 0u32;
+                let mut c_engine = 0u32;
+                if adapter.pending_fence_dirty.swap(false, Ordering::AcqRel) {
+                    let pf = adapter.pending_fence_id.load(Ordering::Acquire);
+                    if fence_is_newer(pf, target) {
+                        target = pf;
+                        c_node = adapter.pending_node_ordinal.load(Ordering::Acquire);
+                        c_engine = adapter.pending_engine_ordinal.load(Ordering::Acquire);
+                    }
+                }
+
+                let has_wddm = gpu.has_in_flight_wddm_fence();
+                if !has_wddm && submitted != 0 {
+                    target = fence_max(target, submitted);
+                }
+                // Strict WDDM invariant: never report a fence newer than `last_submitted_fence`
+                // (prevents BugCheck 0x119 parameter 1 = 0x1 DRIVER_REPORTED_INVALID_FENCE_ID).
+                if submitted == 0 {
+                    target = 0;
+                } else if fence_is_newer(target, submitted) {
+                    target = submitted;
+                }
+
+                // Handle `DxgkDdiPreemptCommand`:
+                // - Fast path (`!has_wddm`): all submitted WDDM fences already finished even if
+                //   unrelated `DxgkDdiEscape` commands remain on `controlq` -> complete preemption
+                //   immediately with `completed_id == last_submitted_fence` (zero resubmit churn).
+                // - Safety valve (`has_wddm` for >= 200 ms): detach remaining WDDM fences, roll
+                //   `last_submitted_fence` back to `completed_id` so subsequent DPCs can NEVER
+                //   report a preempted fence (zero BugCheck 0x119), and complete preemption well
+                //   before Windows' 2000 ms `LKD_0x141_Tdr:6` timeout.
+                let preempt = if adapter.pending_preempt_dirty.load(Ordering::Acquire) {
+                    let force_preempt = if has_wddm {
+                        let start_qpc = adapter.pending_preempt_start_qpc.load(Ordering::Acquire);
+                        let now_qpc = KeQueryPerformanceCounter(core::ptr::null_mut()) as u64;
+                        let freq = adapter.qpc_freq_hz.load(Ordering::Acquire).max(10_000_000);
+                        let cap_ticks = freq / 5; // 200 ms
+                        now_qpc.saturating_sub(start_qpc) >= cap_ticks
+                    } else {
+                        false
+                    };
+                    if !has_wddm || force_preempt {
+                        adapter.pending_preempt_dirty.store(false, Ordering::Release);
+                        let completed_id = fence_max(
+                            adapter.last_completed_fence.load(Ordering::Acquire),
+                            target,
+                        );
+                        if force_preempt {
+                            gpu.clear_in_flight_wddm_fences();
+                            gpu.last_completed_wddm_fence = completed_id;
+                            adapter
+                                .last_submitted_fence
+                                .store(completed_id, Ordering::Release);
+                        }
+                        Some((
+                            adapter.pending_preempt_fence_id.load(Ordering::Acquire),
+                            completed_id,
+                            adapter.pending_preempt_node.load(Ordering::Acquire),
+                            adapter.pending_preempt_engine.load(Ordering::Acquire),
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                (target, c_node, c_engine, preempt)
             }
             None => return,
         }
@@ -955,39 +1060,12 @@ unsafe extern "system" fn ddi_dpc_routine(miniport_device_context: PVOID) {
 
     // Notify VidSch ONCE at DIRQL with the highest completed WDDM fence (completing all earlier
     // fences in a single DIRQL synchronization instead of N redundant DIRQL transitions).
-    if latest_hw_wddm_fence != 0 && try_advance_completed_fence(adapter, latest_hw_wddm_fence) {
-        notify_dma_completed_at_dirql(adapter, latest_hw_wddm_fence, 0, 0);
+    if target_completed != 0 && try_advance_completed_fence(adapter, target_completed) {
+        notify_dma_completed_at_dirql(adapter, target_completed, completed_node, completed_engine);
         notified_any = true;
     }
 
-    // If QEMU `controlq` is completely drained (`in_flight` empty) yet `last_submitted_fence`
-    // is still ahead of `last_completed_fence`, retire it immediately so no fence can ever
-    // strand into a 2-second `LKD_0x141` TDR timeout.
-    if !has_in_flight {
-        let submitted = adapter.last_submitted_fence.load(Ordering::Acquire);
-        if submitted != 0 && try_advance_completed_fence(adapter, submitted) {
-            notify_dma_completed_at_dirql(adapter, submitted, 0, 0);
-            notified_any = true;
-        }
-    }
-
-    if adapter.pending_fence_dirty.swap(false, Ordering::AcqRel) {
-        let fence_id = adapter.pending_fence_id.load(Ordering::Acquire);
-        let node = adapter.pending_node_ordinal.load(Ordering::Acquire);
-        let engine = adapter.pending_engine_ordinal.load(Ordering::Acquire);
-        if try_advance_completed_fence(adapter, fence_id) {
-            notify_dma_completed_at_dirql(adapter, fence_id, node, engine);
-            notified_any = true;
-        }
-    }
-
-    // Complete pending `DxgkDdiPreemptCommand` once `controlq` has drained all previously
-    // submitted commands (DMA-buffer-boundary preemption), reporting `DXGK_INTERRUPT_DMA_PREEMPTED`.
-    if !has_in_flight && adapter.pending_preempt_dirty.swap(false, Ordering::AcqRel) {
-        let preempt_id = adapter.pending_preempt_fence_id.load(Ordering::Acquire);
-        let node = adapter.pending_preempt_node.load(Ordering::Acquire);
-        let engine = adapter.pending_preempt_engine.load(Ordering::Acquire);
-        let completed_id = adapter.last_completed_fence.load(Ordering::Acquire);
+    if let Some((preempt_id, completed_id, node, engine)) = preempt_req {
         notify_dma_preempted_at_dirql(adapter, preempt_id, completed_id, node, engine);
         notified_any = true;
     }
@@ -1726,7 +1804,8 @@ unsafe extern "system" fn ddi_create_allocation(
                             used_3d = true;
                         }
                     } else if created_id == 0 && priv_data.is_3d != 0 && gpu.supports_virgl() {
-                        let virtio_res_flags = priv_data.flags & !alloc_flags::DEDICATED_VRAM;
+                        let virtio_res_flags = priv_data.flags
+                            & !(alloc_flags::DEDICATED_VRAM | alloc_flags::EMULATED_A8_AS_RGBA8);
                         if let Ok(id) = gpu.create_resource_3d(
                             priv_data.ctx_id,
                             priv_data.target,
@@ -1765,6 +1844,9 @@ unsafe extern "system" fn ddi_create_allocation(
                     if created_id != 0 {
                         if let Some(r) = gpu.resources.get_mut(&created_id) {
                             r.kmd_alloc_owned = true;
+                            if r.backing.is_empty() && (byte_size as u64) > r.byte_size {
+                                r.byte_size = byte_size as u64;
+                            }
                         }
                     }
 
@@ -2093,9 +2175,6 @@ unsafe extern "system" fn ddi_submit_command(
     let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
     mark_ddi_bit_atomic(adapter, 1 << 17);
     let sub = &*args;
-    adapter
-        .last_submitted_fence
-        .store(sub.SubmissionFenceId, Ordering::Release);
 
     let default_ctx_id = if !sub.hContext.is_null() {
         (*(sub.hContext as *const ViogpuContextHandle)).virtio_ctx_id
@@ -2107,15 +2186,37 @@ unsafe extern "system" fn ddi_submit_command(
     let end = sub.DmaBufferSubmissionEndOffset as usize;
     let mut dispatched_to_hw = false;
 
-    if end > start && sub.DmaBufferVirtualAddress != 0 {
-        let dma_ptr = (sub.DmaBufferVirtualAddress as *const u8).add(start);
-        let dma_slice = core::slice::from_raw_parts(dma_ptr, end - start);
+    {
         let _guard = SpinLockGuard::acquire(&mut adapter.lock);
-        if let Some(gpu) = adapter.gpu.as_mut() {
-            if let Ok(Some(_fence)) =
-                gpu.execute_dma_buffer(default_ctx_id, dma_slice, sub.SubmissionFenceId)
+        if end > start && sub.DmaBufferVirtualAddress != 0 {
+            let dma_ptr = (sub.DmaBufferVirtualAddress as *const u8).add(start);
+            let dma_slice = core::slice::from_raw_parts(dma_ptr, end - start);
+            if let Some(gpu) = adapter.gpu.as_mut() {
+                if let Ok(Some(_fence)) =
+                    gpu.execute_dma_buffer(default_ctx_id, dma_slice, sub.SubmissionFenceId)
+                {
+                    dispatched_to_hw = true;
+                }
+            }
+        }
+        adapter
+            .last_submitted_fence
+            .store(sub.SubmissionFenceId, Ordering::Release);
+        if !dispatched_to_hw {
+            let cur_pf = adapter.pending_fence_id.load(Ordering::Acquire);
+            if !adapter.pending_fence_dirty.load(Ordering::Acquire)
+                || fence_is_newer(sub.SubmissionFenceId, cur_pf)
             {
-                dispatched_to_hw = true;
+                adapter
+                    .pending_node_ordinal
+                    .store(sub.NodeOrdinal, Ordering::Release);
+                adapter
+                    .pending_engine_ordinal
+                    .store(sub.EngineOrdinal, Ordering::Release);
+                adapter
+                    .pending_fence_id
+                    .store(sub.SubmissionFenceId, Ordering::Release);
+                adapter.pending_fence_dirty.store(true, Ordering::Release);
             }
         }
     }
@@ -2124,16 +2225,6 @@ unsafe extern "system" fn ddi_submit_command(
     // defer completion to `DxgkDdiDpcRoutine` via `DxgkCbQueueDpc` — NEVER call
     // `DxgkCbNotifyDpc` synchronously inside `DxgkDdiSubmitCommand` (deadlocks `VidSch` lock).
     if !dispatched_to_hw {
-        adapter
-            .pending_node_ordinal
-            .store(sub.NodeOrdinal, Ordering::Release);
-        adapter
-            .pending_engine_ordinal
-            .store(sub.EngineOrdinal, Ordering::Release);
-        adapter
-            .pending_fence_id
-            .store(sub.SubmissionFenceId, Ordering::Release);
-        adapter.pending_fence_dirty.store(true, Ordering::Release);
         if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
             queue_dpc(adapter.dxgk_interface.DeviceHandle);
         }
@@ -2170,9 +2261,6 @@ unsafe extern "system" fn ddi_submit_command_virtual(
     let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
     mark_ddi_bit_atomic(adapter, 1 << 18);
     let sub = &*args;
-    adapter
-        .last_submitted_fence
-        .store(sub.SubmissionFenceId, Ordering::Release);
 
     // Handle WDDM 2.0 virtual 3D command packets submitted via `pfnSubmitCommandCb`:
     //   1. `INLINE_VIRGL_STREAM`: submit the VirGL 3D payload directly to QEMU `controlq`
@@ -2185,11 +2273,24 @@ unsafe extern "system" fn ddi_submit_command_virtual(
     let mut latest_hw_wddm_fence = 0u32;
     let priv_len = (sub.DmaBufferUmdPrivateDataSize as usize)
         .max(sub.DmaBufferPrivateDataSize as usize);
-    if !sub.pDmaBufferPrivateData.is_null() && priv_len >= size_of::<ViogpuSubmitPrivateData>() {
-        let submit_priv = core::ptr::read_unaligned(
+    let submit_priv_opt = if !sub.pDmaBufferPrivateData.is_null()
+        && priv_len >= size_of::<ViogpuSubmitPrivateData>()
+    {
+        let p = core::ptr::read_unaligned(
             sub.pDmaBufferPrivateData as *const ViogpuSubmitPrivateData,
         );
-        if submit_priv.magic == VIOGPU_ABI_MAGIC {
+        if p.magic == VIOGPU_ABI_MAGIC {
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    {
+        let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+        if let Some(submit_priv) = submit_priv_opt {
             let hdr_sz = size_of::<ViogpuSubmitPrivateData>();
             let cmd_len = submit_priv.cmd_bytes as usize;
             if (submit_priv.flags & submit_flags::INLINE_VIRGL_STREAM) != 0
@@ -2200,7 +2301,6 @@ unsafe extern "system" fn ddi_submit_command_virtual(
                     (sub.pDmaBufferPrivateData as *const u8).add(hdr_sz),
                     cmd_len,
                 );
-                let _guard = SpinLockGuard::acquire(&mut adapter.lock);
                 if let Some(gpu) = adapter.gpu.as_mut() {
                     if gpu
                         .submit_3d(submit_priv.ctx_id, payload, 0, Some(sub.SubmissionFenceId))
@@ -2214,7 +2314,6 @@ unsafe extern "system" fn ddi_submit_command_virtual(
                     latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
                 }
             } else if submit_priv.virtio_fence_id != 0 {
-                let _guard = SpinLockGuard::acquire(&mut adapter.lock);
                 if let Some(gpu) = adapter.gpu.as_mut() {
                     linked_to_hw = gpu.attach_wddm_fence_to_in_flight(
                         submit_priv.virtio_fence_id,
@@ -2227,22 +2326,32 @@ unsafe extern "system" fn ddi_submit_command_virtual(
                 }
             }
         }
+        adapter
+            .last_submitted_fence
+            .store(sub.SubmissionFenceId, Ordering::Release);
+        if !linked_to_hw {
+            let cur_pf = adapter.pending_fence_id.load(Ordering::Acquire);
+            if !adapter.pending_fence_dirty.load(Ordering::Acquire)
+                || fence_is_newer(sub.SubmissionFenceId, cur_pf)
+            {
+                adapter
+                    .pending_node_ordinal
+                    .store(sub.NodeOrdinal, Ordering::Release);
+                adapter
+                    .pending_engine_ordinal
+                    .store(sub.EngineOrdinal, Ordering::Release);
+                adapter
+                    .pending_fence_id
+                    .store(sub.SubmissionFenceId, Ordering::Release);
+                adapter.pending_fence_dirty.store(true, Ordering::Release);
+            }
+        }
     }
 
     if !linked_to_hw {
         // Defer virtual paging / already-completed DMA fence notification to `DxgkDdiDpcRoutine`
         // via `DxgkCbQueueDpc` so `DxgkCbNotifyDpc` is NEVER invoked re-entrantly while
         // `dxgmms2`/`VidSch` holds its lock.
-        adapter
-            .pending_node_ordinal
-            .store(sub.NodeOrdinal, Ordering::Release);
-        adapter
-            .pending_engine_ordinal
-            .store(sub.EngineOrdinal, Ordering::Release);
-        adapter
-            .pending_fence_id
-            .store(sub.SubmissionFenceId, Ordering::Release);
-        adapter.pending_fence_dirty.store(true, Ordering::Release);
         if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
             queue_dpc(adapter.dxgk_interface.DeviceHandle);
         }
@@ -2266,18 +2375,25 @@ unsafe extern "system" fn ddi_preempt_command(
     if h_adapter.is_null() || args.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let adapter = &*(h_adapter as *const ViogpuAdapter);
+    let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
     let p = &*args;
-    adapter
-        .pending_preempt_fence_id
-        .store(p.PreemptionFenceId, Ordering::Release);
-    adapter
-        .pending_preempt_node
-        .store(p.NodeOrdinal, Ordering::Release);
-    adapter
-        .pending_preempt_engine
-        .store(p.EngineOrdinal, Ordering::Release);
-    adapter.pending_preempt_dirty.store(true, Ordering::Release);
+    {
+        let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+        adapter
+            .pending_preempt_fence_id
+            .store(p.PreemptionFenceId, Ordering::Release);
+        adapter
+            .pending_preempt_node
+            .store(p.NodeOrdinal, Ordering::Release);
+        adapter
+            .pending_preempt_engine
+            .store(p.EngineOrdinal, Ordering::Release);
+        adapter.pending_preempt_start_qpc.store(
+            KeQueryPerformanceCounter(core::ptr::null_mut()) as u64,
+            Ordering::Release,
+        );
+        adapter.pending_preempt_dirty.store(true, Ordering::Release);
+    }
     if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
         queue_dpc(adapter.dxgk_interface.DeviceHandle);
     }
@@ -2786,6 +2902,34 @@ unsafe extern "system" fn ddi_escape(h_adapter: HANDLE, args: *const DXGKARG_ESC
                 } else {
                     let mut write_ok = true;
                     if data_len > 0 {
+                        // Wait cooperatively at PASSIVE_LEVEL ONLY if an earlier async
+                        // `TransferToHost3d` on this exact same resource is still reading
+                        // `res.backing` on the host, eliminating back-to-back DMA races
+                        // (e.g. Dynamic CB/VB `Map(DISCARD)` + `Draw` + `Map(DISCARD)`).
+                        let pending_fence = {
+                            let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+                            match adapter.gpu.as_mut() {
+                                Some(gpu) => {
+                                    let pf = gpu.pending_transfer_to_host_fence(req.res_id);
+                                    adapter
+                                        .last_completed_virtio_fence
+                                        .store(gpu.last_completed_fence, Ordering::Release);
+                                    latest_hw_wddm_fence = gpu.last_completed_wddm_fence;
+                                    pf
+                                }
+                                None => return STATUS_DEVICE_REMOVED,
+                            }
+                        };
+                        if pending_fence != 0 {
+                            let (_, removed, _, wddm_f) =
+                                wait_for_virtio_fence(adapter, pending_fence, 1500);
+                            if wddm_f != 0 {
+                                latest_hw_wddm_fence = wddm_f;
+                            }
+                            if removed {
+                                return STATUS_DEVICE_REMOVED;
+                            }
+                        }
                         let Some(mut stripe_guard) = EscapeStripeGuard::acquire(adapter, data_len)
                         else {
                             req.header.status = ViogpuStatus::OutOfMemory as i32;
@@ -3107,13 +3251,46 @@ unsafe extern "system" fn ddi_query_current_fence(
     if h_adapter.is_null() || current_fence.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let adapter = &*(h_adapter as *const ViogpuAdapter);
-    let gpu_fence = adapter
-        .gpu
-        .as_ref()
-        .map_or(0, |g| g.last_completed_wddm_fence);
-    let synth_fence = adapter.last_completed_fence.load(Ordering::Acquire);
-    *current_fence = gpu_fence.max(synth_fence);
+    let adapter = &mut *(h_adapter as *mut ViogpuAdapter);
+    let notify_fence = {
+        let _guard = SpinLockGuard::acquire(&mut adapter.lock);
+        match adapter.gpu.as_mut() {
+            Some(gpu) => {
+                let drained = gpu.drain_completed_queues();
+                adapter
+                    .last_completed_virtio_fence
+                    .store(gpu.last_completed_fence, Ordering::Release);
+                if drained > 0 {
+                    KeSetEvent(&mut adapter.fence_event, 0, 0);
+                }
+                let submitted = adapter.last_submitted_fence.load(Ordering::Acquire);
+                let mut target = gpu.last_completed_wddm_fence;
+                if !gpu.has_in_flight_wddm_fence()
+                    && !adapter.pending_preempt_dirty.load(Ordering::Acquire)
+                    && submitted != 0
+                {
+                    target = fence_max(target, submitted);
+                }
+                if submitted == 0 {
+                    0
+                } else if fence_is_newer(target, submitted) {
+                    submitted
+                } else {
+                    target
+                }
+            }
+            None => 0,
+        }
+    };
+    // WDK contract: if hardware completed a newer fence not yet reported via interrupt,
+    // notify `DxgkCbNotifyInterrupt` at DIRQL before returning from `DxgkDdiQueryCurrentFence`.
+    if notify_fence != 0 && try_advance_completed_fence(adapter, notify_fence) {
+        notify_dma_completed_at_dirql(adapter, notify_fence, 0, 0);
+        if let Some(queue_dpc) = adapter.dxgk_interface.DxgkCbQueueDpc {
+            queue_dpc(adapter.dxgk_interface.DeviceHandle);
+        }
+    }
+    *current_fence = adapter.last_completed_fence.load(Ordering::Acquire);
     STATUS_SUCCESS
 }
 
@@ -3676,6 +3853,7 @@ unsafe extern "system" fn ddi_reset_engine(h_adapter: HANDLE, args: PVOID) -> NT
         let _guard = SpinLockGuard::acquire(&mut adapter.lock);
         if let Some(gpu) = adapter.gpu.as_mut() {
             let _ = gpu.drain_completed_queues();
+            gpu.clear_in_flight_wddm_fences();
             adapter
                 .last_completed_virtio_fence
                 .store(gpu.last_completed_fence, Ordering::Release);

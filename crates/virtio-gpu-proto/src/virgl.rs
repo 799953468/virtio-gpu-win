@@ -1396,6 +1396,41 @@ impl VirglEncoder {
         self.dwords.push(clear_words[3]);
     }
 
+    /// `VIRGL_CCMD_CLEAR_SURFACE` (Scissor-bounded sub-rectangle clear on a `VIRGL_OBJECT_SURFACE`).
+    ///
+    /// Unlike `VIRGL_CCMD_CLEAR` (where `virglrenderer`'s `vrend_clear` unconditionally disables
+    /// `GL_SCISSOR_TEST`), `vrend_clear_surface` enables `GL_SCISSOR_TEST` for `(dst_x, dst_y, width, height)`
+    /// on an auxiliary blit FBO without disturbing the currently bound framebuffer or rasterizer state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn clear_surface(
+        &mut self,
+        surf_handle: u32,
+        buffers: u32,
+        color_words: [u32; 4],
+        dst_x: u32,
+        dst_y: u32,
+        width: u32,
+        height: u32,
+        render_condition: bool,
+    ) {
+        let s0 = (u32::from(render_condition) & 0x1) | ((buffers & 0x7) << 1);
+        self.dwords.push(virgl_cmd0(
+            VirglCmd::ClearSurface,
+            VirglObjectType::Null,
+            10,
+        ));
+        self.dwords.push(s0);
+        self.dwords.push(surf_handle);
+        self.dwords.push(color_words[0]);
+        self.dwords.push(color_words[1]);
+        self.dwords.push(color_words[2]);
+        self.dwords.push(color_words[3]);
+        self.dwords.push(dst_x);
+        self.dwords.push(dst_y);
+        self.dwords.push(width);
+        self.dwords.push(height);
+    }
+
     /// `VIRGL_CCMD_LAUNCH_GRID` (Compute Shader Dispatch)
     pub fn launch_grid(&mut self, block: [u32; 3], grid: [u32; 3]) {
         self.dwords

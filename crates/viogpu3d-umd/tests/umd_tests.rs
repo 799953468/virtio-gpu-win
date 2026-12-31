@@ -3842,9 +3842,11 @@ fn test_a8_unorm_rgba8_emulation_and_clear_view_scissor_regression() {
             "Opened shared A8_UNORM resource must keep [ZERO, ZERO, ZERO, W] swizzle"
         );
 
-        // 3. Verify `ClearView(pRects)` enables `scissor_rs_handle` before `CLEAR` and restores
-        //    the prior non-scissor RS, and skips empty rects; and verify `ClearRenderTargetView`
-        //    temporarily disables scissor when a scissor-enabled RS is bound.
+        // 3. Verify `ClearView(pRects)` emits `VIRGL_CCMD_CLEAR_SURFACE` (62) with clamped
+        //    sub-rectangle coordinates (so virglrenderer's `vrend_clear` cannot disable scissor
+        //    and wipe the entire XAML/Direct2D atlas!), skips empty/out-of-bounds rects, and
+        //    verify `ClearRenderTargetView` still temporarily disables scissor when a scissor RS
+        //    is bound.
         let dev = &**(h_dev.pDrvPrivate as *const *mut UmdDevice);
         let default_rs = dev.default_rs_handle;
         let scissor_rs = dev.scissor_rs_handle;
@@ -3853,12 +3855,11 @@ fn test_a8_unorm_rgba8_emulation_and_clear_view_scissor_regression() {
 
         let clear_color = [0.0f32, 0.0, 0.0, 0.5];
         let tile_rect = RECT {
-            left: 10,
-            top: 20,
-            right: 50,
-            bottom: 60,
+            left: 1,
+            top: 0,
+            right: 3,
+            bottom: 2,
         };
-        // Currently bound RS is `default_rs` (`scissor == false`).
         clear_view(
             h_dev,
             D3D10DDI_HT_RENDERTARGETVIEW,
@@ -3868,27 +3869,35 @@ fn test_a8_unorm_rgba8_emulation_and_clear_view_scissor_regression() {
             1,
         );
         let pkts = collect_packets(h_dev, flush_fn);
-        let rs_binds: Vec<u32> = pkts
+        let cs_pkts: Vec<&Vec<u32>> = pkts
             .iter()
-            .filter(|p| {
-                p.0 == Some(VirglCmd::BindObject) && p.1 == Some(VirglObjectType::Rasterizer)
-            })
-            .map(|p| p.2[0])
+            .filter(|p| p.0 == Some(VirglCmd::ClearSurface))
+            .map(|p| &p.2)
             .collect();
-        let clear_count = pkts.iter().filter(|p| p.0 == Some(VirglCmd::Clear)).count();
-        assert_eq!(clear_count, 1);
         assert_eq!(
-            rs_binds,
-            vec![scissor_rs, default_rs],
-            "ClearView(pRects) must bind scissor_rs before CLEAR and restore default_rs after"
+            cs_pkts.len(),
+            1,
+            "ClearView(pRects) must emit VIRGL_CCMD_CLEAR_SURFACE instead of VIRGL_CCMD_CLEAR"
         );
+        assert_eq!(
+            pkts.iter().filter(|p| p.0 == Some(VirglCmd::Clear)).count(),
+            0,
+            "ClearView(pRects) must not emit full-target VIRGL_CCMD_CLEAR"
+        );
+        // s0 = (render_condition=0) | (PIPE_CLEAR_COLOR0(4) << 1) = 8
+        assert_eq!(cs_pkts[0][0], 8);
+        assert_eq!(cs_pkts[0][1], a8_rtv_priv as u32);
+        assert_eq!(cs_pkts[0][6], 1); // dst_x
+        assert_eq!(cs_pkts[0][7], 0); // dst_y
+        assert_eq!(cs_pkts[0][8], 2); // width
+        assert_eq!(cs_pkts[0][9], 2); // height
 
-        // Empty rect must be a strict no-op (zero CLEAR packets).
+        // Empty rect must be a strict no-op (zero CLEAR_SURFACE / CLEAR packets).
         let empty_rect = RECT {
-            left: 10,
-            top: 20,
-            right: 10,
-            bottom: 60,
+            left: 1,
+            top: 0,
+            right: 1,
+            bottom: 2,
         };
         clear_view(
             h_dev,
@@ -3900,10 +3909,141 @@ fn test_a8_unorm_rgba8_emulation_and_clear_view_scissor_regression() {
         );
         let pkts = collect_packets(h_dev, flush_fn);
         assert_eq!(
-            pkts.iter().filter(|p| p.0 == Some(VirglCmd::Clear)).count(),
+            pkts.iter()
+                .filter(|p| p.0 == Some(VirglCmd::ClearSurface) || p.0 == Some(VirglCmd::Clear))
+                .count(),
             0,
-            "ClearView with empty rect must not emit CLEAR"
+            "ClearView with empty rect must not emit CLEAR_SURFACE or CLEAR"
         );
+
+        // 4. Verify Buffer SRV emits element indices (NOT byte offsets) so virglrenderer's
+        //    `glTexBufferRange` never receives 4x-16x out-of-bounds sizes (`GL_INVALID_VALUE 1281`).
+        let buf_mip = D3D10DDI_MIPINFO {
+            TexelWidth: 64, // 4 x float4 (16 bytes each)
+            TexelHeight: 1,
+            TexelDepth: 1,
+            PhysicalWidth: 64,
+            PhysicalHeight: 1,
+            PhysicalDepth: 1,
+        };
+        let buf_desc = D3D11DDIARG_CREATERESOURCE {
+            pMipInfoList: &buf_mip,
+            pInitialDataUP: core::ptr::null(),
+            ResourceDimension: D3D10DDIRESOURCE_BUFFER,
+            Usage: 0,
+            BindFlags: D3D10_DDI_BIND_SHADER_RESOURCE,
+            MapFlags: 0,
+            MiscFlags: 0,
+            Format: 0,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            MipLevels: 1,
+            ArraySize: 1,
+            pPrimaryDesc: core::ptr::null_mut(),
+            ByteStride: 0,
+            DecoderBufferType: 0,
+            TextureLayout: 0,
+        };
+        let mut buf_priv = 0usize;
+        let h_buf = D3D10DDI_HRESOURCE {
+            pDrvPrivate: (&mut buf_priv as *mut usize) as PVOID,
+        };
+        create_res(h_dev, &buf_desc, h_buf, D3D10DDI_HRTRESOURCE::default());
+        let mut buf_srv_priv = 0u64;
+        let h_buf_srv = D3D10DDI_HSHADERRESOURCEVIEW {
+            pDrvPrivate: (&mut buf_srv_priv as *mut u64) as PVOID,
+        };
+        let buf_srv_desc = D3D11DDIARG_CREATESHADERRESOURCEVIEW {
+            hDrvResource: h_buf,
+            Format: 2, // DXGI_FORMAT_R32G32B32A32_FLOAT (16 bytes/element)
+            ResourceDimension: D3D10DDIRESOURCE_BUFFER,
+            Data: [0, 4, 0, 0], // FirstElement = 0, NumElements = 4
+        };
+        create_srv(
+            h_dev,
+            &buf_srv_desc,
+            h_buf_srv,
+            D3D10DDI_HRTSHADERRESOURCEVIEW::default(),
+        );
+        let pkts = collect_packets(h_dev, flush_fn);
+        let buf_srv_pkt = pkts
+            .iter()
+            .find(|p| {
+                p.0 == Some(VirglCmd::CreateObject) && p.1 == Some(VirglObjectType::SamplerView)
+            })
+            .expect("Buffer SRV SamplerView packet missing");
+        assert_eq!(
+            buf_srv_pkt.2[2],
+            PipeFormat::R32G32B32A32Float as u32,
+            "Buffer SRV format must be R32G32B32A32Float with target PIPE_BUFFER (0)"
+        );
+        assert_eq!(buf_srv_pkt.2[3], 0, "Buffer SRV first_element must be 0");
+        assert_eq!(
+            buf_srv_pkt.2[4], 3,
+            "Buffer SRV last_element must be element index 3 (NOT byte offset 63)"
+        );
+
+        // 5. Verify `DXGI_FORMAT_D24_UNORM_S8_UINT` (45) creates `PipeFormat::S8UintZ24Unorm` (20)
+        //    (supported by virglrenderer) instead of `Z24UnormS8Uint` (19, `Unknown format is 19`).
+        let d24_desc = D3D11DDIARG_CREATERESOURCE {
+            BindFlags: D3D10_DDI_BIND_DEPTH_STENCIL,
+            Format: 45, // DXGI_FORMAT_D24_UNORM_S8_UINT
+            ..a8_desc
+        };
+        let mut d24_priv = 0usize;
+        let h_d24 = D3D10DDI_HRESOURCE {
+            pDrvPrivate: (&mut d24_priv as *mut usize) as PVOID,
+        };
+        create_res(h_dev, &d24_desc, h_d24, D3D10DDI_HRTRESOURCE::default());
+        assert_eq!(
+            LAST_CREATE_FMT.load(Ordering::SeqCst),
+            PipeFormat::S8UintZ24Unorm as u32,
+            "D24_UNORM_S8_UINT must map to PipeFormat::S8UintZ24Unorm (20) for virglrenderer"
+        );
+
+        // 6. Verify `Texture2D` with `ArraySize = 2` promotes to `PipeTextureTarget::Texture2dArray` (7).
+        let arr_desc = D3D11DDIARG_CREATERESOURCE {
+            Format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+            ArraySize: 2,
+            ..a8_desc
+        };
+        let mut arr_priv = 0usize;
+        let h_arr = D3D10DDI_HRESOURCE {
+            pDrvPrivate: (&mut arr_priv as *mut usize) as PVOID,
+        };
+        create_res(h_dev, &arr_desc, h_arr, D3D10DDI_HRTRESOURCE::default());
+        let mut arr_srv_priv = 0u64;
+        let h_arr_srv = D3D10DDI_HSHADERRESOURCEVIEW {
+            pDrvPrivate: (&mut arr_srv_priv as *mut u64) as PVOID,
+        };
+        let arr_srv_desc = D3D11DDIARG_CREATESHADERRESOURCEVIEW {
+            hDrvResource: h_arr,
+            Format: 28,
+            ResourceDimension: D3D10DDIRESOURCE_TEXTURE2D,
+            Data: [0, 0, 1, 2],
+        };
+        create_srv(
+            h_dev,
+            &arr_srv_desc,
+            h_arr_srv,
+            D3D10DDI_HRTSHADERRESOURCEVIEW::default(),
+        );
+        let pkts = collect_packets(h_dev, flush_fn);
+        let arr_srv_pkt = pkts
+            .iter()
+            .find(|p| {
+                p.0 == Some(VirglCmd::CreateObject) && p.1 == Some(VirglObjectType::SamplerView)
+            })
+            .expect("Texture2DArray SRV packet missing");
+        assert_eq!(
+            (arr_srv_pkt.2[2] >> 24) & 0xFF,
+            PipeTextureTarget::Texture2dArray as u32,
+            "Texture2D with ArraySize > 1 must use PipeTextureTarget::Texture2dArray"
+        );
+        destroy_srv(h_dev, h_arr_srv);
+        destroy_res(h_dev, h_arr);
+        destroy_res(h_dev, h_d24);
+        destroy_srv(h_dev, h_buf_srv);
+        destroy_res(h_dev, h_buf);
 
         // Bind a user scissor-enabled RS, then call full `ClearRenderTargetView` -> MUST bind
         // `default_rs` (`scissor == false`) before `CLEAR` and restore user RS after!
@@ -3948,6 +4088,184 @@ fn test_a8_unorm_rgba8_emulation_and_clear_view_scissor_regression() {
             vec![default_rs, user_rs_handle],
             "ClearRenderTargetView must disable scissor during CLEAR and restore user scissor RS"
         );
+
+        // 6. Verify back-to-back dynamic Constant Buffer updates stage into non-overlapping slices
+        //    of the ping-pong upload ring and emit GPU-ordered `RESOURCE_COPY_REGION` copies (so
+        //    `virglrenderer`'s `GL_MAP_UNSYNCHRONIZED_BIT` never stomps in-flight draws).
+        let cb_mip = D3D10DDI_MIPINFO {
+            TexelWidth: 4096,
+            TexelHeight: 1,
+            TexelDepth: 1,
+            PhysicalWidth: 4096,
+            PhysicalHeight: 1,
+            PhysicalDepth: 1,
+        };
+        let cb_desc = D3D11DDIARG_CREATERESOURCE {
+            pMipInfoList: &cb_mip,
+            pInitialDataUP: core::ptr::null(),
+            ResourceDimension: D3D10DDIRESOURCE_BUFFER,
+            Usage: 2, // D3D10_DDI_USAGE_DYNAMIC
+            BindFlags: D3D10_DDI_BIND_CONSTANT_BUFFER,
+            MapFlags: 2, // D3D10_DDI_CPU_ACCESS_WRITE
+            MiscFlags: 0,
+            Format: 0,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            MipLevels: 1,
+            ArraySize: 1,
+            pPrimaryDesc: core::ptr::null_mut(),
+            ByteStride: 0,
+            DecoderBufferType: 0,
+            TextureLayout: 0,
+        };
+        let mut cb_priv = 0usize;
+        let h_cb = D3D10DDI_HRESOURCE {
+            pDrvPrivate: (&mut cb_priv as *mut usize) as PVOID,
+        };
+        create_res(h_dev, &cb_desc, h_cb, D3D10DDI_HRTRESOURCE::default());
+        let _ = collect_packets(h_dev, flush_fn);
+
+        let mut cb_map: D3D10DDI_MAPPED_SUBRESOURCE = core::mem::zeroed();
+        map_res(h_dev, h_cb, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mut cb_map);
+        *(cb_map.pData as *mut u32) = 0x1111_2222;
+        unmap_res(h_dev, h_cb, 0);
+
+        map_res(h_dev, h_cb, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mut cb_map);
+        *(cb_map.pData as *mut u32) = 0x3333_4444;
+        unmap_res(h_dev, h_cb, 0);
+
+        let cb_pkts = collect_packets(h_dev, flush_fn);
+        let iw_pkts: Vec<&Vec<u32>> = cb_pkts
+            .iter()
+            .filter(|p| p.0 == Some(VirglCmd::ResourceInlineWrite))
+            .map(|p| &p.2)
+            .collect();
+        let copy_pkts: Vec<&Vec<u32>> = cb_pkts
+            .iter()
+            .filter(|p| p.0 == Some(VirglCmd::ResourceCopyRegion))
+            .map(|p| &p.2)
+            .collect();
+        assert_eq!(iw_pkts.len(), 2, "expected 2 staged inline writes into upload ring");
+        assert_eq!(copy_pkts.len(), 2, "expected 2 GPU-ordered RESOURCE_COPY_REGION copies");
+        // Inline write payload: [res_handle, level, usage, stride, layer_stride, x, y, z, w, h, d, data...]
+        assert_eq!(iw_pkts[0][0], iw_pkts[1][0], "both writes should target the active ring buffer");
+        assert_eq!(iw_pkts[0][5], 0, "first staged slice should start at ring offset 0");
+        assert_eq!(iw_pkts[1][5], 4096, "second staged slice must not overlap first slice");
+        // CopyRegion payload: [dst, dst_lvl, dstx, dsty, dstz, src, src_lvl, srcx, srcy, srcz, w, h, d]
+        assert_eq!(copy_pkts[0][5], iw_pkts[0][0], "copy #1 src must be the staging ring");
+        assert_eq!(copy_pkts[0][7], 0, "copy #1 src_x must match staged offset 0");
+        assert_eq!(copy_pkts[0][10], 4096, "copy #1 width must be 4096");
+        assert_eq!(copy_pkts[1][5], iw_pkts[1][0], "copy #2 src must be the staging ring");
+        assert_eq!(copy_pkts[1][7], 4096, "copy #2 src_x must match staged offset 4096");
+        assert_eq!(
+            copy_pkts[1][10], 4,
+            "copy #2 must dirty-diff and upload only the modified 4-byte span"
+        );
+        assert_ne!(copy_pkts[0][0], copy_pkts[0][5], "staging ring must be distinct from dst CB");
+        destroy_res(h_dev, h_cb);
+
+        // 7. Verify multi-format Buffer SRVs on the SAME buffer (Direct2D 512 KiB vector glyph
+        //    pool: `R16_SINT` + `R16G16_UINT`) allocate an independent host alias buffer so
+        //    virglrenderer's per-resource `tbo_tex_id` never clobbers the first SRV's format,
+        //    and mirror subsequent updates via `RESOURCE_COPY_REGION`.
+        let tbo_mip = D3D10DDI_MIPINFO {
+            TexelWidth: 256,
+            TexelHeight: 1,
+            TexelDepth: 1,
+            PhysicalWidth: 256,
+            PhysicalHeight: 1,
+            PhysicalDepth: 1,
+        };
+        let tbo_desc = D3D11DDIARG_CREATERESOURCE {
+            pMipInfoList: &tbo_mip,
+            pInitialDataUP: core::ptr::null(),
+            ResourceDimension: D3D10DDIRESOURCE_BUFFER,
+            Usage: 2,
+            BindFlags: D3D10_DDI_BIND_SHADER_RESOURCE,
+            MapFlags: 2,
+            MiscFlags: 0,
+            Format: 0,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            MipLevels: 1,
+            ArraySize: 1,
+            pPrimaryDesc: core::ptr::null_mut(),
+            ByteStride: 0,
+            DecoderBufferType: 0,
+            TextureLayout: 0,
+        };
+        let mut tbo_priv = 0usize;
+        let h_tbo = D3D10DDI_HRESOURCE {
+            pDrvPrivate: (&mut tbo_priv as *mut usize) as PVOID,
+        };
+        create_res(h_dev, &tbo_desc, h_tbo, D3D10DDI_HRTRESOURCE::default());
+        let mut tbo_srv0_priv = 0u64;
+        let h_tbo_srv0 = D3D10DDI_HSHADERRESOURCEVIEW {
+            pDrvPrivate: (&mut tbo_srv0_priv as *mut u64) as PVOID,
+        };
+        let tbo_srv0_desc = D3D11DDIARG_CREATESHADERRESOURCEVIEW {
+            hDrvResource: h_tbo,
+            Format: 59, // DXGI_FORMAT_R16_SINT
+            ResourceDimension: D3D10DDIRESOURCE_BUFFER,
+            Data: [0, 128, 0, 0],
+        };
+        create_srv(h_dev, &tbo_srv0_desc, h_tbo_srv0, D3D10DDI_HRTSHADERRESOURCEVIEW::default());
+        let mut tbo_srv1_priv = 0u64;
+        let h_tbo_srv1 = D3D10DDI_HSHADERRESOURCEVIEW {
+            pDrvPrivate: (&mut tbo_srv1_priv as *mut u64) as PVOID,
+        };
+        let tbo_srv1_desc = D3D11DDIARG_CREATESHADERRESOURCEVIEW {
+            hDrvResource: h_tbo,
+            Format: 36, // DXGI_FORMAT_R16G16_UINT
+            ResourceDimension: D3D10DDIRESOURCE_BUFFER,
+            Data: [0, 64, 0, 0],
+        };
+        create_srv(h_dev, &tbo_srv1_desc, h_tbo_srv1, D3D10DDI_HRTSHADERRESOURCEVIEW::default());
+        let tbo_create_pkts = collect_packets(h_dev, flush_fn);
+        let tbo_svs: Vec<&Vec<u32>> = tbo_create_pkts
+            .iter()
+            .filter(|p| {
+                p.0 == Some(VirglCmd::CreateObject) && p.1 == Some(VirglObjectType::SamplerView)
+            })
+            .map(|p| &p.2)
+            .collect();
+        assert_eq!(tbo_svs.len(), 2, "expected 2 buffer sampler views");
+        assert_ne!(
+            tbo_svs[0][1], tbo_svs[1][1],
+            "distinct-format Buffer SRVs on same resource must bind distinct alias res_ids"
+        );
+        // Updating the buffer must mirror into the alias via RESOURCE_COPY_REGION.
+        let mut tbo_map: D3D10DDI_MAPPED_SUBRESOURCE = core::mem::zeroed();
+        map_res(h_dev, h_tbo, 0, D3D10_DDI_MAP_WRITE_DISCARD, 0, &mut tbo_map);
+        *(tbo_map.pData as *mut u32) = 0xCAFE_BABE;
+        unmap_res(h_dev, h_tbo, 0);
+        let tbo_upd_pkts = collect_packets(h_dev, flush_fn);
+        let mirror_copy = tbo_upd_pkts.iter().any(|p| {
+            p.0 == Some(VirglCmd::ResourceCopyRegion)
+                && p.2[0] == tbo_svs[1][1]
+                && p.2[5] == tbo_svs[0][1]
+                && p.2[10] == 256
+        });
+        assert!(mirror_copy, "buffer update must GPU-mirror into multi-format TBO alias");
+        destroy_srv(h_dev, h_tbo_srv1);
+        destroy_srv(h_dev, h_tbo_srv0);
+        destroy_res(h_dev, h_tbo);
+
+        // 8. Verify indexed TriangleStrip enables D3D11 primitive restart (`0xFFFF` for R16_UINT).
+        let set_topo: unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT) =
+            core::mem::transmute(f_base.pfnIaSetTopology);
+        let set_ib: unsafe extern "system" fn(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT, UINT) =
+            core::mem::transmute(f_base.pfnIaSetIndexBuffer);
+        let draw_idx: unsafe extern "system" fn(D3D10DDI_HDEVICE, UINT, UINT, i32) =
+            core::mem::transmute(f_base.pfnDrawIndexed);
+        set_topo(h_dev, 5); // D3D10_DDI_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
+        set_ib(h_dev, D3D10DDI_HRESOURCE::default(), 57, 0); // DXGI_FORMAT_R16_UINT
+        draw_idx(h_dev, 9, 0, 0);
+        let pr_pkts = collect_packets(h_dev, flush_fn);
+        let draw_pkt = pr_pkts
+            .iter()
+            .find(|p| p.0 == Some(VirglCmd::DrawVbo))
+            .expect("DrawIndexed should emit DRAW_VBO");
+        assert_eq!(draw_pkt.2[7], 1, "indexed TriangleStrip must enable primitive_restart");
+        assert_eq!(draw_pkt.2[8], 0xFFFF, "R16_UINT strip must use 0xFFFF restart_index");
 
         destroy_rs(h_dev, h_user_rs);
         destroy_srv(h_dev, h_opened_srv);

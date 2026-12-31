@@ -314,7 +314,7 @@ impl PipeFormat {
             Self::B4G4R4A4Unorm => DxgiFormat::B4G4R4A4Unorm,
             Self::Z16Unorm => DxgiFormat::D16Unorm,
             Self::Z32Float => DxgiFormat::D32Float,
-            Self::Z24UnormS8Uint => DxgiFormat::D24UnormS8Uint,
+            Self::Z24UnormS8Uint | Self::S8UintZ24Unorm => DxgiFormat::D24UnormS8Uint,
             Self::Z32FloatS8X24Uint => DxgiFormat::D32FloatS8X24Uint,
             Self::Dxt1Rgb | Self::Dxt1Rgba => DxgiFormat::Bc1Unorm,
             Self::Dxt3Rgba => DxgiFormat::Bc2Unorm,
@@ -410,7 +410,7 @@ impl DxgiFormat {
             15 | 16 => Self::R32G32Float, // 15 = R32G32_TYPELESS
             17 => Self::R32G32Uint,
             18 => Self::R32G32Sint,
-            19 | 20 => Self::D32FloatS8X24Uint, // 19 = R32G8X24_TYPELESS
+            19 | 20 | 21 | 22 => Self::D32FloatS8X24Uint, // 19 = R32G8X24_TYPELESS, 21/22 = depth/stencil views
             23 | 24 => Self::R10G10B10A2Unorm, // 23 = R10G10B10A2_TYPELESS
             25 => Self::R10G10B10A2Uint,
             26 => Self::R11G11B10Float,
@@ -428,7 +428,7 @@ impl DxgiFormat {
             40 => Self::D32Float,
             42 => Self::R32Uint,
             43 => Self::R32Sint,
-            44 | 45 => Self::D24UnormS8Uint, // 44 = R24G8_TYPELESS
+            44 | 45 | 46 | 47 => Self::D24UnormS8Uint, // 44 = R24G8_TYPELESS, 46/47 = depth/stencil views
             48 | 49 => Self::R8G8Unorm, // 48 = R8G8_TYPELESS
             50 => Self::R8G8Uint,
             51 => Self::R8G8Snorm,
@@ -495,7 +495,10 @@ impl DxgiFormat {
             Self::R32Float => PipeFormat::R32Float,
             Self::R32Uint => PipeFormat::R32Uint,
             Self::R32Sint => PipeFormat::R32Sint,
-            Self::D24UnormS8Uint => PipeFormat::Z24UnormS8Uint,
+            // OpenGL `GL_DEPTH24_STENCIL8` is registered in virglrenderer's `tex_conv_table`
+            // exclusively under `VIRGL_FORMAT_S8_UINT_Z24_UNORM` (20); `Z24_UNORM_S8_UINT` (19)
+            // has `internalformat == 0` and fails resource creation with `Unknown format is 19`.
+            Self::D24UnormS8Uint => PipeFormat::S8UintZ24Unorm,
             Self::R8G8Unorm => PipeFormat::R8G8Unorm,
             Self::R8G8Uint => PipeFormat::R8G8Uint,
             Self::R8G8Snorm => PipeFormat::R8G8Snorm,
@@ -716,6 +719,13 @@ pub const fn fallback_pipe_format_for_dxgi(dxgi_fmt: u32) -> PipeFormat {
             return PipeFormat::Dxt1Rgba;
         }
         return PipeFormat::Dxt5Rgba;
+    }
+    if layout.block_width == 2 {
+        return match layout.block_bytes {
+            4 => PipeFormat::R16Uint,
+            8 => PipeFormat::R32Uint,
+            _ => PipeFormat::B8G8R8A8Unorm,
+        };
     }
     match layout.block_bytes {
         1 => PipeFormat::R8Unorm,
